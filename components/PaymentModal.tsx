@@ -1606,15 +1606,15 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
                            printTicketPending.current = true;
                            setIsPrintingTicket(true);
                            setSuccessNotice('Generando comprobante fiscal firmado…');
-                           let fiscalPending = false;
+                           let unsignedSaleTicket = false;
                            try {
                               const accepted = await printTicket(completedTransaction, config, undefined, {
                                  fiscalWaitMs: 10000,
-                                 onFiscalPending: () => { fiscalPending = true; },
+                                 onUnsignedSaleTicket: () => { unsignedSaleTicket = true; },
                               });
                               setSuccessNotice(accepted
-                                 ? fiscalPending
-                                    ? 'La venta está registrada y el ticket se envió a impresión. Cuando esté disponible el timbre, imprime el comprobante fiscal desde el historial.'
+                                 ? unsignedSaleTicket
+                                    ? 'La venta está registrada y el ticket con QR interno se envió a impresión. Cuando esté disponible el timbre fiscal, imprime el comprobante firmado desde el historial.'
                                     : 'Ticket enviado a impresión. Comprueba la salida antes de imprimir otra copia.'
                                  : 'La venta está registrada. Revisa el aviso y vuelve a pulsar Ticket para reintentar sin repetir el cobro.');
                               if (accepted && !canStartNewSale) onClose();

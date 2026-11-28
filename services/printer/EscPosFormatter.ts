@@ -451,8 +451,8 @@ export const buildEscPosTicketPayload = (
   config: BusinessConfig,
   users: Array<{ id: string; name: string }> = [],
   fiscalPrint?: FiscalPrintDisplay,
-  paymentReceipt = false,
-): string | null => formatEscPosTicket(transaction, config, users, fiscalPrint, undefined, paymentReceipt);
+  unsignedSaleTicket = false,
+): string | null => formatEscPosTicket(transaction, config, users, fiscalPrint, undefined, unsignedSaleTicket);
 
 export const buildSignedE32QaTicketPayload = (
   transaction: Transaction,
@@ -475,7 +475,7 @@ const formatEscPosTicket = (
   users: Array<{ id: string; name: string }> = [],
   fiscalPrint?: FiscalPrintDisplay,
   qaEvidence?: FiscalPrintDisplay,
-  paymentReceipt = false,
+  unsignedSaleTicket = false,
 ): string | null => {
   if (!transaction?.items?.length) return null;
   const returnLines=returnSettlementLines(transaction);
@@ -508,7 +508,7 @@ const formatEscPosTicket = (
   };
 
   const isCreditNote = transaction.ncfType === 'B04' || transaction.documentType === 'REFUND';
-  const documentTitle = paymentReceipt ? 'CONSTANCIA DE PAGO' : isCreditNote
+  const documentTitle = isCreditNote
     ? 'NOTA DE CREDITO'
     : transaction.ncfType
       ? (ncfTypeLabels[transaction.ncfType] || 'FACTURA DE VENTA')
@@ -525,12 +525,12 @@ const formatEscPosTicket = (
     : [];
 
   buildReceiptHeader(chunks, config, documentTitle, width);
-  if (paymentReceipt) pushTextLines(chunks, splitLines('SIN VALIDEZ FISCAL', width));
+  if (unsignedSaleTicket) pushTextLines(chunks, splitLines('SIN TIMBRE FISCAL', width));
 
   pushPair(chunks, `Ticket: ${transaction.displayId || transaction.id}`, new Date(transaction.date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), width);
   pushTextLines(chunks, splitLines(new Date(transaction.date).toLocaleDateString(), width));
   const shouldPrintOrderNumber = Boolean(config.receiptConfig?.showOrderNumber && transaction.orderNumber);
-  const shouldPrintQr = Boolean(!paymentReceipt && config.receiptConfig?.showQr && qrPayload);
+  const shouldPrintQr = Boolean((unsignedSaleTicket || config.receiptConfig?.showQr) && qrPayload);
 
   if (shouldPrintOrderNumber && !shouldPrintQr) {
     pushTextLines(chunks, splitLines(`No. Orden: ${transaction.orderNumber}`, width));
@@ -548,7 +548,7 @@ const formatEscPosTicket = (
     pushTextLines(chunks, splitLines(`Tipo servicio: ${serviceLabel}`, width));
   }
 
-  transaction=fiscalPrintTransaction(transaction,fiscalPrint);
+  transaction=fiscalPrintTransaction(transaction,unsignedSaleTicket ? undefined : fiscalPrint);
   const snapshot = transaction.customerSnapshot;
   const customerName = (snapshot?.name || transaction.customerName || 'Cliente Mostrador').trim() || 'Cliente Mostrador';
   chunks.push(divider(width));
@@ -700,7 +700,7 @@ const formatEscPosTicket = (
 
   chunks.push(divider(width));
   const signedEvidence = isVerifiedFiscalPrintDisplay(fiscalPrint) ? fiscalPrint : qaEvidence;
-  if (signedEvidence && !paymentReceipt) {
+  if (signedEvidence && !unsignedSaleTicket) {
     chunks.push(align(1));pushTextLines(chunks,splitLines('COMPROBANTE ELECTRONICO FIRMADO',width));
     pushTextLines(chunks,splitLines(signedEvidence.certifiedNcf,width));pushQrCode(chunks,signedEvidence.qrUrl);
     pushTextLines(chunks,splitLines(`Codigo de seguridad: ${signedEvidence.securityCode}`,width));
@@ -719,7 +719,8 @@ const formatEscPosTicket = (
       pushTextLines(chunks, splitLines(comprobanteTypeLabels[transaction.ncfType] || transaction.ncfType, width));
     }
     if (transaction.ncf) {
-      pushTextLines(chunks, splitLines(transaction.ncf, width));
+      const ncfLabel = unsignedSaleTicket ? `e-NCF reservado: ${transaction.ncf}` : transaction.ncf;
+      pushTextLines(chunks, splitLines(ncfLabel, width));
     }
     chunks.push(divider(width));
     chunks.push(align(1));

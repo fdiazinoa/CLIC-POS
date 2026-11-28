@@ -105,8 +105,8 @@ export const resolveFiscalPrintBudget=(timeoutMs:number|undefined=DEFAULT_FISCAL
 export const requiresMSellerPrintSignature = (tx: Transaction): boolean =>
  tx.fiscalProvider === 'MSELLER' && Boolean(tx.fiscalWorkflowCheckoutId);
 
-/** Only a retained, fully paid sale can produce a non-fiscal payment receipt. */
-export function canPrintMSellerPaymentReceipt(tx: Transaction | null | undefined): boolean {
+/** Only a retained, fully paid sale can produce a ticket before the fiscal stamp is available. */
+export function canPrintUnsignedMSellerSaleTicket(tx: Transaction | null | undefined): boolean {
     return Boolean(tx && requiresMSellerPrintSignature(tx)
         && (tx.ncfType === 'E31' || tx.ncfType === 'E32')
         && (!tx.documentType || tx.documentType === 'TICKET')
@@ -150,12 +150,12 @@ export const MSELLER_PRINT_WAIT_MS = 30_000;
 /** Explicit print/email readiness. Only opted-in ticket printing waits for V2 evidence with private hints. */
 export async function resolveFiscalPrintReadiness(
     tx: Transaction,
-    { timeoutMs, signal, waitForSignature = false, useRealtimeHint = false, allowPaymentReceipt = false }: {
+    { timeoutMs, signal, waitForSignature = false, useRealtimeHint = false, allowUnsignedSaleTicket = false }: {
         timeoutMs?: number;
         signal?: AbortSignal;
         waitForSignature?: boolean;
         useRealtimeHint?: boolean;
-        allowPaymentReceipt?: boolean;
+        allowUnsignedSaleTicket?: boolean;
     } = {},
 ): Promise<FiscalPrintDisplay | undefined> {
     const initialDisplay = useRealtimeHint ? undefined : await resolveFiscalPrintDisplay(tx);
@@ -164,7 +164,7 @@ export async function resolveFiscalPrintReadiness(
     const controller = new AbortController();
     const abort = () => controller.abort();
     signal?.addEventListener('abort', abort, { once: true });
-    const queuedWithoutHint = waitForSignature && !useRealtimeHint && !allowPaymentReceipt;
+    const queuedWithoutHint = waitForSignature && !useRealtimeHint && !allowUnsignedSaleTicket;
     const budget = useRealtimeHint
         ? Math.min(MSELLER_PRINT_WAIT_MS, resolveFiscalPrintBudget(timeoutMs ?? MSELLER_PRINT_WAIT_MS))
         : resolveFiscalPrintBudget(timeoutMs);

@@ -2,7 +2,7 @@ import {verifyReturnSettlementPresentation,returnSettlementLines} from '../servi
 import {inventoryPresentationTicketHTML} from '../services/inventoryPresentations/selection';
 import { clicAlert } from '../services/dialog/ClicDialogService';
 import {fiscalQrSvg} from '../services/fiscal/FiscalQrSvg';
-import { canPrintMSellerPaymentReceipt, fiscalPrintTransaction, isVerifiedFiscalPrintDisplay, MSELLER_PRINT_WAIT_MS, requiresMSellerPrintSignature, resolveFiscalPrintReadiness, terminalUsesMSellerRealtimePrint, type FiscalPrintDisplay } from '../services/fiscal/FiscalPrintEvidence';
+import { canPrintUnsignedMSellerSaleTicket, fiscalPrintTransaction, isVerifiedFiscalPrintDisplay, MSELLER_PRINT_WAIT_MS, requiresMSellerPrintSignature, resolveFiscalPrintReadiness, terminalUsesMSellerRealtimePrint, type FiscalPrintDisplay } from '../services/fiscal/FiscalPrintEvidence';
 import {decideFiscalReturnPrint} from '../services/fiscal/ReturnFiscalState';
 import { articleFormatTicketHTML } from '../services/articleFormats/ticket';
 import { formatQuantity, terminalQuantityPresentation } from './quantityPresentation';
@@ -259,17 +259,18 @@ export const buildTicketTaxPresentationHtml = (
 export interface PrintTicketOptions {
     /** First print after a sale may wait for the ERP fiscal signature; history reprints keep the default. */
     fiscalWaitMs?: number;
-    /** Invoked when the wait expires without signed evidence, before the generic ticket is printed. */
-    onFiscalPending?: () => void;
+    /** Invoked before routing the ticket with its internal QR because the fiscal stamp was unavailable. */
+    onUnsignedSaleTicket?: () => void;
 }
 
 const readPrintTransaction = async (id: string) =>
     await dbAdapter.getDocument<Transaction>('transactions', id)
     || await dbAdapter.getDocument<Transaction>('transactionHistory', id);
 
-const printTicketInternal = async (transaction: Transaction, config: BusinessConfig, fiscalPrint?: FiscalPrintDisplay, paymentReceipt = false): Promise<boolean> => {
+const printTicketInternal = async (transaction: Transaction, config: BusinessConfig, fiscalPrint?: FiscalPrintDisplay, unsignedSaleTicket = false): Promise<boolean> => {
     const sealedReturnLines=returnSettlementLines(transaction);
-    transaction=fiscalPrintTransaction(transaction,fiscalPrint);
+    const signedDisplay = unsignedSaleTicket ? undefined : fiscalPrint;
+    transaction=fiscalPrintTransaction(transaction,signedDisplay);
     const escapeFiscal=(value:string)=>value.replace(/[&<>"']/g,character=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[character]!));
     
     const { companyInfo, currencySymbol, receiptConfig, currencies } = config;
@@ -314,7 +315,7 @@ const printTicketInternal = async (transaction: Transaction, config: BusinessCon
     };
 
     const isCreditNote = transaction.ncfType === 'B04' || transaction.documentType === 'REFUND';
-    const documentTitle = paymentReceipt ? 'CONSTANCIA DE PAGO' : isCreditNote
+    const documentTitle = isCreditNote
         ? 'NOTA DE CRÉDITO'
         : transaction.ncfType ? (ncfTypeLabels[transaction.ncfType] || 'FACTURA DE VENTA') : 'TICKET DE VENTA';
     const globalDiscountLabel = resolveGlobalDiscountLabel({
@@ -326,8 +327,9 @@ const printTicketInternal = async (transaction: Transaction, config: BusinessCon
     });
     const copies = resolveConfiguredPrintCopies(config, resolveTransactionPrintKind(transaction));
     const qrPayload = String(transaction.displayId || transaction.id || '').trim();
-    const fiscalSvg=fiscalPrint?await fiscalQrSvg(fiscalPrint.qrUrl):'';
-    const internalSvg=!paymentReceipt&&receiptConfig?.showQr&&qrPayload?await fiscalQrSvg(qrPayload,100):'';
+    const showInternalQr = Boolean((unsignedSaleTicket || receiptConfig?.showQr) && qrPayload);
+    const fiscalSvg = signedDisplay ? await fiscalQrSvg(signedDisplay.qrUrl) : '';
+    const internalSvg = showInternalQr ? await fiscalQrSvg(qrPayload, 100) : '';
 
     // Foreign Currency Calculation
     const foreignCurrenciesHtml = receiptConfig?.showForeignCurrencyTotals && currencies ? currencies
@@ -435,12 +437,12 @@ const printTicketInternal = async (transaction: Transaction, config: BusinessCon
             
             <div class="text-center">
                 <div class="doc-title">${documentTitle}</div>
-                ${paymentReceipt ? '<strong>SIN VALIDEZ FISCAL</strong>' : ''}
+                ${unsignedSaleTicket ? '<strong>SIN TIMBRE FISCAL</strong>' : ''}
                 <div style="display: flex; justify-content: space-between; margin-top: 5px;">
                     <div class="meta-row" style="font-weight: bold;">Ticket: ${transaction.displayId || transaction.id}</div>
                     <div class="meta-row">${dateStr} ${timeStr}</div>
                 </div>
-                ${receiptConfig?.showOrderNumber && transaction.orderNumber && (paymentReceipt || !receiptConfig?.showQr) ? `<div class="meta-row" style="font-weight: bold; margin-top: 3px;">No. Orden: ${transaction.orderNumber}</div>` : ''}
+                ${receiptConfig?.showOrderNumber && transaction.orderNumber && !showInternalQr ? `<div class="meta-row" style="font-weight: bold; margin-top: 3px;">No. Orden: ${transaction.orderNumber}</div>` : ''}
                 ${transaction.tableDisplayLabel ? `<div class="meta-row" style="font-weight: bold;">Mesa/Sala: ${transaction.tableDisplayLabel}</div>` : ''}
                 <div class="meta-row">Cajero: ${escapeFiscal(receiptSaleOperator(transaction))}</div>
                 ${receiptUsesRestaurantService(config, transaction.terminalId) && transaction.serviceType ? `<div class="meta-row" style="font-weight: bold;">Tipo de servicio: ${transaction.serviceType === 'TAKEOUT' ? 'Para llevar' : transaction.serviceType === 'DELIVERY' ? 'Delivery' : 'Consumo en mesa'}</div>` : ''}
@@ -622,17 +624,17 @@ const printTicketInternal = async (transaction: Transaction, config: BusinessCon
                 </div>
             ` : ''}
 
-            ${fiscalPrint ? `<div class="divider"></div><div style="text-align:center"><b>COMPROBANTE ELECTRÓNICO FIRMADO</b><div>${escapeFiscal(fiscalPrint.certifiedNcf)}</div><div id="fiscal-qrcode">${fiscalSvg}</div><div>Código de seguridad: ${escapeFiscal(fiscalPrint.securityCode)}</div><div>Fecha firma: ${escapeFiscal(fiscalPrint.signedAt)}</div><div>Estado DGII: ${fiscalPrint.dgiiConditional?'Aceptado condicionalmente':fiscalPrint.dgiiAccepted?'Aceptado':'Pendiente de confirmación'}</div></div>` : ''}
+            ${signedDisplay ? `<div class="divider"></div><div style="text-align:center"><b>COMPROBANTE ELECTRÓNICO FIRMADO</b><div>${escapeFiscal(signedDisplay.certifiedNcf)}</div><div id="fiscal-qrcode">${fiscalSvg}</div><div>Código de seguridad: ${escapeFiscal(signedDisplay.securityCode)}</div><div>Fecha firma: ${escapeFiscal(signedDisplay.signedAt)}</div><div>Estado DGII: ${signedDisplay.dgiiConditional?'Aceptado condicionalmente':signedDisplay.dgiiAccepted?'Aceptado':'Pendiente de confirmación'}</div></div>` : ''}
             <div class="footer">
                 ${receiptConfig?.footerMessage ? `<div style="margin-bottom: 8px;">${receiptConfig.footerMessage}</div>` : ''}
                 <div>¡Gracias por su compra!</div>
                 <div>Vuelva pronto.</div>
                 
-                ${!paymentReceipt && receiptConfig?.showQr ? `
+                ${showInternalQr ? `
                 <div class="divider"></div>
                 <div style="text-align: left; margin: 6px 0;">
                     ${transaction.ncfType ? `<div style="font-weight: bold; font-size: 12px;">${comprobanteTypeLabels[transaction.ncfType] || transaction.ncfType}</div>` : ''}
-                    ${transaction.ncf ? `<div class="ncf-row" style="margin-top: 2px; text-align: left;">${transaction.ncf}</div>` : ''}
+                    ${transaction.ncf ? `<div class="ncf-row" style="margin-top: 2px; text-align: left;">${unsignedSaleTicket ? 'e-NCF reservado: ' : ''}${escapeFiscal(transaction.ncf)}</div>` : ''}
                 </div>
                 <div class="divider"></div>
                 <div id="qrcode">${internalSvg}</div>
@@ -657,8 +659,8 @@ const printTicketInternal = async (transaction: Transaction, config: BusinessCon
         ''
     );
 
-    const escPosBase64 = buildEscPosTicketPayload(transaction, config, salesUsers.length > 0 ? salesUsers : users, fiscalPrint, paymentReceipt);
-    const printReference = paymentReceipt ? `${transaction.id}:payment-receipt` : transaction.id;
+    const escPosBase64 = buildEscPosTicketPayload(transaction, config, salesUsers.length > 0 ? salesUsers : users, signedDisplay, unsignedSaleTicket);
+    const printReference = unsignedSaleTicket ? `${transaction.id}:unsigned-ticket` : transaction.id;
     let printedSilently = false;
 
     if (escPosBase64) {
@@ -1336,11 +1338,11 @@ const pendingTickets = new Map<string, Promise<boolean>>();
 export const printTicket = (requested: Transaction, config: BusinessConfig, vouchers?: Promise<unknown>, options: PrintTicketOptions = {}): Promise<boolean> => {
     const existing = pendingTickets.get(requested.id);
     if (existing) return existing;
-    let printedPaymentReceipt = false;
+    let printedUnsignedSaleTicket = false;
     const request = trackCheckoutPrint({transactionId:requested.id,displayId:requested.displayId,items:requested.items,total:requested.total,reason:'TICKET'}, async () => {
         const retained = await readPrintTransaction(requested.id);
         const transaction = retained || requested;
-        const allowPaymentReceipt = canPrintMSellerPaymentReceipt(retained);
+        const allowUnsignedSaleTicket = canPrintUnsignedMSellerSaleTicket(retained);
         await verifyReturnSettlementPresentation(transaction);
         await vouchers;
         const waitForSignature = requiresMSellerPrintSignature(transaction);
@@ -1354,19 +1356,18 @@ export const printTicket = (requested: Transaction, config: BusinessConfig, vouc
         try {
             performance.mark(`clic-qa:fiscal-print-start:${transaction.ncf}`);
             const fiscalPrint = await resolveFiscalPrintReadiness(transaction, {
-                waitForSignature, useRealtimeHint, timeoutMs: useRealtimeHint ? undefined : options.fiscalWaitMs, signal: controller?.signal, allowPaymentReceipt,
+                waitForSignature, useRealtimeHint, timeoutMs: useRealtimeHint ? undefined : options.fiscalWaitMs, signal: controller?.signal, allowUnsignedSaleTicket,
             });
             performance.mark(`clic-qa:fiscal-print-${fiscalPrint ? fiscalPrint.dgiiAccepted ? 'signed-accepted' : 'signed-pending' : 'unavailable'}:${transaction.ncf}`);
             if (waitForSignature && !isVerifiedFiscalPrintDisplay(fiscalPrint)) {
-                if (!allowPaymentReceipt) throw new PrintOutputError('MSELLER_SIGNATURE_REQUIRED');
-                options.onFiscalPending?.();
-                printedPaymentReceipt = await runPrintTask(`payment-receipt:${transaction.id}`, 'Constancia de pago',
+                if (!allowUnsignedSaleTicket) throw new PrintOutputError('MSELLER_SIGNATURE_REQUIRED');
+                options.onUnsignedSaleTicket?.();
+                printedUnsignedSaleTicket = await runPrintTask(`unsigned-ticket:${transaction.id}`, 'Ticket sin timbre fiscal',
                     () => printTicketInternal(transaction, config, undefined, true));
-                return printedPaymentReceipt;
+                return printedUnsignedSaleTicket;
             }
             const returnPrint = decideFiscalReturnPrint(transaction, isVerifiedFiscalPrintDisplay(fiscalPrint));
             if (!returnPrint.allowed) throw new PrintOutputError(returnPrint.code || 'FISCAL_RETURN_SIGNED_QR_REQUIRED');
-            if (!fiscalPrint) options.onFiscalPending?.();
             // The printer timeout and V3 print lock apply only after the fiscal evidence is ready.
             while (!controller || (!controller.signal.aborted && usesHint())) {
                 try {
@@ -1385,7 +1386,7 @@ export const printTicket = (requested: Transaction, config: BusinessConfig, vouc
             clearTimeout(timer);
         }
     }).then(async accepted => {
-        if (accepted && !printedPaymentReceipt && config.receiptConfig?.printCouponSlip) {
+        if (accepted && !printedUnsignedSaleTicket && config.receiptConfig?.printCouponSlip) {
             try { await printCouponForTransaction(requested, config, false); }
             catch { console.warn('No se pudo abrir la impresión del cupón; use el historial para reintentar sólo la coletilla.'); }
         }
