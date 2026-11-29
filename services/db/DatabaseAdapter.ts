@@ -33,6 +33,22 @@ export interface V3ConfigPushAuthorityPrecondition {
     assertIdentity: () => void;
 }
 
+export interface ConfigPushInventoryReceipt {
+    binding: string;
+    eventId: string;
+    snapshotId: string;
+    versionHash: string;
+    inventoryVersion: number;
+}
+
+export interface ConfigPushInventoryReceiptStore {
+    read(binding: string): Promise<ConfigPushInventoryReceipt | null>;
+    commit(receipt: ConfigPushInventoryReceipt, writes: {
+        collection: string; value: unknown;
+    }[], assertBinding: () => void): Promise<void>;
+    confirm(receipt: ConfigPushInventoryReceipt, assertBinding: () => void): Promise<void>;
+}
+
 export interface DurableOutboxEventInput {
     eventId: string;
     eventType: string;
@@ -113,6 +129,7 @@ export interface FinancialNumberResult {
 export type V3AuthorityReadStage = 'QUEUE_START' | 'QUEUE_END' | 'CONFIG_START' | 'CONFIG_END' | 'SNAPSHOT_START' | 'SNAPSHOT_END';
 
 export interface DatabaseAdapter {
+    readonly configPushInventoryReceiptStore?: ConfigPushInventoryReceiptStore;
     readonly fiscalCreditApplicationStore?: import('./NativeFiscalCreditApplicationStore').NativeFiscalCreditApplicationStore;
     readonly fiscalReturnStore?: import('./NativeFiscalReturnStore').NativeFiscalReturnStore;
     connect(): Promise<void>;

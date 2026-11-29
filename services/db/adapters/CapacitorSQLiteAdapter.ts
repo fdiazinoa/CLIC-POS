@@ -13,6 +13,7 @@ import {TRACKING_OPERATION_SCHEMA,prepareTrackingOperation,readTrackingOperation
 import {base6,readV3Base6Stock} from '../V3Base6Stock';
 import {TRACKING_ALLOCATION_SCHEMA,installTrackingAllocation,prepareTrackingCheckout,fenceTrackingCheckout,abandonTrackingCheckout,consumeTrackingCheckout} from '../TrackingAllocationStore';
 import type {Transaction} from '../../../types';
+import type { ConfigPushInventoryReceipt, ConfigPushInventoryReceiptStore } from '../DatabaseAdapter';
 import type {TrackingAuthority,TrackingSelection} from '../../tracking/TrackingAuthority';
 import {OFFLINE_FISCAL_ALLOCATION_WRITER_SCHEMA,prepareAllocationCheckout} from '../OfflineFiscalAllocationStore';
 import {FISCAL_RETIREMENT_WRITER_SCHEMA,OFFLINE_FISCAL_ABANDON_WRITER_SCHEMA,assertRetirementRecoveryPromotion} from '../FiscalWorkflowRetirementStore';
@@ -317,6 +318,67 @@ export class CapacitorSQLiteAdapter implements DatabaseAdapter {
     async saveCollection<T>(collectionName: string, data: T[]): Promise<void> {
         const docs = this.toStoredDocuments(collectionName, data);
         await this.replaceStoredDocuments(collectionName, docs);
+    }
+
+    readonly configPushInventoryReceiptStore: ConfigPushInventoryReceiptStore = {
+        read: binding => this.withWriteLock(async () => {
+            const entry = await this.readConfigPushInventoryReceipt(binding);
+            return entry?.confirmed ? null : entry?.receipt ?? null;
+        }),
+        commit: (receipt, writes, assertBinding) => this.withWriteLock(async () => {
+            const collections = new Set(writes.map(write => write.collection));
+            if (!collections.has('productStocks') || collections.size !== writes.length
+                || writes.some(({ collection, value }) => !['productStocks', 'warehouses'].includes(collection) || !Array.isArray(value))) {
+                throw new Error('CONFIG_PUSH_V2_INVENTORY_RECEIPT_INVALID');
+            }
+            const now = new Date().toISOString();
+            const statements = writes.flatMap(({ collection, value }) => {
+                const rows = this.toDocumentRows(collection, this.toStoredDocuments(collection, value));
+                return [
+                    ...this.collectionReplacementStatements(collection, rows.map(row => row.docId), now),
+                    ...rows.map(row => ({
+                        statement: DOCUMENT_UPSERT_SQL,
+                        values: [collection, row.docId, row.data, collection, row.docId, collection, now],
+                    })),
+                ];
+            });
+            statements.push(this.writeConfigPushInventoryReceipt(receipt, false, now));
+            await this.executeUnlocked(statements, async () => {
+                assertBinding();
+                const current = await this.readConfigPushInventoryReceipt(receipt.binding);
+                if (current?.receipt.eventId === receipt.eventId) {
+                    if (JSON.stringify(current.receipt) !== JSON.stringify(receipt)) {
+                        throw new Error('CONFIG_PUSH_V2_INVENTORY_RECEIPT_CONFLICT');
+                    }
+                    return false;
+                }
+                if (current && !current.confirmed) throw new Error('CONFIG_PUSH_V2_INVENTORY_ACK_PENDING');
+            }, true, async () => assertBinding(), 'configPushInventoryReceipt');
+        }),
+        confirm: (receipt, assertBinding) => this.withWriteLock(() => this.executeUnlocked([
+            this.writeConfigPushInventoryReceipt(receipt, true, new Date().toISOString()),
+        ], async () => {
+            assertBinding();
+            const current = await this.readConfigPushInventoryReceipt(receipt.binding);
+            if (JSON.stringify(current?.receipt) !== JSON.stringify(receipt)) {
+                throw new Error('CONFIG_PUSH_V2_INVENTORY_RECEIPT_CONFLICT');
+            }
+            if (current?.confirmed) return false;
+        }, true, async () => assertBinding(), 'configPushInventoryAck')),
+    };
+
+    private async readConfigPushInventoryReceipt(binding: string): Promise<{
+        receipt: ConfigPushInventoryReceipt; confirmed: boolean;
+    } | null> {
+        const value = await this.getMetaValue(`config_push_inventory_ack:${binding}`);
+        return value ? JSON.parse(value) : null;
+    }
+
+    private writeConfigPushInventoryReceipt(receipt: ConfigPushInventoryReceipt, confirmed: boolean, now: string) {
+        return {
+            statement: 'INSERT OR REPLACE INTO storage_meta (key, value, updatedAt) VALUES (?, ?, ?)',
+            values: [`config_push_inventory_ack:${receipt.binding}`, JSON.stringify({ receipt, confirmed }), now],
+        };
     }
 
     async saveConfigIfUnchanged(expected: import('../../../types').BusinessConfig,

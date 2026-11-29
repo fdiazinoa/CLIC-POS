@@ -6,6 +6,8 @@ export type SyncFeatureFlagName =
     | 'private_realtime'
     | 'sqlite_outbox_v2'
     | 'pos_outbox_immediate_flush'
+    | 'config_push_download_retry'
+    | 'config_push_inventory_ack_recovery'
     | 'pending_operations_recovery';
 
 const DEFAULTS: Record<SyncFeatureFlagName, boolean> = {
@@ -20,6 +22,8 @@ const DEFAULTS: Record<SyncFeatureFlagName, boolean> = {
     sqlite_outbox_v2: false,
     // Immediate outbox flush after sale/payment commit (rollback: local override false).
     pos_outbox_immediate_flush: true,
+    config_push_download_retry: false,
+    config_push_inventory_ack_recovery: false,
 };
 
 const ENV_KEYS: Record<SyncFeatureFlagName, string> = {
@@ -31,6 +35,8 @@ const ENV_KEYS: Record<SyncFeatureFlagName, string> = {
     private_realtime: 'VITE_PRIVATE_REALTIME_ENABLED',
     sqlite_outbox_v2: 'VITE_SQLITE_OUTBOX_V2_ENABLED',
     pos_outbox_immediate_flush: 'VITE_POS_OUTBOX_IMMEDIATE_FLUSH_ENABLED',
+    config_push_download_retry: 'VITE_CONFIG_PUSH_DOWNLOAD_RETRY_ENABLED',
+    config_push_inventory_ack_recovery: 'VITE_CONFIG_PUSH_INVENTORY_ACK_RECOVERY_ENABLED',
 };
 
 const LOCAL_PREFIX = 'clic_pos_feature_';
