@@ -1,7 +1,9 @@
 import {assertDopFiscalSettlement,configuredFiscalBaseCurrency} from '../services/fiscal/DopFiscalSettlement';
 import InteractionProgress,{yieldInteractionPaint,type InteractionProgressHandle} from './InteractionProgress';
 import {FiscalExpiredCheckoutAction} from './FiscalExpiredCheckoutAction';
-import type {FiscalRetirementRecord} from '../services/fiscal/FiscalWorkflowV2Types';
+import type {FiscalRetirementRecord, OfflineFiscalPaymentEvidence} from '../services/fiscal/FiscalWorkflowV2Types';
+import { clicConfirm } from '../services/dialog/ClicDialogService';
+import { offlineManualCashEvidence } from '../services/fiscal/OfflineManualCashPayment';
 import { recordCheckoutDiagnostic } from '../services/CheckoutDiagnostics';
 import { allowsDefaultPaymentMethods } from '../utils/erpPaymentMethods';
 
@@ -75,7 +77,9 @@ import type { ReceiptEmailResult } from '../services/email/receiptEmailService';
 import { requestReceiptEmail } from '../services/email/fiscalReceiptEmailDelivery';
 import { setLargeMasterSyncV3CriticalOperation } from '../services/sync/LargeMasterSyncV3OperationGate';
 
-export type PaymentEffectsFence = (() => void|Promise<void>) & {completedTransaction?: Transaction;recordPaymentEffect?:(paymentId:string)=>Promise<void>;preparePaymentEffects?:(payments:PaymentEntry[])=>Promise<void>;recoveryPayments?:PaymentEntry[];futureCheckout?:{checkoutId:string;transactionId:string;operationId?:string};tablePart?:{ticketId:string;receiptId:string;operationId:string;planFingerprint:string}};
+export type PaymentEffectsFence = (() => void|Promise<void>) & {completedTransaction?: Transaction;recordPaymentEffect?:(paymentId:string,evidence?:OfflineFiscalPaymentEvidence)=>Promise<void>;preparePaymentEffects?:(payments:PaymentEntry[])=>Promise<void>;recoveryPayments?:PaymentEntry[];futureCheckout?:{checkoutId:string;transactionId:string;operationId?:string};tablePart?:{ticketId:string;receiptId:string;operationId:string;planFingerprint:string}};
+
+export type ValidateCheckoutTenders = (retained?: PaymentEntry[], confirmReceivedCash?: boolean) => Promise<PaymentEntry[] | null>;
 
 interface PaymentModalProps {
    /** Presentation only; the sales shell opts in exclusively for mobile/PDA. */
@@ -83,6 +87,7 @@ interface PaymentModalProps {
    openingTrace?: PosInteractionTrace | null;
    receiptOnlyInitialTransaction?: Transaction|null;
    retainedPaymentIntent?:{phase:string;payments:PaymentEntry[];receipt?:Transaction}|null;
+   retainedOfflineCash?: PaymentEntry | null;
    recoverCommittedReceipt?: (paymentIds:string[])=>Promise<Transaction|null>;
    total: number;
    items: CartItem[]; // Added items prop
@@ -99,7 +104,7 @@ interface PaymentModalProps {
    offlineFiscalReserve?:{remaining:number;validUntil:string|null;remainingByType?:Record<string,number>}|null;
    /** One line shown only when the amount to charge differs from the saved account (day tax change). */
    amountChangeNotice?: string | null;
-   beforePaymentEffects?: (paymentIds:string[],paymentMethods?:string[],voluntaryTip?:number) => Promise<PaymentEffectsFence>;
+   beforePaymentEffects?: (paymentIds:string[],paymentMethods:string[],voluntaryTip:number,validateTenders:ValidateCheckoutTenders) => Promise<PaymentEffectsFence | null>;
    validatePaymentAuthority?: (voluntaryTip?:number) => Promise<void>;
    themeColor: string;
    customer?: Customer | null;
@@ -277,7 +282,7 @@ type GatewayProgressOverlayState = {
 
 import SupervisorAuthModal from './SupervisorAuthModal';
 
-const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = false, openingTrace, receiptOnlyInitialTransaction, retainedPaymentIntent, recoverCommittedReceipt, total, items, taxAmount = 0, currencySymbol, config, onClose, onConfirm, paymentOperationId, paymentOperationDate, onFiscalAttemptClosed, offlineFiscalReserve, amountChangeNotice, beforePaymentEffects, validatePaymentAuthority, themeColor, customer, isDelinquent, users, isMaster, currentUser, roles, isRestaurantMode, isInstallmentPayment = false, paymentIdNamespace }) => {
+const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = false, openingTrace, receiptOnlyInitialTransaction, retainedPaymentIntent, retainedOfflineCash, recoverCommittedReceipt, total, items, taxAmount = 0, currencySymbol, config, onClose, onConfirm, paymentOperationId, paymentOperationDate, onFiscalAttemptClosed, offlineFiscalReserve, amountChangeNotice, beforePaymentEffects, validatePaymentAuthority, themeColor, customer, isDelinquent, users, isMaster, currentUser, roles, isRestaurantMode, isInstallmentPayment = false, paymentIdNamespace }) => {
    const receiptOnly=Boolean(receiptOnlyInitialTransaction);
    markRenderStart('PAYMENT_MODAL');
    useLayoutEffect(() => markRenderEnd('PAYMENT_MODAL'));
@@ -319,6 +324,11 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
       if(retainedPaymentIntent?.receipt){setCompletedTransaction(retainedPaymentIntent.receipt);setIsSuccessScreen(true);return;}
       if(retainedPaymentIntent?.phase==='EFFECT_POSSIBLE'&&retainedPaymentIntent.payments.every(payment=>payment.method==='CASH'))setPayments(current=>current.length?current:retainedPaymentIntent.payments);
    },[retainedPaymentIntent]);
+   useEffect(()=>{
+      if (!retainedOfflineCash) return;
+      setPayments([retainedOfflineCash]);
+      setInputAmount('');
+   },[retainedOfflineCash]);
 
    const userPermissions = useMemo(() => {
       if (!currentUser) return [];
@@ -1078,6 +1088,7 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
    };
 
    const handleRemovePayment = (id: string) => {
+      if (retainedOfflineCash) return;
       setPayments(prev => prev.filter(p => p.id !== id));
       setCardOutcome(prev => (prev && prev.payment.id === id ? null : prev));
    };
@@ -1101,7 +1112,8 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
          total:context.total,voluntaryTip:context.voluntaryTip,customerId:context.customerId,currency:context.currency,
       });
       const operationTags=(context:any)=>(context.items||[]).map((line:any)=>line.fiscalCheckoutOperationId??null);
-      let identity=commercialIdentity(finalizationContextRef.current),originalTags=JSON.stringify(operationTags(finalizationContextRef.current));
+      const identity=commercialIdentity(finalizationContextRef.current);
+      let originalTags=JSON.stringify(operationTags(finalizationContextRef.current));
       const assertContext=(fence?:PaymentEffectsFence)=>{
          const current=finalizationContextRef.current;
          if(!finalizationMountedRef.current||commercialIdentity(current)!==identity)throw Error('PAYMENT_CONFIRM_CONTEXT_CHANGED');
@@ -1120,7 +1132,7 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
          if(recovered){setCompletedTransaction(recovered);setIsSuccessScreen(true);setSuccessNotice(null);return;}
          assertContext();
       }
-      if (!canFinalize && !paymentOperationId) {
+      if (!canFinalize && !paymentOperationId && !retainedOfflineCash) {
          alert("Monto insuficiente");
          return;
       }
@@ -1140,101 +1152,117 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
       markInteractionStateUpdate(trace, 3);
       let releasePaymentFence: PaymentEffectsFence | undefined;
       try {
-         recordCheckoutDiagnostic('CHECKOUT_PAYMENT_PREPARATION_START');
-         if (beforePaymentEffects) releasePaymentFence = await beforePaymentEffects(payments.map(payment=>payment.id),[...payments.map(payment=>payment.method),...(canFinalizeWithTypedAmount?[activeRuntimeMethod]:[])],voluntaryTip);
-         recordCheckoutDiagnostic('CHECKOUT_PAYMENT_PREPARATION_DONE');
-         workflowPaymentFenceRef.current=releasePaymentFence||null;
-         // The fiscal checkout reservation legitimately assigns the operation tag to the items.
-         // Adopt the prepared state as the baseline; the guard still rejects later changes.
-         identity=commercialIdentity(finalizationContextRef.current);
-         originalTags=JSON.stringify(operationTags(finalizationContextRef.current));
-         assertContext(releasePaymentFence);
-         const completed = releasePaymentFence?.completedTransaction;
-         const recoveringPayment=Boolean(releasePaymentFence?.recoveryPayments);
-         let paymentsToConfirm = completed?.payments || releasePaymentFence?.recoveryPayments || payments;
-         if(recoveringPayment)setSuccessNotice('Se está recuperando el efectivo del intento anterior. No vuelva a cobrarlo.');
-         if (!completed && !canFinalize) { alert('Monto insuficiente'); return; }
-         if (!completed && isCreditActionBlocked) { setFinalizeError('Límite de crédito excedido. Requiere autorización.'); requestSupervisor('CREDIT_OVERRIDE'); return; }
-         if (!completed) {
-
-         // UX: If cashier typed an amount but didn't press "Agregar",
-         // auto-create the payment entry so "Finalizar Venta" still works.
-         if (canFinalizeWithTypedAmount&&!recoveringPayment) {
-            if (!activePaymentMethod) {
-               setFinalizeError('Seleccione un método de pago.');
-               return;
+         let validatedTenders: PaymentEntry[] | null = null;
+         const validateTenders: ValidateCheckoutTenders = async (retained, confirmReceivedCash) => {
+            assertContext();
+            if (confirmReceivedCash && !await clicConfirm('Confirma que ya recibiste el efectivo de este intento. Se recuperará la misma venta.', {
+               title: 'Recuperar cobro en efectivo', confirmLabel: 'Ya recibí el efectivo', cancelLabel: 'Volver',
+            })) return null;
+            assertContext();
+            if (!retained && !canFinalize) { alert('Monto insuficiente'); return null; }
+            if (!retained && isCreditActionBlocked) {
+               setFinalizeError('Límite de crédito excedido. Requiere autorización.');
+               requestSupervisor('CREDIT_OVERRIDE');
+               return null;
             }
+            let paymentsToConfirm = retained || payments;
+            // UX: If cashier typed an amount but didn't press "Agregar",
+            // auto-create the payment entry so "Finalizar Venta" still works.
+            if (canFinalizeWithTypedAmount && !retained) {
+               if (!activePaymentMethod) {
+                  setFinalizeError('Seleccione un método de pago.');
+                  return null;
+               }
 
-            // Permission Check: Credit requires POS_PAY_CREDIT during auto-finalize too
-            if (activeIsCxCCredit && !hasPermission('POS_PAY_CREDIT')) {
-               setFinalizeError(`No tiene permisos para realizar ventas a crédito.`);
-               setIsFinalizing(false);
-               return;
-            }
-
-            // Strict Online Check: Credit and Wallet require connection during finalization too (unless Master)
-            if (!isOnline && !isMaster && activeRequiresOnline) {
-               setFinalizeError(`El pago con ${activePaymentMethod.label} requiere conexión con la Terminal Master.`);
-               setIsFinalizing(false);
-               return;
-            }
-
-            if (activeIsCxCCredit) {
-               const projectedCreditTotal = sumCreditPaymentsBase(payments) + typedAmountInBase;
-               if (!enforceCreditRules(projectedCreditTotal)) {
+               // Permission Check: Credit requires POS_PAY_CREDIT during auto-finalize too
+               if (activeIsCxCCredit && !hasPermission('POS_PAY_CREDIT')) {
+                  setFinalizeError(`No tiene permisos para realizar ventas a crédito.`);
                   setIsFinalizing(false);
-                  return;
+                  return null;
+               }
+
+               // Strict Online Check: Credit and Wallet require connection during finalization too (unless Master)
+               if (!isOnline && !isMaster && activeRequiresOnline) {
+                  setFinalizeError(`El pago con ${activePaymentMethod.label} requiere conexión con la Terminal Master.`);
+                  setIsFinalizing(false);
+                  return null;
+               }
+
+               if (activeIsCxCCredit) {
+                  const projectedCreditTotal = sumCreditPaymentsBase(payments) + typedAmountInBase;
+                  if (!enforceCreditRules(projectedCreditTotal)) {
+                     setIsFinalizing(false);
+                     return null;
+                  }
+               }
+
+               const autoPayment = buildPaymentEntry(activePaymentMethod, typedAmountInSelectedCurrency);
+               paymentsToConfirm = [...payments, autoPayment];
+            }
+
+            const totalCreditCommitted = sumCreditPaymentsBase(paymentsToConfirm);
+            if (totalCreditCommitted > 0) {
+               if (!enforceCreditRules(totalCreditCommitted)) {
+                  setIsFinalizing(false);
+                  return null;
+               }
+
+               paymentsToConfirm = paymentsToConfirm.map((payment) =>
+                  paymentEntryIsCxCCredit(payment)
+                     ? { ...payment, creditOverrideApproved: payment.creditOverrideApproved || canBypassCreditLimit }
+                     : payment
+               );
+            }
+
+            // Zero Price Check
+            const hasZeroPriceItem = items.some(item => item.price === 0);
+            if (hasZeroPriceItem && !hasPermission('POS_ALLOW_ZERO_PRICE') && !isOverrideActive) {
+               setFinalizeError(`Venta contiene artículos con precio en $0.00. Requiere autorización.`);
+               requestSupervisor('CREDIT_OVERRIDE');
+               setIsFinalizing(false);
+               return null;
+            }
+
+            // Final safety check: ensure no CREDIT or WALLET payments are sent while offline (unless Master)
+            if (!isOnline && !isMaster) {
+               const blockedPayment = paymentsToConfirm.find(p =>
+                  p.method === 'CREDIT' ||
+                  p.method === 'WALLET' ||
+                  isLoyaltyRedeemMethod(p.method, p.methodLabel, p.methodId) ||
+                  paymentRequiresGatewayAuthorization(p)
+               );
+               if (blockedPayment) {
+                  setFinalizeError(`El pago con ${blockedPayment.methodLabel} requiere conexión con la Terminal Master.`);
+                  setIsFinalizing(false);
+                  return null;
                }
             }
 
-            const autoPayment = buildPaymentEntry(activePaymentMethod, typedAmountInSelectedCurrency);
-            paymentsToConfirm = [...payments, autoPayment];
-            setPayments(paymentsToConfirm);
-         }
-
-         const totalCreditCommitted = sumCreditPaymentsBase(paymentsToConfirm);
-         if (totalCreditCommitted > 0) {
-            if (!enforceCreditRules(totalCreditCommitted)) {
-               setIsFinalizing(false);
-               return;
+            if(items.some(item=>item.v3SaleAuthority)&&!isRefund&&baseCurrency.code==='DOP'){
+               if(!config||configuredFiscalBaseCurrency(config)!=='DOP')throw Error('FISCAL_WORKFLOW_BASE_CURRENCY_CHANGED');
+               assertDopFiscalSettlement({currency:'DOP',total:effectiveTotalToPay,pendingBalance:sumCreditPaymentsBase(paymentsToConfirm),payments:paymentsToConfirm});
             }
-
-            paymentsToConfirm = paymentsToConfirm.map((payment) =>
-               paymentEntryIsCxCCredit(payment)
-                  ? { ...payment, creditOverrideApproved: payment.creditOverrideApproved || canBypassCreditLimit }
-                  : payment
-            );
-            setPayments(paymentsToConfirm);
-         }
-
-         // Zero Price Check
-         const hasZeroPriceItem = items.some(item => item.price === 0);
-         if (hasZeroPriceItem && !hasPermission('POS_ALLOW_ZERO_PRICE') && !isOverrideActive) {
-            setFinalizeError(`Venta contiene artículos con precio en $0.00. Requiere autorización.`);
-            requestSupervisor('CREDIT_OVERRIDE');
-            setIsFinalizing(false);
-            return;
-         }
-
-         // Final safety check: ensure no CREDIT or WALLET payments are sent while offline (unless Master)
-         if (!isOnline && !isMaster) {
-            const blockedPayment = paymentsToConfirm.find(p =>
-               p.method === 'CREDIT' ||
-               p.method === 'WALLET' ||
-               isLoyaltyRedeemMethod(p.method, p.methodLabel, p.methodId) ||
-               paymentRequiresGatewayAuthorization(p)
-            );
-            if (blockedPayment) {
-               setFinalizeError(`El pago con ${blockedPayment.methodLabel} requiere conexión con la Terminal Master.`);
-               setIsFinalizing(false);
-               return;
-            }
-         }
-
-         if(items.some(item=>item.v3SaleAuthority)&&!isRefund&&baseCurrency.code==='DOP'){
-            if(!config||configuredFiscalBaseCurrency(config)!=='DOP')throw Error('FISCAL_WORKFLOW_BASE_CURRENCY_CHANGED');
-            assertDopFiscalSettlement({currency:'DOP',total:effectiveTotalToPay,pendingBalance:sumCreditPaymentsBase(paymentsToConfirm),payments:paymentsToConfirm});
-         }
+            // Keep React payment state unchanged until the reservation confirms this context.
+            validatedTenders = paymentsToConfirm;
+            return paymentsToConfirm;
+         };
+         recordCheckoutDiagnostic('CHECKOUT_PAYMENT_PREPARATION_START');
+         if (beforePaymentEffects) {
+            releasePaymentFence = await beforePaymentEffects(payments.map(payment=>payment.id),payments.map(payment=>payment.method),voluntaryTip,validateTenders) || undefined;
+            if (!releasePaymentFence) return;
+         } else if (!await validateTenders()) return;
+         recordCheckoutDiagnostic('CHECKOUT_PAYMENT_PREPARATION_DONE');
+         workflowPaymentFenceRef.current=releasePaymentFence||null;
+         assertContext(releasePaymentFence);
+         // The fiscal reservation can add operation tags. Commercial inputs still match.
+         originalTags=JSON.stringify(operationTags(finalizationContextRef.current));
+         const completed = releasePaymentFence?.completedTransaction;
+         const recoveringPayment=Boolean(releasePaymentFence?.recoveryPayments);
+         if (!completed && !validatedTenders && !await validateTenders(releasePaymentFence?.recoveryPayments)) return;
+         let paymentsToConfirm = completed?.payments || validatedTenders;
+         if (!paymentsToConfirm) throw Error('PAYMENT_CONFIRM_CONTEXT_CHANGED');
+         if (recoveringPayment) setSuccessNotice('Se está recuperando el efectivo del intento anterior. No vuelva a cobrarlo.');
+         if (!completed) {
          if(workflowPaymentFenceRef.current?.preparePaymentEffects){
             // Freeze the exact intended tenders, including the auto-created entry,
             // BEFORE a gateway request can occur. Provider outcome fields are additive.
@@ -1256,6 +1284,11 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
             'SYNC_END',
             () => recoveringPayment?Promise.resolve(paymentsToConfirm):authorizePendingGatewayPayments(paymentsToConfirm),
          );
+         if (paymentsToConfirm.length === 1 && releasePaymentFence?.futureCheckout && !isRefund
+            && !releasePaymentFence.preparePaymentEffects && !releasePaymentFence.tablePart
+            && offlineManualCashEvidence(paymentsToConfirm[0], baseCurrency.code)) {
+            paymentsToConfirm = buildPaymentSettlementSummary(paymentsToConfirm, effectiveTotalToPay, baseCurrency.code).payments;
+         }
          setPayments(paymentsToConfirm);
          }
 
@@ -1269,7 +1302,12 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
             // This marker never means that the sale or a receipt has already committed.
             if(!completed&&paymentsToConfirm.length>0){
                recordCheckoutDiagnostic('CHECKOUT_PAYMENT_EFFECT_START');
-               for(const payment of paymentsToConfirm)await workflowPaymentFenceRef.current?.recordPaymentEffect?.(payment.id);
+               for(const payment of paymentsToConfirm){
+                  const evidence = paymentsToConfirm.length === 1 && releasePaymentFence?.futureCheckout && !isRefund
+                     && !releasePaymentFence.preparePaymentEffects && !releasePaymentFence.tablePart
+                     ? offlineManualCashEvidence(payment, baseCurrency.code) : undefined;
+                  await workflowPaymentFenceRef.current?.recordPaymentEffect?.(payment.id, evidence);
+               }
                recordCheckoutDiagnostic('CHECKOUT_PAYMENT_EFFECT_DONE');
             }
             recordCheckoutDiagnostic('CHECKOUT_CONFIRMATION_START');
@@ -1876,12 +1914,13 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
                         </div>
                      )}
                   </div>
+                  {retainedOfflineCash&&<p role="status" className="mb-2 text-xs font-semibold text-amber-800">Efectivo pendiente de conciliación. Recupera la venta solo si ya recibiste ese pago. Si quedó sin cobrar, libera el intento desde Diagnóstico fiscal.</p>}
                   {retainedPaymentIntent?.phase==='EFFECT_POSSIBLE'&&<p role="status" className="mb-2 text-xs font-semibold text-amber-800">Intento anterior de efectivo pendiente. No cobre otra vez; confirme la venta sólo si ya recibió ese efectivo.</p>}
                   </div>
                   <button
                      onClick={handleFinalize}
-                     disabled={(!canFinalize && !paymentOperationId) || isFinalizing || isProcessingGateway || Boolean(cardOutcome)}
-                     className={`payment-finalize-button w-full py-3 rounded-xl md:rounded-2xl font-black text-sm md:text-base text-white transition-all shadow-lg ${(!canFinalize && !paymentOperationId) || isFinalizing || isProcessingGateway ? 'bg-gray-200 text-gray-400 cursor-not-allowed' : `${isRefund ? 'bg-rose-600 hover:bg-rose-700' : `${themeBgClass} hover:brightness-110`}`}`}
+                     disabled={(!canFinalize && !paymentOperationId && !retainedOfflineCash) || isFinalizing || isProcessingGateway || Boolean(cardOutcome)}
+                     className={`payment-finalize-button w-full py-3 rounded-xl md:rounded-2xl font-black text-sm md:text-base text-white transition-all shadow-lg ${(!canFinalize && !paymentOperationId && !retainedOfflineCash) || isFinalizing || isProcessingGateway ? 'bg-gray-200 text-gray-400 cursor-not-allowed' : `${isRefund ? 'bg-rose-600 hover:bg-rose-700' : `${themeBgClass} hover:brightness-110`}`}`}
                   >
                      {cardOutcome
                         ? 'CONFIRMA EL COBRO'
@@ -1889,6 +1928,8 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
                         ? 'PROCESANDO TARJETA...'
                         : isFinalizing
                         ? 'PROCESANDO...'
+                        : retainedOfflineCash
+                           ? 'RECUPERAR VENTA'
                         : !canFinalize
                            ? 'PAGO INCOMPLETO'
                            : isRefund

@@ -1,6 +1,7 @@
 import { dbAdapter } from '../db';
 import type { DatabaseAdapter } from '../db/DatabaseAdapter';
 import { isSyncFeatureEnabled } from '../sync/SyncFeatureFlags';
+import { isUnknownCardOutcomeStatus } from '../../utils/cardOutcomeException';
 
 export type PaymentIntentStatus =
     | 'CREATED'
@@ -78,9 +79,22 @@ export class PaymentIntentService {
         }, {});
         if(input.futureCheckout&&!row.intent_id)throw new Error('FISCAL_WORKFLOW_RETIREMENT_FENCED');
         if(input.tablePart&&!row.intent_id)throw new Error('PAYMENT_INTENT_TABLE_PART_REQUIRED');
+        const isFencedUnknown = Boolean(input.futureCheckout && !input.retainedOperation && !input.tablePart && isUnknownCardOutcomeStatus(row.status));
         if ((input.retainedOperation||input.futureCheckout||input.tablePart) && (row.provider !== clean(input.provider) || String(row.integration_id || '') !== clean(input.integrationId)
           || Number(row.amount) !== input.amount || row.currency_code !== clean(input.currencyCode)
-          || !['CREATED','AUTHORIZED'].includes(row.status) || input.futureCheckout&&row.transaction_id!==input.futureCheckout.transactionId)) throw new Error('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
+          || !['CREATED','AUTHORIZED'].includes(row.status) && !isFencedUnknown
+          || input.futureCheckout&&(row.transaction_id!==input.futureCheckout.transactionId||row.payment_id!==clean(input.paymentId)))) throw new Error('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
+        if (isFencedUnknown && input.futureCheckout) {
+            const owner = await this.database.executeSQL!(
+                `SELECT 1 FROM pos_fiscal_checkouts_v2 c
+                 JOIN pos_fiscal_checkout_current_v2 p ON p.checkout_id=c.checkout_id AND p.scope_key=c.scope_key
+                 WHERE c.checkout_id=? AND c.transaction_id=? AND c.phase='EFFECT_POSSIBLE'
+                 AND NOT EXISTS(SELECT 1 FROM pos_fiscal_checkout_retirements_v1 r WHERE r.checkout_id=c.checkout_id COLLATE NOCASE)
+                 AND EXISTS(SELECT 1 FROM json_each(c.checkout_json,'$.paymentIds') refs WHERE refs.value=?)`,
+                [input.futureCheckout.checkoutId, input.futureCheckout.transactionId, clean(input.paymentId)]
+            );
+            if (!owner?.[0]?.values?.length) throw new Error('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
+        }
         if (input.tablePart) {
             const partResult = await this.database.executeSQL!(
                 `SELECT 1 FROM documents d JOIN json_each(json_extract(d.data,'$.paymentFraction.parts')) p
