@@ -70,7 +70,7 @@ async function fixture(candidate = true, channel = 'ERP_ACTIVE') {
   let ranges = 0;
   const db = { get: async (name: string) => clone(collections.get(name) ?? []),
     save: async (name: string, value: unknown) => { await saveBarrier(); saves.push(name); collections.set(name, clone(value)); } };
-  const adapter = { supportsV3ConfigPushAuthority: true, compareAndSwapV3SetupConfig:async(expected:any,next:any,guard:()=>void)=>{
+  const adapter = { supportsV3ConfigPushAuthority: true, readPosSecurityState: async () => [], compareAndSwapV3SetupConfig:async(expected:any,next:any,guard:()=>void)=>{
     assert.deepEqual(collections.get('config'),expected);guard();await db.save('config',next);
   },saveDocumentsAtomically: async (documents: any[], _silent: boolean, replace: string[], authority?:any) => {
     if(authority){assert.deepEqual(collections.get('config'),authority.expectedConfig);authority.assertIdentity();}
@@ -115,7 +115,7 @@ async function fixture(candidate = true, channel = 'ERP_ACTIVE') {
     } }] });
   const lifecycle = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text + `\n//${crypto.randomUUID()}`).toString('base64')}`);
   async function run(scopes: string[], domains: Record<string, unknown>, overrides: Record<string, unknown> = {},
-    snapshotResponse?: () => Response) {
+    snapshotResponse?: (url: string) => Response) {
     const versions = Object.fromEntries(scopes.map(scope => [scope, 1]));
     const event = { id: 'event', event_type: 'CONFIG_PUSH_V2', status: 'PROCESSING', payload: {
       contract_version: 2, snapshot_id: 'snapshot', version_hash: 'hash', versions, scopes, terminal_id: terminalId } };
@@ -124,7 +124,7 @@ async function fixture(candidate = true, channel = 'ERP_ACTIVE') {
     globalThis.fetch = (async (url, init) => {
       calls.push({ url: String(url), init });
       if (String(url).includes('/outbox/pull')) return Response.json({ status: 'success', events: [event], count: 1 });
-      if (String(url).includes('/config-snapshots/')) return snapshotResponse?.() ?? Response.json({ status: 'success', snapshot_id: 'snapshot',
+      if (String(url).includes('/config-snapshots/')) return snapshotResponse?.(String(url)) ?? Response.json({ status: 'success', snapshot_id: 'snapshot',
         version_hash: 'hash', tenant_id: 'tenant', terminal_id: terminalId, versions, scopes, domains, ...overrides });
       if (String(url).includes('/outbox/ack')) { acks.push(JSON.parse(String(init?.body))); return ackResponse(); }
       throw Error('Unexpected route');
@@ -267,6 +267,37 @@ test('candidate 304 and already-applied events retain original no-payload protoc
   }
 });
 
+
+for (const domain of ['fiscal', 'catalog']) {
+  test(`V3 CONFIG_PUSH_V2 requests only authorized ${domain} and terminal_config scopes`, async () => {
+    const f = await fixture();
+    const scopes = [domain, 'terminal_config'];
+    const domains = {
+      [domain]: domain === 'fiscal'
+        ? { document_series: [{ id: 'D', name: 'Document', documentType: 'TICKET' }] }
+        : { users: [{ id: 'U' }], roles: [] },
+      terminal_config: {
+        terminal: { terminal_id: terminalId, config: { session: { autoLockMinutes: 7 } } },
+        resolved: {},
+      },
+    };
+    const downloadedScopes: string[][] = [];
+    const { result, acks } = await f.run(scopes, domains, {}, requestedUrl => {
+      const requested = new URL(requestedUrl).searchParams.get('scopes')?.split(',') ?? [];
+      downloadedScopes.push(requested);
+      if (requested.some(scope => !scopes.includes(scope))) {
+        return Response.json({ code: 'SYNC_SNAPSHOT_SCOPE_FORBIDDEN' }, { status: 403 });
+      }
+      return Response.json({
+        status: 'success', snapshot_id: 'snapshot', version_hash: 'hash', tenant_id: 'tenant', terminal_id: terminalId,
+        versions: { [domain]: 1, terminal_config: 1 }, scopes, domains,
+      });
+    });
+    assert.deepEqual(downloadedScopes, [scopes]);
+    assert.equal(result.applied, 1);
+    assert.equal(acks[0]?.status, 'APPLIED');
+  });
+}
 
 test('V3 catalog changes refresh shared session before projection persistence and ACK, duplicates do not refresh', async () => {
   const f = await fixture();

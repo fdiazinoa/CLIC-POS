@@ -1255,7 +1255,9 @@ const processConfigPushV2Event = async (
     const staleScopesBase = scopes.filter((scope) => scope === 'loyalty'
         ? loyaltyNeedsDownload
         : Number(versions[scope] || 0) > getConfigPushV2LocalVersion(state, scope));
-    const couplesFiscalCatalog = staleScopesBase.some((scope) => scope === 'catalog' || scope === 'fiscal');
+    // Keep the pair atomic only when the ERP snapshot reference authorizes both scopes.
+    const couplesFiscalCatalog = scopes.includes('fiscal') && scopes.includes('catalog')
+        && staleScopesBase.some((scope) => scope === 'catalog' || scope === 'fiscal');
     const staleScopes = couplesFiscalCatalog
         ? Array.from(new Set([...staleScopesBase, 'fiscal', 'catalog']))
         : staleScopesBase;

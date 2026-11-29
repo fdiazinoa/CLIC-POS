@@ -901,7 +901,7 @@ test('CONFIG_PUSH_V2 acopla fiscal y catálogo y confirma después del commit lo
             observe: acks => { observedAcks = acks; },
             onAck: body => { if (body.status === 'APPLIED') atAck = { data: clone([...collections]), state: lifecycle.getConfigPushV2Diagnostics() }; },
             id: 'fiscal-catalog-coupled',
-            scopes: ['catalog'],
+            scopes: ['catalog', 'fiscal'],
             versions: { catalog: 12, fiscal: 8 },
             domains: {
                 fiscal: { taxes: [{ id: taxId, code: '001', name: 'ITBIS', rate: 0.18 }] },
@@ -1253,7 +1253,7 @@ test('CONFIG_PUSH_V2 rejected fiscal/catalog commit cannot acknowledge or activa
     let attempts = 0;
     (dbAdapter as any).saveDocumentsAtomically = async () => { attempts++; throw new Error('DISK_WRITE_FAILED'); };
     try {
-        const { result, acks } = await runEvent({ id: 'rejected-commit', scopes: ['catalog'], versions: { catalog: 12, fiscal: 8 }, domains: { catalog: { products: [{ id: 'product', name: 'Product' }] }, fiscal: { taxes: [] } } });
+        const { result, acks } = await runEvent({ id: 'rejected-commit', scopes: ['catalog', 'fiscal'], versions: { catalog: 12, fiscal: 8 }, domains: { catalog: { products: [{ id: 'product', name: 'Product' }] }, fiscal: { taxes: [] } } });
         assert.equal(attempts, 1);
         assert.equal(result?.applied, 0);
         assert.equal(result?.failed, 1);
