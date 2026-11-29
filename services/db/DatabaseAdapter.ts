@@ -41,11 +41,17 @@ export interface ConfigPushInventoryReceipt {
     inventoryVersion: number;
 }
 
+export interface ConfigPushInventoryAckDisposition {
+    receipt: ConfigPushInventoryReceipt;
+    outcome: 'OUTBOX_FORBIDDEN' | 'ERP_FAILED';
+}
+
 export interface ConfigPushInventoryReceiptStore {
     read(binding: string): Promise<ConfigPushInventoryReceipt | null>;
+    isSuperseded(binding: string, eventId: string): Promise<boolean>;
     commit(receipt: ConfigPushInventoryReceipt, writes: {
         collection: string; value: unknown;
-    }[], assertBinding: () => void): Promise<void>;
+    }[], assertBinding: () => void, supersede?: ConfigPushInventoryAckDisposition): Promise<void>;
     confirm(receipt: ConfigPushInventoryReceipt, assertBinding: () => void): Promise<void>;
 }
 

@@ -325,7 +325,9 @@ export class CapacitorSQLiteAdapter implements DatabaseAdapter {
             const entry = await this.readConfigPushInventoryReceipt(binding);
             return entry?.confirmed ? null : entry?.receipt ?? null;
         }),
-        commit: (receipt, writes, assertBinding) => this.withWriteLock(async () => {
+        isSuperseded: (binding, eventId) => this.withWriteLock(async () =>
+            Boolean(await this.getMetaValue(this.configPushInventorySupersededKey(binding, eventId)))),
+        commit: (receipt, writes, assertBinding, supersede) => this.withWriteLock(async () => {
             const collections = new Set(writes.map(write => write.collection));
             if (!collections.has('productStocks') || collections.size !== writes.length
                 || writes.some(({ collection, value }) => !['productStocks', 'warehouses'].includes(collection) || !Array.isArray(value))) {
@@ -352,7 +354,21 @@ export class CapacitorSQLiteAdapter implements DatabaseAdapter {
                     }
                     return false;
                 }
-                if (current && !current.confirmed) throw new Error('CONFIG_PUSH_V2_INVENTORY_ACK_PENDING');
+                if (await this.getMetaValue(this.configPushInventorySupersededKey(receipt.binding, receipt.eventId))) {
+                    throw new Error('CONFIG_PUSH_V2_INVENTORY_RECEIPT_SUPERSEDED');
+                }
+                if (!current || current.confirmed) {
+                    if (supersede) throw new Error('CONFIG_PUSH_V2_INVENTORY_RECEIPT_CONFLICT');
+                    return;
+                }
+                if (!supersede || JSON.stringify(current.receipt) !== JSON.stringify(supersede.receipt)
+                    || receipt.inventoryVersion <= current.receipt.inventoryVersion) {
+                    throw new Error('CONFIG_PUSH_V2_INVENTORY_ACK_PENDING');
+                }
+                await this.ensureDb().run('INSERT INTO storage_meta (key, value, updatedAt) VALUES (?, ?, ?)', [
+                    this.configPushInventorySupersededKey(receipt.binding, current.receipt.eventId),
+                    JSON.stringify(supersede), now,
+                ], false);
             }, true, async () => assertBinding(), 'configPushInventoryReceipt');
         }),
         confirm: (receipt, assertBinding) => this.withWriteLock(() => this.executeUnlocked([
@@ -366,6 +382,10 @@ export class CapacitorSQLiteAdapter implements DatabaseAdapter {
             if (current?.confirmed) return false;
         }, true, async () => assertBinding(), 'configPushInventoryAck')),
     };
+
+    private configPushInventorySupersededKey(binding: string, eventId: string): string {
+        return `config_push_inventory_ack_superseded:${binding}:${eventId}`;
+    }
 
     private async readConfigPushInventoryReceipt(binding: string): Promise<{
         receipt: ConfigPushInventoryReceipt; confirmed: boolean;

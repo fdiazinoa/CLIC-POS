@@ -5,7 +5,7 @@ import { usesLargeMasterSyncV3Authority } from '../services/sync/LargeMasterSync
 import { syncPolicy } from '../services/sync/SyncProfile';
 import { fetchLargeMasterSyncV3ConfigSnapshot } from '../services/sync/LargeMasterSyncV3ConfigDownload';
 import { isSyncFeatureEnabled } from '../services/sync/SyncFeatureFlags';
-import type { ConfigPushInventoryReceipt } from '../services/db/DatabaseAdapter';
+import type { ConfigPushInventoryAckDisposition, ConfigPushInventoryReceipt } from '../services/db/DatabaseAdapter';
 import { assertLargeMasterSyncV3ConfigWriteDestinations, assertLargeMasterSyncV3IncomingConfigMasters
 } from '../services/sync/LargeMasterSyncV3ConfigPayload';
 import { normalizeErpSyncApiBase, resolveErpSyncApiBase } from './erpBaseUrl';
@@ -1057,11 +1057,27 @@ const bindConfigPushInventoryAck = async (deviceId: string): Promise<ConfigPushI
 const acknowledgeConfigPushInventoryReceipt = async (ack: ConfigPushInventoryAck, receipt: ConfigPushInventoryReceipt) => {
     ack.assertBinding();
     if (ack.binding !== receipt.binding) throw new Error('CONFIG_PUSH_V2_BINDING_CHANGED');
-    const response = await ackErpOutboxEvent(receipt.eventId, 'APPLIED');
+    let response: SyncOutboxAckResponse | null;
+    try {
+        response = await ackErpOutboxEvent(receipt.eventId, 'APPLIED', undefined, 200);
+    } catch (error) {
+        ack.assertBinding();
+        const requestError = error as SyncRequestError;
+        if (requestError.status === 403 && requestError.payload?.status === 'error'
+            && requestError.payload?.message === 'Forbidden' && !requestError.code) {
+            // ERP uses the same response for compacted, absent and forbidden events.
+            return { receipt, outcome: 'OUTBOX_FORBIDDEN' } satisfies ConfigPushInventoryAckDisposition;
+        }
+        throw error;
+    }
     ack.assertBinding();
-    if (response?.status !== 'success' || response.outbox_id !== receipt.eventId || response.applied_status !== 'APPLIED') {
+    if (response?.status !== 'success' || response.outbox_id !== receipt.eventId) {
         throw new Error('CONFIG_PUSH_V2_ACK_RECEIPT_MISMATCH');
     }
+    if (response.applied_status === 'FAILED') {
+        return { receipt, outcome: 'ERP_FAILED' } satisfies ConfigPushInventoryAckDisposition;
+    }
+    if (response.applied_status !== 'APPLIED') throw new Error('CONFIG_PUSH_V2_ACK_RECEIPT_MISMATCH');
     const state = readConfigPushV2State();
     writeConfigPushV2State({
         ...state,
@@ -1075,7 +1091,9 @@ const processConfigPushV2Event = async (
     event: SyncOutboxEvent,
     params: Pick<EnsureLifecycleParams, 'deviceId' | 'terminalId' | 'localTerminalId' | 'terminalName'>,
     binding: ReturnType<typeof getStoredErpSyncBinding>,
-    inventoryAck: ConfigPushInventoryAck | null
+    inventoryAck: ConfigPushInventoryAck | null,
+    recordInventoryAck: boolean,
+    unresolvedAck: ConfigPushInventoryAckDisposition | undefined
 ): Promise<'APPLIED' | 'RETRY'> => {
     if (!isConfigPushV2Enabled()) {
         throw new Error('CONFIG_PUSH_V2_DISABLED');
@@ -1097,8 +1115,10 @@ const processConfigPushV2Event = async (
         await receivePosSecurityV2(event.payload, 'config-push');
         assertBinding();
         try {
-            if (receipt && inventoryAck) await acknowledgeConfigPushInventoryReceipt(inventoryAck, receipt);
-            else await ackErpOutboxEvent(id, 'APPLIED');
+            if (receipt && inventoryAck) {
+                const unresolved = await acknowledgeConfigPushInventoryReceipt(inventoryAck, receipt);
+                if (unresolved) throw new Error('CONFIG_PUSH_V2_INVENTORY_ACK_PENDING');
+            } else await ackErpOutboxEvent(id, 'APPLIED');
         }
         catch (error) {
             assertBinding();
@@ -1170,6 +1190,25 @@ const processConfigPushV2Event = async (
         loyaltyNeedsDownload = Boolean(loyaltyScope.storeId) || version > durableLoyaltyVersion;
         assertBinding();
     }
+    let supersede: ConfigPushInventoryAckDisposition | undefined;
+    if (inventoryAck && scopes.includes('inventory')) {
+        inventoryAck.assertBinding();
+        let pending: ConfigPushInventoryReceipt | null;
+        try {
+            pending = await inventoryAck.store.read(inventoryAck.binding);
+        } catch {
+            return 'RETRY';
+        }
+        inventoryAck.assertBinding();
+        if (pending) {
+            if (!recordInventoryAck || !unresolvedAck || pending.eventId === eventId
+                || pending.eventId !== unresolvedAck.receipt.eventId
+                || event.status !== 'PROCESSING' || !Number.isSafeInteger(versions.inventory)
+                || versions.inventory <= pending.inventoryVersion
+                || state.versionHash === versionHash) return 'RETRY';
+            supersede = unresolvedAck;
+        }
+    }
     const attempts = state.inFlight?.eventId === eventId ? Number(state.inFlight.attempts || 0) : 0;
     setConfigPushV2InFlight(eventId, snapshotId, versionHash, scopes, attempts, null);
 
@@ -1220,6 +1259,7 @@ const processConfigPushV2Event = async (
     const staleScopes = couplesFiscalCatalog
         ? Array.from(new Set([...staleScopesBase, 'fiscal', 'catalog']))
         : staleScopesBase;
+    if (supersede && (staleScopes.length !== 1 || staleScopes[0] !== 'inventory')) return 'RETRY';
     scopes.forEach((scope) => {
         configPushV2Log('config_push_v2_domain_version_compared', {
             reason: 'outbox_event',
@@ -1352,6 +1392,7 @@ const processConfigPushV2Event = async (
             });
 
             assertBinding();
+            if (result.status === 304 && supersede) return 'RETRY';
             if (result.status === 304 && (loyaltyNeedsDownload ||
                 (v3Authority && staleScopesBase.some(scope => ['catalog', 'prices'].includes(scope))))) {
                 throw buildRetryableConfigPushV2Error('SYNC_SNAPSHOT_NOT_READY', 500);
@@ -1459,31 +1500,37 @@ const processConfigPushV2Event = async (
             const nextDomainVersions = { ...(state.domainVersions || {}) };
             let touchedCollections: string[] = [];
             const rollbackJournal: ConfigPushV2RollbackJournal = new Map();
-            await withErpLoyaltyConfigWrite(async () => {
+            const applied = await withErpLoyaltyConfigWrite(async () => {
                 try {
                     assertBinding();
-                        const inventoryVersion = Number(snapshotVersions.inventory ?? versions.inventory);
-                        const inventoryWrites = inventoryAck && scopesToApply.length === 1 && scopesToApply[0] === 'inventory'
-                            && Number.isSafeInteger(inventoryVersion) && inventoryVersion > 0
-                            && inventoryVersion === versions.inventory
-                            && extractMasterNumberRanges(domains.inventory).length === 0
-                            ? await buildConfigPushV2DomainWrites('inventory', domains.inventory)
-                            : [];
-                        if (inventoryAck && inventoryWrites.some(write => write.collection === 'productStocks')) {
-                            inventoryReceipt = { binding: inventoryAck.binding, eventId, snapshotId, versionHash, inventoryVersion };
-                            try {
-                                await inventoryAck.store.commit(inventoryReceipt, inventoryWrites, inventoryAck.assertBinding);
-                            } catch (error) {
-                                inventoryAck.assertBinding();
-                                throw buildRetryableConfigPushV2Error(compactErrorDetail(error), 500);
-                            }
-                            touchedCollections = inventoryWrites.map(write => write.collection);
+                    const inventoryVersion = Number(snapshotVersions.inventory ?? versions.inventory);
+                    const inventoryWrites = inventoryAck && recordInventoryAck && scopesToApply.length === 1 && scopesToApply[0] === 'inventory'
+                        && Number.isSafeInteger(inventoryVersion) && inventoryVersion > 0
+                        && inventoryVersion === versions.inventory
+                        && extractMasterNumberRanges(domains.inventory).length === 0
+                        ? await buildConfigPushV2DomainWrites('inventory', domains.inventory)
+                        : [];
+                    const writesStock = inventoryWrites.some(write => write.collection === 'productStocks');
+                    const snapshotScopes = normalizeConfigPushV2Scopes(snapshotPayload.scopes);
+                    if (supersede && (!writesStock || snapshotPayload.status !== 'success'
+                        || snapshotScopes.length !== 1 || snapshotScopes[0] !== 'inventory'
+                        || snapshotVersions.inventory !== versions.inventory)) return false;
+                    if (inventoryAck && writesStock) {
+                        inventoryReceipt = { binding: inventoryAck.binding, eventId, snapshotId, versionHash, inventoryVersion };
+                        try {
+                            await inventoryAck.store.commit(inventoryReceipt, inventoryWrites, inventoryAck.assertBinding, supersede);
+                        } catch (error) {
+                            inventoryAck.assertBinding();
+                            throw buildRetryableConfigPushV2Error(compactErrorDetail(error), 500);
+                        }
+                        touchedCollections = inventoryWrites.map(write => write.collection);
                     } else if (couplesFiscalCatalog) {
                         touchedCollections = await applyConfigPushV2DomainsAtomically(scopesToApply, domains, assertBinding, configAuthority, loyaltyPolicy?.version);
                     } else {
                         for (const scope of scopesToApply) {
                             assertBinding();
                             touchedCollections.push(...await applyConfigPushV2Domain(scope, domains[scope], rollbackJournal, assertBinding, loyaltyPolicy?.version));
+                        }
                     }
                     if (loyaltyPolicy) {
                         const persisted = await db.get('config') as unknown as BusinessConfig;
@@ -1520,6 +1567,7 @@ const processConfigPushV2Event = async (
                             { resolved: { master_number_ranges: masterNumberRanges } }, terminalId,
                         );
                     }
+                    return true;
                 } catch (error) {
                     assertBinding();
                     if (!couplesFiscalCatalog) {
@@ -1538,12 +1586,13 @@ const processConfigPushV2Event = async (
                     throw error;
                 }
             });
+            if (!applied) return 'RETRY';
 
             assertBinding();
             if (inventoryReceipt) inventoryAck?.assertBinding();
             writeConfigPushV2State({
                 versionHash,
-                domainVersions: {
+                domainVersions: supersede ? nextDomainVersions : {
                     ...nextDomainVersions,
                     ...Object.fromEntries(scopes.filter(scope => scope !== 'loyalty')
                         .map(scope => [scope, Number(versions[scope] || nextDomainVersions[scope] || 0)])),
@@ -2203,7 +2252,7 @@ const fetchLifecycleRequest = async (input: string, init: RequestInit): Promise<
     }
 };
 
-const postJson = async <T>(path: string, body: Record<string, unknown>): Promise<T> => {
+const postJson = async <T>(path: string, body: Record<string, unknown>, expectedSuccessStatus?: number): Promise<T> => {
     const baseUrl = getSyncApiBase();
     if (!baseUrl) {
         throw new Error('ERP sync lifecycle URL is not configured');
@@ -2218,6 +2267,9 @@ const postJson = async <T>(path: string, body: Record<string, unknown>): Promise
         body: JSON.stringify(body),
     });
 
+    if (expectedSuccessStatus && response.ok && response.status !== expectedSuccessStatus) {
+        throw new Error('CONFIG_PUSH_V2_ACK_RECEIPT_MISMATCH');
+    }
     return readJson<T>(response);
 };
 
@@ -2811,7 +2863,8 @@ const pullErpOutbox = async (bindingTerminalId: string | null, deviceId: string)
 const ackErpOutboxEvent = async (
     outboxId: string,
     status: 'APPLIED' | 'FAILED',
-    errorDetail?: string
+    errorDetail?: string,
+    expectedSuccessStatus?: number
 ): Promise<SyncOutboxAckResponse | null> => {
     if (!outboxId) return null;
 
@@ -2830,7 +2883,7 @@ const ackErpOutboxEvent = async (
             tenant_id: binding.tenantId || null,
             terminal_id: binding.terminalId || null,
             device_id: deviceId || null,
-        });
+        }, expectedSuccessStatus);
         configPushV2Log('OUTBOX_ACK_COMPLETED', {
             outbox_id: outboxId,
             status,
@@ -3087,15 +3140,16 @@ export const processErpSyncOutbox = async (
         const inventoryAck = await bindConfigPushInventoryAck(params.deviceId);
         // Disabling new receipts must still allow a previous durable application
         // to close its ACK, even when the server's normal pull is already empty.
-        const recordInventoryAck = isSyncFeatureEnabled('config_push_inventory_ack_recovery') ? inventoryAck : null;
+        const recordInventoryAck = isSyncFeatureEnabled('config_push_inventory_ack_recovery');
         let pendingInventoryReceipt: ConfigPushInventoryReceipt | null = null;
+        let unresolvedAck: ConfigPushInventoryAckDisposition | undefined;
         let recoveredInventoryAck = 0;
         if (inventoryAck) {
             try {
                 pendingInventoryReceipt = await inventoryAck.store.read(inventoryAck.binding);
                 if (pendingInventoryReceipt) {
-                    await acknowledgeConfigPushInventoryReceipt(inventoryAck, pendingInventoryReceipt);
-                    recoveredInventoryAck = 1;
+                    unresolvedAck = await acknowledgeConfigPushInventoryReceipt(inventoryAck, pendingInventoryReceipt);
+                    recoveredInventoryAck = unresolvedAck ? 0 : 1;
                 }
             } catch {
                 configPushV2Log('config_push_v2_retry_scheduled', {
@@ -3156,7 +3210,17 @@ export const processErpSyncOutbox = async (
 	                if (eventType === 'CONFIG_PUSH_V2') {
                     // The receipt has already attempted this ACK in the same cycle.
                     if (event.id === pendingInventoryReceipt?.eventId) continue;
-                    const result = await processConfigPushV2Event(event, params, binding, recordInventoryAck);
+                    if (inventoryAck) {
+                        try {
+                            inventoryAck.assertBinding();
+                            if (await inventoryAck.store.isSuperseded(inventoryAck.binding, event.id)) continue;
+                            inventoryAck.assertBinding();
+                        } catch {
+                            continue;
+                        }
+                    }
+                    const result = await processConfigPushV2Event(event, params, binding, inventoryAck, recordInventoryAck,
+                        outbox?.status === 'success' ? unresolvedAck : undefined);
 	                    if (result === 'APPLIED') {
 	                        applied += 1;
 	                    }
