@@ -5,7 +5,7 @@ import {canonicalDispatchJSON} from './CompanyDispatchEscrowStore';
 import {assertDopFiscalSettlement,configuredFiscalBaseCurrency} from '../fiscal/DopFiscalSettlement';
 import {assertDirectFiscalCharge} from '../fiscal/OfflineFiscalCharge';
 import {assertOfflineFiscalPaymentReceipts} from './OfflineFiscalPaymentAuthority';
-import {assertRetirementHasNoEffects} from './FiscalWorkflowRetirementStore';
+import {allocationRetirementTable,retireOfflineAllocation,sameRetainedManualCash} from './OfflineFiscalAllocationRetirementStore';
 import type {BusinessConfig,FiscalAllocation,FiscalRangeDGII,LocalFiscalBuffer,Transaction} from '../../types';
 import type {FiscalWorkflowCheckoutV2} from '../fiscal/FiscalWorkflowV2Types';
 import {fiscalWorkflowScopeKey} from '../fiscal/FiscalWorkflowV2Types';
@@ -40,11 +40,18 @@ CREATE INDEX IF NOT EXISTS pos_fiscal_pending_active_allocation_v2 ON pos_fiscal
 CREATE INDEX IF NOT EXISTS pos_fiscal_pending_abandoned_v2 ON pos_fiscal_pending_numbers_v2(checkout_id) WHERE state='ABANDONED';
 CREATE INDEX IF NOT EXISTS pos_fiscal_pending_buffer_v2 ON pos_fiscal_pending_numbers_v2(buffer_id,state);
 DROP TRIGGER IF EXISTS pos_pending_number_identity_v2;
-CREATE TRIGGER pos_pending_number_identity_v2 BEFORE UPDATE ON pos_fiscal_pending_numbers_v2 WHEN OLD.checkout_id IS NOT NEW.checkout_id OR OLD.transaction_id IS NOT NEW.transaction_id OR OLD.authorization_id IS NOT NEW.authorization_id OR OLD.account_key IS NOT NEW.account_key OR OLD.issuer_rnc IS NOT NEW.issuer_rnc OR OLD.environment IS NOT NEW.environment OR OLD.buffer_id IS NOT NEW.buffer_id OR OLD.allocation_id IS NOT NEW.allocation_id OR OLD.ncf IS NOT NEW.ncf OR OLD.sequence IS NOT NEW.sequence OR OLD.state IN('CONSUMED','ABANDONED') AND NEW.state<>OLD.state OR OLD.state='EFFECT_POSSIBLE' AND NEW.state NOT IN('EFFECT_POSSIBLE','CONSUMED') AND NOT (NEW.state='ABANDONED' AND OLD.account_key IS NULL AND EXISTS(
+CREATE TRIGGER pos_pending_number_identity_v2 BEFORE UPDATE ON pos_fiscal_pending_numbers_v2 WHEN OLD.checkout_id IS NOT NEW.checkout_id OR OLD.transaction_id IS NOT NEW.transaction_id OR OLD.authorization_id IS NOT NEW.authorization_id OR OLD.account_key IS NOT NEW.account_key OR OLD.issuer_rnc IS NOT NEW.issuer_rnc OR OLD.environment IS NOT NEW.environment OR OLD.buffer_id IS NOT NEW.buffer_id OR OLD.allocation_id IS NOT NEW.allocation_id OR OLD.ncf IS NOT NEW.ncf OR OLD.sequence IS NOT NEW.sequence OR OLD.state IN('CONSUMED','ABANDONED') AND NEW.state<>OLD.state OR OLD.state='EFFECT_POSSIBLE' AND NEW.state NOT IN('EFFECT_POSSIBLE','CONSUMED') AND NOT (NEW.state='ABANDONED' AND OLD.account_key IS NULL AND (EXISTS(
+ SELECT 1 FROM ${allocationRetirementTable} r JOIN pos_fiscal_checkouts_v2 c ON c.checkout_id=r.checkout_id AND c.checkout_json=r.original_identity AND c.scope_key=r.scope_key AND c.phase='EFFECT_POSSIBLE' JOIN pos_fiscal_checkout_current_v2 p ON p.checkout_id=c.checkout_id AND p.scope_key=c.scope_key
+ WHERE r.reason='SUPERVISOR_CONFIRMED_UNPAID' AND r.checkout_id=OLD.checkout_id AND r.transaction_id=OLD.transaction_id AND r.ncf=OLD.ncf
+ AND c.transaction_id=OLD.transaction_id AND r.operation_id=json_extract(c.checkout_json,'$.operationId')
+ AND json_extract(c.checkout_json,'$.allocation.authorizationId')=OLD.authorization_id AND json_extract(c.checkout_json,'$.allocation.allocationId')=OLD.allocation_id
+ AND json_extract(c.checkout_json,'$.allocation.bufferId')=OLD.buffer_id AND json_extract(c.checkout_json,'$.allocation.sequence')=OLD.sequence
+ AND json_extract(c.checkout_json,'$.manualCashPayment.id')=json_extract(c.checkout_json,'$.paymentIds[0]')
+ ) OR EXISTS(
  SELECT 1 FROM pos_absolute_fiscal_recovery_audit_v3 r JOIN pos_fiscal_checkouts_v2 c ON c.checkout_id=r.checkout_id AND c.checkout_json=r.checkout_json AND c.scope_key=r.scope_key AND c.phase='EFFECT_POSSIBLE' JOIN pos_fiscal_checkout_current_v2 p ON p.checkout_id=c.checkout_id AND p.scope_key=c.scope_key
  WHERE r.checkout_id=OLD.checkout_id AND r.transaction_id=OLD.transaction_id AND c.transaction_id=r.transaction_id AND r.operation_id=json_extract(c.checkout_json,'$.operationId') AND r.payment_id=json_extract(c.checkout_json,'$.paymentIds[0]') AND r.authority_hash=json_extract(c.checkout_json,'$.allocation.authorityHash') AND r.authorization_id=OLD.authorization_id AND r.issuer_rnc=OLD.issuer_rnc AND r.environment=OLD.environment AND r.buffer_id=OLD.buffer_id AND r.allocation_id=OLD.allocation_id AND r.ncf=OLD.ncf AND r.sequence=OLD.sequence
  AND (r.checkout_id<>'${ABSOLUTE_FISCAL_OFFLINE_CHECKOUT_ID}' OR EXISTS(SELECT 1 FROM pos_absolute_fiscal_offline_attestation_73896d01_v1 a WHERE a.checkout_id=r.checkout_id AND a.ncf=r.ncf AND a.confirmation_sha256=r.remote_reference))
- )) BEGIN SELECT RAISE(ABORT,'OFFLINE_FISCAL_NUMBER_OWNER_IMMUTABLE');END;
+ ))) BEGIN SELECT RAISE(ABORT,'OFFLINE_FISCAL_NUMBER_OWNER_IMMUTABLE');END;
 CREATE TRIGGER IF NOT EXISTS pos_pending_number_durable_v2 BEFORE DELETE ON pos_fiscal_pending_numbers_v2 BEGIN SELECT RAISE(ABORT,'OFFLINE_FISCAL_NUMBER_OWNER_DURABLE');END;
 `;
 // Older documents omit the prefix and use the fiscal type as their effective prefix.
@@ -244,9 +251,8 @@ export async function prepareAllocationCheckout(sql:SQL,local:OfflineFiscalLocal
   else if(saved.cartIdentity===cartIdentity&&saved.operationId===operationId&&saved.allocation){await assertAllocationCheckout(sql,saved,saved.phase==='EFFECT_POSSIBLE',true);return saved;}
   else if(saved.allocation&&saved.phase==='PREPARED'&&!saved.paymentIds.length){
    if(JSON.parse(saved.cartIdentity).fiscalType==='E34')allocationFail('FISCAL_RETURN_RECOVERY_REQUIRED');
-   await assertRetirementHasNoEffects(sql,{transactionId:saved.transactionId,checkoutId:saved.checkoutId,permitId:saved.checkoutId},{targetedQueues:true});
-   await sql.run("UPDATE pos_fiscal_pending_numbers_v2 SET state='ABANDONED' WHERE checkout_id=? AND state='PREPARED'",[saved.checkoutId],false);
-   await sql.run('DELETE FROM pos_fiscal_checkout_current_v2 WHERE scope_key=? AND checkout_id=?',[key,saved.checkoutId],false);operationId=createUuid();
+   await retireOfflineAllocation(sql,saved);
+   operationId=createUuid();
 
   }else allocationFail('FISCAL_WORKFLOW_CHECKOUT_RECONCILIATION_REQUIRED');
  }
@@ -337,6 +343,7 @@ export async function consumeAllocationNumber(sql:SQL,checkout:FiscalWorkflowChe
  const sourcePaymentIds=new Set(source.payments.map(p=>p.id)),currentPaymentIds=new Set(checkout.paymentIds),priorPartPaymentIds=new Set<string>();
  const accountId=checkout.fiscalSaleContext?.accountId||source.restaurantOrderId;
  if(accountId){const ticketRows=(await sql.query("SELECT data FROM documents WHERE collection_name='parkedTickets' AND doc_id=?",[accountId])).values||[];const ticket=ticketRows[0]&&(ticketRows[0] as {data?:unknown}).data?JSON.parse(String((ticketRows[0] as {data:unknown}).data)):null;for(const part of ticket?.paymentFraction?.parts||[])if(part.status==='PAID'&&part.receiptId)for(const paymentId of part.paymentIDs||[])priorPartPaymentIds.add(String(paymentId));}
+ if(checkout.manualCashPayment&&!sameRetainedManualCash(checkout.manualCashPayment,source.payments.find(payment=>payment.id===checkout.manualCashPayment!.id)))allocationFail('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
  const paymentSetOk=sourcePaymentIds.size===source.payments.length&&source.payments.every(p=>currentPaymentIds.has(p.id)||priorPartPaymentIds.has(p.id))&&[...new Set([...currentPaymentIds,...priorPartPaymentIds])].every(id=>sourcePaymentIds.has(id));
 
  if(checkout.phase!=='EFFECT_POSSIBLE'||!paymentSetOk||(source.documentType!=='TICKET'&&source.documentType!=='REFUND')||(source.documentType==='REFUND'&&(!source.originalTransactionId||source.ncfType!=='E34'))||(source.documentType==='TICKET'&&source.originalTransactionId)||source.reservationId||source.v3ReservationClaimId||source.v3RestoredTicketId||!returnProfile&&source.payments.length===0||source.payments.some(p=>!['CASH','CARD','QR','WALLET','ADVANCE','OTHER','CREDIT','STORE_CREDIT','UBER_EATS',...(returnProfile?['TRANSFER']:[])].includes(p.method))||!returnProfile&&money(Number(source.pendingBalance||0))!==source.payments.filter(p=>p.method==='CREDIT').reduce((sum,p)=>sum+money(p.amount),0)||source.items.length!==cart.items.length||source.items.some(line=>line.quantity<=0||line.articleFormat&&!reservedDispatch||line.recipeDetails?.length||cart.items.filter((old:any)=>old.id===line.id&&old.cartId===line.cartId&&old.quantity===line.quantity&&old.price===line.price&&(!reservedDispatch||allocationLineFormatMatches(old,line,baseCatalogues.get(line.cartId)))&&(reservedDispatch||returnProfile?canonicalDispatchJSON(allocationSelectionTuple(old))===canonicalDispatchJSON(allocationSelectionTuple(line)):JSON.stringify(allocationSelectionTuple(old))===JSON.stringify(allocationSelectionTuple(line)))).length!==1)||(source.customerId||null)!==(cart.customerId||null)||source.ncfType!==cart.fiscalType||money(source.netAmount)+money(source.taxAmount)+money(Number(source.serviceChargeAmount||0))!==money(source.total)||source.payments.filter(p=>p.method!=='CREDIT').reduce((sum,p)=>sum+money(p.amountApplied??p.appliedAmount??p.amount),0)+money(Number(source.pendingBalance||0))+(returnProfile?money(Number(source.returnSettlementV1?.customerCreditAmount||0)):0)!==money(source.total)||!checkout.fiscalSaleContext&&Number(source.serviceChargeAmount||0)!==Number(cart.serviceChargeAmount||0))allocationFail('OFFLINE_FISCAL_SOURCE_UNSUPPORTED');

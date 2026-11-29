@@ -62,16 +62,16 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
       finally { setBusy(null); }
    };
 
-   /** A supervisor with checkout permission authorizes the ERP retirement of a paid attempt. */
-   const requestSupervisor = async (absoluteRecovery = false): Promise<{ actorId: string; pin: string } | null> => {
+   /** Ask a supervisor with checkout permission to authorize recovery. */
+   const requestSupervisor = async (localOnly?: 'ABSOLUTE' | 'ALLOCATION'): Promise<{ actorId: string; pin: string } | null> => {
       const authorized = users.filter(user => {
          const role = roles.find(item => item.id === user.role);
-         return Array.isArray(role?.permissions) && role!.permissions.includes('POS_CHECKOUT' as any) && (!absoluteRecovery || user.isActive !== false);
+         return Array.isArray(role?.permissions) && role!.permissions.includes('POS_CHECKOUT' as any) && (!localOnly || user.isActive !== false);
       });
-      const candidates = authorized.length ? authorized : !absoluteRecovery && currentUser ? [currentUser] : [];
+      const candidates = authorized.length ? authorized : !localOnly && currentUser ? [currentUser] : [];
       if (!candidates.length) { setNote('Ningún usuario de esta caja puede autorizar el cierre del intento.'); return null; }
-      const pin = await clicPrompt(absoluteRecovery
-         ? 'Introduce el PIN de un supervisor con permiso de cobro para registrar esta liberación de Absolute.'
+      const pin = await clicPrompt(localOnly
+         ? 'Introduce el PIN de un supervisor con permiso de cobro para registrar esta liberación local.'
          : 'Este intento ya registró un cobro. Escribe el PIN de un supervisor con permiso de cobro para que el ERP confirme el cierre.', { inputType: 'password', required: true });
       if (!pin) return null;
       const entered = String(pin).trim();
@@ -90,9 +90,28 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
       setBusy('release');
       try {
          setReleaseOffered(false);
+         const { fiscalWorkflowV2Client } = await import('../services/fiscal/FiscalWorkflowV2Client');
+         const local = await fiscalWorkflowV2Client.localCheckout().catch(() => null);
+         if (local?.allocation && (local.phase === 'PREPARED' || local.phase === 'EFFECT_POSSIBLE')) {
+            const ncf = local.allocation.ncf;
+            if (local.phase === 'EFFECT_POSSIBLE' && !local.manualCashPayment) {
+               setNote('El intento tiene un posible pago sin evidencia local suficiente. Verifica si se cobró antes de continuar.');
+               return;
+            }
+            const paidPossible = local.phase === 'EFFECT_POSSIBLE';
+            const operator = paidPossible ? await requestSupervisor('ALLOCATION') : null;
+            if (paidPossible && !operator) return;
+            const confirmed = await clicConfirm(paidPossible
+               ? `Confirma que no se recibió efectivo para el intento ${ncf}. Si el cobro ocurrió, conserva el intento para recuperar el mismo pago.`
+               : `¿Cerrar la reserva pendiente ${ncf}? El POS comprobará si dejó algún efecto y conservará su historial.`);
+            if (!confirmed) return;
+            await fiscalWorkflowV2Client.retirePendingAllocation(local, operator?.actorId);
+            setNote(`Se cerró el intento. El e‑NCF ${ncf} queda disponible si la reserva fiscal sigue vigente.`);
+            setSnapshot(await readSnapshot());
+            return;
+         }
          const confirmed = await clicConfirm('¿Cerrar el intento fiscal pendiente?\n\nLa caja pedirá al ERP que confirme que ese intento nunca emitió comprobante. Si el ERP tiene un documento, no se toca nada y te dirá por qué.');
          if (!confirmed) return;
-         const { fiscalWorkflowV2Client } = await import('../services/fiscal/FiscalWorkflowV2Client');
          // Un intento con cobros ligados solo lo puede cerrar el ERP con autorización de un supervisor.
          const hasPayments = !/^sin pagos$/i.test(snapshot?.payments || 'sin pagos') || !/sin intentos de pago/i.test(snapshot?.paymentIntents || 'sin intentos de pago');
          const operator = hasPayments ? await requestSupervisor() : null;
@@ -104,8 +123,12 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
          const documented = /COMPROBANTE|DOCUMENT|EFFECT|ISSUED|BORN|EMITIDO/i.test(outcome.note);
          setReleaseOffered(!outcome.cancelled && !documented);
          setSnapshot(await readSnapshot());
-      } catch (error) { setNote(error instanceof Error ? error.message : String(error)); }
-      finally { setBusy(null); }
+      } catch (error) {
+         const code = error instanceof Error ? error.message : String(error);
+         setNote(code === 'OFFLINE_FISCAL_ABANDON_NOT_SAFE'
+            ? 'El POS conservó el intento porque no pudo comprobar que se puede cerrar. Revisa el cobro guardado en esta caja.'
+            : code);
+      } finally { setBusy(null); }
    };
 
    /** Break-glass: only when the ERP retirement service answers DISABLED/UNAVAILABLE, the attempt
@@ -169,7 +192,7 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
          if (confirmation === null) return;
          const tokenFormat = offlineAttestation ? /^offline\.\d{13}\.[a-f0-9]{128}$/ : /^\d{13}\.[a-f0-9]{128}$/;
          if (!tokenFormat.test(confirmation.trim())) { setNote('El formato de la confirmación firmada no es válido.'); return; }
-         const operator = await requestSupervisor(true);
+         const operator = await requestSupervisor('ABSOLUTE');
          if (!operator) return;
          const confirmed = await clicConfirm('¿Liberar el intento verificado de Absolute? Se conservarán el intento y la evidencia de la autorización.');
          if (!confirmed) return;
