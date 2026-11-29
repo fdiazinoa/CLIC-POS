@@ -409,6 +409,60 @@ test('audited Absolute release leaves the exact identity fenced and E32 availabl
  assert.notEqual(next.checkoutId,absoluteCheckoutId);
 });
 
+test('Absolute follow-up retires the scoped unpaid attempt with revoked authority and preserves both immutable ledgers',async t=>{
+ const f=await absoluteFixture(t);
+ await f.release();
+ const prior=f.sql.prepare('SELECT * FROM pos_absolute_fiscal_recovery_v2').get();
+ const fiscalDocuments=()=>f.sql.prepare("SELECT doc_id,data FROM documents WHERE collection_name IN ('localFiscalBuffer','fiscalAllocations','fiscalRanges') ORDER BY doc_id").all();
+ const checkoutId='73896d01-0000-4000-8000-000000000001';
+ const marker=`${uuid(199)}:payment:0`;
+ let index=0;
+ const randomness=t.mock.method(globalThis.crypto,'randomUUID',()=>index++===0?checkoutId:uuid(196));
+ let checkout;
+ try { checkout=await f.client().reserveOfflineCheckout(identity('absolute-followup'),uuid(197)); }
+ finally { randomness.mock.restore(); }
+ assert.equal(checkout.checkoutId,checkoutId);
+ await f.client().recordPayment(checkout,marker);
+ const candidate=await f.store.readAbsoluteRecoveryCandidate(absoluteScope);
+ assert.ok(candidate);
+ assert.equal(candidate.checkoutId,checkoutId);
+ assert.equal(candidate.ncf,f.candidate.ncf);
+ const before=fiscalDocuments();
+ const authorization=f.sql.prepare('SELECT revoked FROM pos_offline_fiscal_allocations_v2 WHERE authorization_id=?');
+ f.sql.prepare('UPDATE pos_offline_fiscal_allocations_v2 SET revoked=1 WHERE authorization_id=?').run(f.grant.authorizationId);
+ const claims=f.sql.prepare('SELECT state FROM pos_fiscal_pending_numbers_v2 WHERE checkout_id=?');
+ assert.throws(()=>f.sql.prepare("UPDATE pos_fiscal_pending_numbers_v2 SET state='ABANDONED' WHERE checkout_id=?").run(checkoutId), /OWNER_IMMUTABLE/);
+ const release=(confirmation:string)=>f.fixtureStore.releaseAbsoluteRecovery(absoluteScope,candidate,candidate.ncf,confirmation,'Fixture supervisor');
+ await assert.rejects(release(f.confirmation),/REMOTE_CONFIRMATION_INVALID/);
+ f.put('transactions',{id:uuid(198),ncf:candidate.ncf});
+ await assert.rejects(release(await f.sign(Date.now(),candidate)),/LOCAL_RECEIPT_EXISTS/);
+ f.sql.prepare("DELETE FROM documents WHERE collection_name='transactions' AND doc_id=?").run(uuid(198));
+ assert.equal(claims.get(checkoutId)!.state,'EFFECT_POSSIBLE');
+ await release(await f.sign(Date.now(),candidate));
+ assert.equal(claims.get(checkoutId)!.state,'ABANDONED');
+ assert.equal(await f.store.currentCheckout(checkout.scopeKey),null);
+ assert.deepEqual(f.sql.prepare('SELECT * FROM pos_absolute_fiscal_recovery_v2').get(),prior);
+ assert.deepEqual(f.sql.prepare('SELECT checkout_id FROM pos_absolute_fiscal_recovery_audit_v3 ORDER BY checkout_id').all().map(row=>row.checkout_id),[absoluteCheckoutId,checkoutId]);
+ assert.equal(authorization.get(f.grant.authorizationId)!.revoked,1);
+ assert.deepEqual(fiscalDocuments(),before);
+ assert.equal(f.count('sync_outbox_v2'),0);
+ assert.equal(f.sql.prepare("SELECT count(*) n FROM documents WHERE collection_name IN ('transactions','transactionHistory','nativeFiscalReservations')").get()!.n,0);
+ assert.throws(()=>f.sql.prepare("UPDATE pos_absolute_fiscal_recovery_73896d01_v3 SET actor='other'").run(),/RECOVERY_IMMUTABLE/);
+ assert.throws(()=>f.sql.prepare('INSERT INTO pos_fiscal_checkout_current_v2 VALUES(?,?)').run(checkout.scopeKey,checkoutId),/RECOVERY_FENCED/);
+ await assert.rejects(f.store.markPaymentPossible(checkoutId,marker),/OFFLINE_FISCAL_ABANDONED/);
+ assert.throws(()=>f.sql.prepare(`INSERT INTO sync_outbox_v2(event_id,event_type,aggregate_type,aggregate_id,schema_version,payload_json,created_at,updated_at)
+  VALUES('late','SALE_POSTED','TRANSACTION',?,1,'{}','now','now')`).run(checkout.transactionId),/RECOVERY_FENCED/);
+ await assert.rejects(f.store.saveAllocation!(f.grant,f.local,new Date().toISOString()),/AUTHORITY_CHANGED/);
+ const {authorityHash:_oldHash,...original}=f.grant;
+ const reissued={...original,authorizationId:uuid(195)};
+ await f.store.saveAllocation!({...reissued,authorityHash:await allocationHash(reissued)},f.local,new Date().toISOString());
+ assert.equal(authorization.get(f.grant.authorizationId)!.revoked,1);
+ assert.equal((await f.store.allocationAvailability(f.local,'E32'))?.remaining.E32,3);
+ const next=await f.client().reserveOfflineCheckout(identity('confirmed-next'),uuid(194));
+ assert.equal(next.allocation?.ncf,candidate.ncf);
+ assert.notEqual(next.checkoutId,checkoutId);
+});
+
 test('audited Absolute release refuses a stale snapshot, incorrect e-NCF or an existing unbound provider intent',async t=>{
  const f=await absoluteFixture(t);
  const tryRelease=async (confirmation:string)=>f.fixtureStore.releaseAbsoluteRecovery(absoluteScope,f.candidate,f.candidate.ncf,confirmation,'Fixture supervisor');

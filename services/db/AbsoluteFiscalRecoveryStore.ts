@@ -1,4 +1,4 @@
-import { absoluteFiscalRecoveryIdentity } from '../fiscal/AbsoluteFiscalRecoveryIdentity';
+import { ABSOLUTE_FISCAL_FOLLOWUP_PREFIX, absoluteFiscalRecoveryIdentity } from '../fiscal/AbsoluteFiscalRecoveryIdentity';
 import { verifyAbsoluteFiscalConfirmation } from '../fiscal/AbsoluteFiscalRecoveryConfirmation';
 import { cartDigest } from '../fiscal/FiscalWorkflowRetirement';
 import { fiscalWorkflowScopeKey, type FiscalWorkflowCheckoutV2, type FiscalWorkflowScope } from '../fiscal/FiscalWorkflowV2Types';
@@ -15,7 +15,10 @@ const markerPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{
 const fail = (reason: string): never => { throw Error(`ABSOLUTE_FISCAL_RECOVERY_HELD: ${reason}`); };
 const one = async (sql: SQL, statement: string, values: any[] = []) => (await sql.query(statement, values)).values?.[0];
 
-export const ABSOLUTE_FISCAL_RECOVERY_SCHEMA = `
+const firstRecoveryTable = 'pos_absolute_fiscal_recovery_v2';
+const followupRecoveryTable = 'pos_absolute_fiscal_recovery_73896d01_v3';
+
+const firstRecoverySchema = `
 CREATE TABLE IF NOT EXISTS pos_absolute_fiscal_recovery_v2 (
  incident INTEGER PRIMARY KEY CHECK(incident=1), checkout_id TEXT NOT NULL UNIQUE REFERENCES pos_fiscal_checkouts_v2(checkout_id),
  transaction_id TEXT NOT NULL UNIQUE, scope_key TEXT NOT NULL, operation_id TEXT NOT NULL, authorization_id TEXT NOT NULL,
@@ -34,7 +37,19 @@ CREATE TRIGGER IF NOT EXISTS pos_absolute_recovery_pointer_insert_v2 BEFORE INSE
 CREATE TRIGGER IF NOT EXISTS pos_absolute_recovery_pointer_update_v2 BEFORE UPDATE ON pos_fiscal_checkout_current_v2 WHEN EXISTS(SELECT 1 FROM pos_absolute_fiscal_recovery_v2 WHERE checkout_id=OLD.checkout_id COLLATE NOCASE OR checkout_id=NEW.checkout_id COLLATE NOCASE) BEGIN SELECT RAISE(ABORT,'ABSOLUTE_FISCAL_RECOVERY_FENCED');END;
 `;
 
-export const ABSOLUTE_FISCAL_RECOVERY_WRITER_SCHEMA = FISCAL_RETIREMENT_WRITER_SCHEMA
+// Keep the installed ledger and its writer fences intact while granting exactly one new incident.
+const followupSchema = (schema: string) => schema
+    .replaceAll(firstRecoveryTable, followupRecoveryTable)
+    .replace(/CREATE TRIGGER IF NOT EXISTS ([a-z0-9_]+)/g, 'CREATE TRIGGER IF NOT EXISTS $1_73896d01');
+
+export const ABSOLUTE_FISCAL_RECOVERY_SCHEMA = firstRecoverySchema
+    + followupSchema(firstRecoverySchema).replace("496e3827-", ABSOLUTE_FISCAL_FOLLOWUP_PREFIX)
+    + `
+CREATE VIEW IF NOT EXISTS pos_absolute_fiscal_recovery_audit_v3 AS
+    SELECT * FROM ${firstRecoveryTable} UNION ALL SELECT * FROM ${followupRecoveryTable};
+`;
+
+const firstRecoveryWriterSchema = FISCAL_RETIREMENT_WRITER_SCHEMA
     .replaceAll('retired_', 'absolute_recovered_')
     .replaceAll('pos_fiscal_checkout_retirements_v1', 'pos_absolute_fiscal_recovery_v2')
     .replaceAll('permit_id', 'operation_id')
@@ -43,6 +58,8 @@ export const ABSOLUTE_FISCAL_RECOVERY_WRITER_SCHEMA = FISCAL_RETIREMENT_WRITER_S
     .replaceAll('IN (r.transaction_id,r.checkout_id,r.operation_id)', 'IN (r.transaction_id,r.checkout_id,r.operation_id,r.payment_id)')
     .replaceAll('FISCAL_WORKFLOW_RETIREMENT_FENCED', 'ABSOLUTE_FISCAL_RECOVERY_FENCED')
     + ['INSERT', 'UPDATE'].map(event => `CREATE TRIGGER IF NOT EXISTS pos_absolute_recovery_payment_${event.toLowerCase()}_v2 BEFORE ${event} ON payment_intents_v2 WHEN EXISTS(SELECT 1 FROM pos_absolute_fiscal_recovery_v2 WHERE payment_id=NEW.payment_id COLLATE NOCASE) BEGIN SELECT RAISE(ABORT,'ABSOLUTE_FISCAL_RECOVERY_FENCED');END;`).join('\n');
+
+export const ABSOLUTE_FISCAL_RECOVERY_WRITER_SCHEMA = firstRecoveryWriterSchema + '\n' + followupSchema(firstRecoveryWriterSchema);
 
 export async function absoluteFiscalRecoveryCandidate(checkout: FiscalWorkflowCheckoutV2 | null, scope: FiscalWorkflowScope): Promise<AbsoluteFiscalRecoveryCandidate | null> {
     const identity = absoluteFiscalRecoveryIdentity(scope, checkout);
@@ -70,8 +87,11 @@ export async function releaseAbsoluteFiscalAttempt(sql: SQL, scope: FiscalWorkfl
     const config = await one(sql, "SELECT data FROM documents WHERE collection_name='config' AND doc_id='current'");
     const local = await offlineFiscalAuthorityFromConfig(JSON.parse(config?.data ?? 'null'));
     if (fiscalWorkflowScopeKey(local.scope) !== scopeKey || local.issuerRnc !== '131397662' || local.environment !== 2) fail('LOCAL_AUTHORITY_MISMATCH');
+    const followup = checkout.checkoutId.startsWith(ABSOLUTE_FISCAL_FOLLOWUP_PREFIX);
     const grantRow = await one(sql, 'SELECT * FROM pos_offline_fiscal_allocations_v2 WHERE authorization_id=? AND scope_key=?', [allocation.authorizationId, scopeKey]);
-    if (!grantRow || grantRow.revoked !== 0) fail('LOCAL_GRANT_UNAVAILABLE');
+    // A revoked grant proves historical ownership for this retirement only. Issuance still
+    // requires a valid current grant from the ERP, and this transaction does not renew one.
+    if (!grantRow || (grantRow.revoked !== 0 && (!followup || grantRow.revoked !== 1))) fail('LOCAL_GRANT_UNAVAILABLE');
     const grant: OfflineFiscalAllocation = JSON.parse(grantRow.authority_json);
     const { authorityHash, ...unsigned } = grant;
     if (grant.contractVersion !== 2 || grant.authorizationKind !== 'OFFLINE_FISCAL_ALLOCATION_V2' || grant.provider !== 'MSELLER' || grant.issuerRnc !== local.issuerRnc || grant.environment !== local.environment
@@ -99,7 +119,8 @@ export async function releaseAbsoluteFiscalAttempt(sql: SQL, scope: FiscalWorkfl
     await assertRetirementHasNoEffects(sql, { checkoutId: checkout.checkoutId, transactionId: checkout.transactionId, permitId: checkout.operationId }, { targetedQueues: true });
     await assertRetirementHasNoEffects(sql, { checkoutId: checkout.checkoutId, transactionId: checkout.transactionId, permitId: marker }, { targetedQueues: true });
 
-    await sql.run(`INSERT INTO pos_absolute_fiscal_recovery_v2(incident,checkout_id,transaction_id,scope_key,operation_id,authorization_id,issuer_rnc,environment,allocation_id,buffer_id,authority_hash,ncf,sequence,payment_id,checkout_json,actor,created_at,remote_reference,reason)
+    const auditTable = followup ? followupRecoveryTable : firstRecoveryTable;
+    await sql.run(`INSERT INTO ${auditTable}(incident,checkout_id,transaction_id,scope_key,operation_id,authorization_id,issuer_rnc,environment,allocation_id,buffer_id,authority_hash,ncf,sequence,payment_id,checkout_json,actor,created_at,remote_reference,reason)
         VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'SUPERVISOR_CONFIRMED_UNPAID_AND_REMOTE_ABSENT')`,
     [checkout.checkoutId, checkout.transactionId, scopeKey, checkout.operationId, allocation.authorizationId, local.issuerRnc, local.environment,
         allocation.allocationId, allocation.bufferId, authorityHash, allocation.ncf, allocation.sequence, marker, row.checkout_json, actor, new Date().toISOString(), remoteReference], false);

@@ -216,7 +216,7 @@ async function assertOfflineCheckoutAuthority(sql:Connection,checkout:FiscalWork
  return lease;
 }
 
-async function assertNotAbandoned(sql:Connection,checkoutId:string){if((await sql.query('SELECT 1 FROM pos_offline_fiscal_abandoned_v1 WHERE checkout_id=? COLLATE NOCASE UNION ALL SELECT 1 FROM pos_absolute_fiscal_recovery_v2 WHERE checkout_id=? COLLATE NOCASE',[checkoutId,checkoutId])).values?.length)throw Error('OFFLINE_FISCAL_ABANDONED');}
+async function assertNotAbandoned(sql:Connection,checkoutId:string){if((await sql.query('SELECT 1 FROM pos_offline_fiscal_abandoned_v1 WHERE checkout_id=? COLLATE NOCASE UNION ALL SELECT 1 FROM pos_absolute_fiscal_recovery_audit_v3 WHERE checkout_id=? COLLATE NOCASE',[checkoutId,checkoutId])).values?.length)throw Error('OFFLINE_FISCAL_ABANDONED');}
 
 /** Uses the caller-owned writer transaction. Never opens, commits or releases a transaction. */
 export async function reserveFiscalWorkflowCheckoutInTransaction(sql:Connection,scopeKey:string,cartIdentity:string,selection?:{operationKind:'RETURN'|'VOID';originalReference:NonNullable<FiscalWorkflowPermitV2['originalReference']>},operationId?:string,options?:FiscalWorkflowReserveOptions):Promise<FiscalWorkflowCheckoutV2>{
