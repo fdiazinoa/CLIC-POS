@@ -1,7 +1,7 @@
-import { ABSOLUTE_FISCAL_FOLLOWUP_PREFIX, absoluteFiscalRecoveryIdentity } from '../fiscal/AbsoluteFiscalRecoveryIdentity';
+import { ABSOLUTE_FISCAL_FOLLOWUP_PREFIX, ABSOLUTE_FISCAL_OFFLINE_CHECKOUT_ID, ABSOLUTE_FISCAL_OFFLINE_NCF, absoluteFiscalRecoveryIdentity } from '../fiscal/AbsoluteFiscalRecoveryIdentity';
 import { verifyAbsoluteFiscalConfirmation } from '../fiscal/AbsoluteFiscalRecoveryConfirmation';
 import { cartDigest } from '../fiscal/FiscalWorkflowRetirement';
-import { fiscalWorkflowScopeKey, type FiscalWorkflowCheckoutV2, type FiscalWorkflowScope } from '../fiscal/FiscalWorkflowV2Types';
+import { fiscalWorkflowScopeKey, offlineFiscalAllocationRefillKey, type FiscalWorkflowCheckoutV2, type FiscalWorkflowScope } from '../fiscal/FiscalWorkflowV2Types';
 import { allocationHash, type OfflineFiscalAllocation } from '../fiscal/OfflineFiscalAllocation';
 import { offlineFiscalAuthorityFromConfig } from '../fiscal/OfflineFiscalLeaseContext';
 import { assertRetirementHasNoEffects, FISCAL_RETIREMENT_WRITER_SCHEMA } from './FiscalWorkflowRetirementStore';
@@ -17,6 +17,7 @@ const one = async (sql: SQL, statement: string, values: any[] = []) => (await sq
 
 const firstRecoveryTable = 'pos_absolute_fiscal_recovery_v2';
 const followupRecoveryTable = 'pos_absolute_fiscal_recovery_73896d01_v3';
+const offlineEvidenceTable = 'pos_absolute_fiscal_offline_attestation_73896d01_v1';
 
 const firstRecoverySchema = `
 CREATE TABLE IF NOT EXISTS pos_absolute_fiscal_recovery_v2 (
@@ -47,6 +48,15 @@ export const ABSOLUTE_FISCAL_RECOVERY_SCHEMA = firstRecoverySchema
     + `
 CREATE VIEW IF NOT EXISTS pos_absolute_fiscal_recovery_audit_v3 AS
     SELECT * FROM ${firstRecoveryTable} UNION ALL SELECT * FROM ${followupRecoveryTable};
+CREATE TABLE IF NOT EXISTS ${offlineEvidenceTable} (
+ checkout_id TEXT PRIMARY KEY NOT NULL CHECK(checkout_id='${ABSOLUTE_FISCAL_OFFLINE_CHECKOUT_ID}') REFERENCES ${followupRecoveryTable}(checkout_id),
+ ncf TEXT NOT NULL CHECK(ncf='${ABSOLUTE_FISCAL_OFFLINE_NCF}'), confirmation TEXT NOT NULL CHECK(length(confirmation)=150 AND substr(confirmation,1,8)='offline.' AND substr(confirmation,9,13) NOT GLOB '*[^0-9]*' AND substr(confirmation,22,1)='.' AND substr(confirmation,23) NOT GLOB '*[^0-9a-f]*'),
+ confirmation_sha256 TEXT NOT NULL CHECK(length(confirmation_sha256)=64 AND confirmation_sha256 NOT GLOB '*[^0-9a-f]*'),
+ reason TEXT NOT NULL CHECK(reason='SUPERVISOR_CONFIRMED_UNPAID_ERP_ABSENT_NO_LOCAL_EFFECTS')
+);
+CREATE TRIGGER IF NOT EXISTS pos_absolute_offline_attestation_insert_73896d01 BEFORE INSERT ON ${offlineEvidenceTable} WHEN EXISTS(SELECT 1 FROM ${offlineEvidenceTable}) OR NOT EXISTS(SELECT 1 FROM ${followupRecoveryTable} r WHERE r.checkout_id=NEW.checkout_id AND r.ncf=NEW.ncf AND r.remote_reference=NEW.confirmation_sha256) BEGIN SELECT RAISE(ABORT,'ABSOLUTE_FISCAL_RECOVERY_IMMUTABLE');END;
+CREATE TRIGGER IF NOT EXISTS pos_absolute_offline_attestation_update_73896d01 BEFORE UPDATE ON ${offlineEvidenceTable} BEGIN SELECT RAISE(ABORT,'ABSOLUTE_FISCAL_RECOVERY_IMMUTABLE');END;
+CREATE TRIGGER IF NOT EXISTS pos_absolute_offline_attestation_delete_73896d01 BEFORE DELETE ON ${offlineEvidenceTable} BEGIN SELECT RAISE(ABORT,'ABSOLUTE_FISCAL_RECOVERY_IMMUTABLE');END;
 `;
 
 const firstRecoveryWriterSchema = FISCAL_RETIREMENT_WRITER_SCHEMA
@@ -59,7 +69,13 @@ const firstRecoveryWriterSchema = FISCAL_RETIREMENT_WRITER_SCHEMA
     .replaceAll('FISCAL_WORKFLOW_RETIREMENT_FENCED', 'ABSOLUTE_FISCAL_RECOVERY_FENCED')
     + ['INSERT', 'UPDATE'].map(event => `CREATE TRIGGER IF NOT EXISTS pos_absolute_recovery_payment_${event.toLowerCase()}_v2 BEFORE ${event} ON payment_intents_v2 WHEN EXISTS(SELECT 1 FROM pos_absolute_fiscal_recovery_v2 WHERE payment_id=NEW.payment_id COLLATE NOCASE) BEGIN SELECT RAISE(ABORT,'ABSOLUTE_FISCAL_RECOVERY_FENCED');END;`).join('\n');
 
-export const ABSOLUTE_FISCAL_RECOVERY_WRITER_SCHEMA = firstRecoveryWriterSchema + '\n' + followupSchema(firstRecoveryWriterSchema);
+const offlinePaymentWriterSchema = ['INSERT', 'UPDATE'].map(event => `
+CREATE TRIGGER IF NOT EXISTS pos_absolute_offline_payment_${event.toLowerCase()}_73896d01 BEFORE ${event} ON payment_intents_v2
+WHEN EXISTS(SELECT 1 FROM ${offlineEvidenceTable} a JOIN ${followupRecoveryTable} r ON r.checkout_id=a.checkout_id
+ WHERE NEW.transaction_id=r.transaction_id COLLATE NOCASE OR substr(NEW.payment_id,1,length(r.payment_id)-1)=substr(r.payment_id,1,length(r.payment_id)-1) COLLATE NOCASE)
+BEGIN SELECT RAISE(ABORT,'ABSOLUTE_FISCAL_RECOVERY_FENCED');END;`).join('\n');
+
+export const ABSOLUTE_FISCAL_RECOVERY_WRITER_SCHEMA = firstRecoveryWriterSchema + '\n' + followupSchema(firstRecoveryWriterSchema) + offlinePaymentWriterSchema;
 
 export async function absoluteFiscalRecoveryCandidate(checkout: FiscalWorkflowCheckoutV2 | null, scope: FiscalWorkflowScope): Promise<AbsoluteFiscalRecoveryCandidate | null> {
     const identity = absoluteFiscalRecoveryIdentity(scope, checkout);
@@ -75,7 +91,10 @@ export async function releaseAbsoluteFiscalAttempt(sql: SQL, scope: FiscalWorkfl
     const checkout: FiscalWorkflowCheckoutV2 | null = row ? JSON.parse(row.checkout_json) : null;
     const candidate = await absoluteFiscalRecoveryCandidate(checkout, scope);
     if (!checkout || !candidate || Object.keys(candidate).some(key => candidate[key as keyof AbsoluteFiscalRecoveryCandidate] !== expected[key as keyof AbsoluteFiscalRecoveryCandidate])) fail('CHECKOUT_MISMATCH');
-    if (!await verifyAbsoluteFiscalConfirmation(candidate, confirmation, testPublicKey)) fail('REMOTE_CONFIRMATION_INVALID');
+    const offlineAttestation = checkout.checkoutId === ABSOLUTE_FISCAL_OFFLINE_CHECKOUT_ID;
+    if (!await verifyAbsoluteFiscalConfirmation(candidate, confirmation, testPublicKey)) {
+        fail(offlineAttestation ? 'OFFLINE_ATTESTATION_INVALID' : 'REMOTE_CONFIRMATION_INVALID');
+    }
     const remoteReference = await cartDigest(confirmation);
     if (row.phase !== checkout.phase || row.transaction_id !== checkout.transactionId || row.permit_id !== null || row.cart_identity !== checkout.cartIdentity) fail('CHECKOUT_MISMATCH');
     const allocation = checkout.allocation!;
@@ -98,6 +117,14 @@ export async function releaseAbsoluteFiscalAttempt(sql: SQL, scope: FiscalWorkfl
         || grant.authorizationId !== allocation.authorizationId || fiscalWorkflowScopeKey(grant.scope) !== scopeKey || authorityHash !== allocation.authorityHash || await allocationHash(unsigned) !== authorityHash
         || !grant.allocations.some(member => member.allocationId === allocation.allocationId && member.fiscalRangeId === allocation.fiscalRangeId && member.ncfType === 'E32' && allocation.sequence >= member.start && allocation.sequence <= member.end)
         || allocation.ncf !== `E32${String(allocation.sequence).padStart(10, '0')}`) fail('LOCAL_GRANT_MISMATCH');
+    if (offlineAttestation) {
+        const markedAt = Date.parse(checkout.offlineEffectAt ?? '');
+        if (!/^[0-9a-f]{64}$/.test(checkout.offlineBindingHash ?? '') || !Number.isFinite(markedAt)
+            || checkout.offlineSaleDate !== checkout.offlineEffectAt || !(Date.parse(grant.issuedAt) <= markedAt)) fail('OFFLINE_CHECKOUT_MISMATCH');
+        if (await one(sql, 'SELECT 1 FROM pos_fiscal_permits_v2 WHERE transaction_id=? COLLATE NOCASE OR checkout_id=? COLLATE NOCASE LIMIT 1',
+            [checkout.transactionId, checkout.checkoutId])) fail('ONLINE_PERMIT_EXISTS');
+    }
+
 
     const claim = await one(sql, 'SELECT * FROM pos_fiscal_pending_numbers_v2 WHERE checkout_id=?', [checkout.checkoutId]);
     if (!claim || claim.state !== 'EFFECT_POSSIBLE' || claim.account_key !== null || claim.transaction_id !== checkout.transactionId || claim.authorization_id !== allocation.authorizationId
@@ -108,6 +135,10 @@ export async function releaseAbsoluteFiscalAttempt(sql: SQL, scope: FiscalWorkfl
     }
     if (await one(sql, 'SELECT 1 FROM pos_fiscal_return_attempts_v1 WHERE transaction_id=? LIMIT 1', [checkout.transactionId])) fail('RELATED_CHECKOUT_EXISTS');
     if (await one(sql, 'SELECT 1 FROM payment_intents_v2 WHERE transaction_id=? COLLATE NOCASE OR payment_id=? COLLATE NOCASE LIMIT 1', [checkout.transactionId, marker])) fail('PAYMENT_INTENT_EXISTS');
+    const paymentNamespace = marker.slice(0, -':payment:0'.length);
+    const paymentPrefix = paymentNamespace + ':payment:';
+    if (offlineAttestation && await one(sql, 'SELECT 1 FROM payment_intents_v2 WHERE substr(payment_id,1,length(?))=? COLLATE NOCASE LIMIT 1',
+        [paymentPrefix, paymentPrefix])) fail('PAYMENT_INTENT_EXISTS');
 
     const aliases = [...new Set(Array.from({ length: 10 }, (_, index) => `E32${String(allocation.sequence).padStart(index + 1, '0')}`))];
     const placeholders = aliases.map(() => '?').join(',');
@@ -116,7 +147,8 @@ export async function releaseAbsoluteFiscalAttempt(sql: SQL, scope: FiscalWorkfl
     for (const field of NATIVE_FISCAL_HISTORY_FIELDS) {
         if (await one(sql, `SELECT 1 FROM documents WHERE collection_name IN ('transactions','transactionHistory') AND UPPER(TRIM(json_extract(data,'$.${field}'))) IN (${placeholders}) LIMIT 1`, aliases)) fail('LOCAL_RECEIPT_EXISTS');
     }
-    await assertRetirementHasNoEffects(sql, { checkoutId: checkout.checkoutId, transactionId: checkout.transactionId, permitId: checkout.operationId }, { targetedQueues: true });
+    await assertRetirementHasNoEffects(sql, { checkoutId: checkout.checkoutId, transactionId: checkout.transactionId, permitId: checkout.operationId },
+        { targetedQueues: true, ...(offlineAttestation ? { fiscalNumberAliases: aliases } : {}) });
     await assertRetirementHasNoEffects(sql, { checkoutId: checkout.checkoutId, transactionId: checkout.transactionId, permitId: marker }, { targetedQueues: true });
 
     const auditTable = followup ? followupRecoveryTable : firstRecoveryTable;
@@ -124,9 +156,16 @@ export async function releaseAbsoluteFiscalAttempt(sql: SQL, scope: FiscalWorkfl
         VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'SUPERVISOR_CONFIRMED_UNPAID_AND_REMOTE_ABSENT')`,
     [checkout.checkoutId, checkout.transactionId, scopeKey, checkout.operationId, allocation.authorizationId, local.issuerRnc, local.environment,
         allocation.allocationId, allocation.bufferId, authorityHash, allocation.ncf, allocation.sequence, marker, row.checkout_json, actor, new Date().toISOString(), remoteReference], false);
+    if (offlineAttestation) {
+        await sql.run(`INSERT INTO ${offlineEvidenceTable}(checkout_id,ncf,confirmation,confirmation_sha256,reason)
+            VALUES(?,?,?,?,'SUPERVISOR_CONFIRMED_UNPAID_ERP_ABSENT_NO_LOCAL_EFFECTS')`,
+        [checkout.checkoutId, allocation.ncf, confirmation, remoteReference], false);
+    }
     await sql.run("UPDATE pos_fiscal_pending_numbers_v2 SET state='ABANDONED' WHERE checkout_id=? AND state='EFFECT_POSSIBLE'", [checkout.checkoutId], false);
     if (Number((await one(sql, 'SELECT changes() AS n'))?.n) !== 1) fail('PENDING_NUMBER_NOT_RELEASED');
     await sql.run('DELETE FROM pos_fiscal_checkout_current_v2 WHERE scope_key=? AND checkout_id=?', [scopeKey, checkout.checkoutId], false);
     if (Number((await one(sql, 'SELECT changes() AS n'))?.n) !== 1) fail('CURRENT_CHECKOUT_NOT_RELEASED');
-    return { cartKey: checkout.cartIdentity, paymentNamespace: marker.slice(0, -':payment:0'.length) };
+    // Only forget this terminal's saved request. Renewal still requires distinct ERP authority.
+    if (offlineAttestation) await sql.run('DELETE FROM pos_fiscal_refill_v2 WHERE scope_key=?', [offlineFiscalAllocationRefillKey(local)], false);
+    return { cartKey: checkout.cartIdentity, paymentNamespace };
 }

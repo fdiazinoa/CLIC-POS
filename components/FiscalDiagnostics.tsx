@@ -3,6 +3,7 @@ import { ArrowLeft, RefreshCw, ShieldCheck, ShieldAlert, Eraser, Loader2, Clipbo
 import { clicConfirm, clicPrompt, clicAlert } from '../services/dialog/ClicDialogService';
 import type { RoleDefinition, User } from '../types';
 import type { AbsoluteFiscalRecoveryCandidate } from '../services/db/AbsoluteFiscalRecoveryStore';
+import { ABSOLUTE_FISCAL_OFFLINE_CHECKOUT_ID } from '../services/fiscal/AbsoluteFiscalRecoveryIdentity';
 
 type Snapshot = Awaited<ReturnType<typeof readSnapshot>>;
 
@@ -155,12 +156,19 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
    const releaseAbsolute = async (candidate: AbsoluteFiscalRecoveryCandidate) => {
       setBusy('absolute-recovery');
       try {
-         const observed = await clicPrompt('Verifica que la venta quedó sin cobrar y que la transacción y su e-NCF no figuran en el ERP ni en MSeller. Escribe el e-NCF exacto de la verificación para confirmar.', { required: true });
+         const offlineAttestation = candidate.checkoutId === ABSOLUTE_FISCAL_OFFLINE_CHECKOUT_ID;
+         const verification = offlineAttestation
+            ? 'Confirma que la venta quedó sin cobrar y que la transacción y su e-NCF no figuran en el ERP. El POS comprobará si este intento dejó una venta, un pago o un envío local.'
+            : 'Verifica que la venta quedó sin cobrar y que la transacción y su e-NCF no figuran en el ERP ni en MSeller.';
+         const observed = await clicPrompt(`${verification} Escribe el e-NCF exacto para confirmar.`, { required: true });
          if (observed === null) return;
          if (observed.trim() !== candidate.ncf) { setNote('El e-NCF ingresado no coincide con el intento verificado.'); return; }
-         const confirmation = await clicPrompt('Introduce la confirmación firmada de la consulta al ERP y a MSeller.', { required: true });
+         const confirmation = await clicPrompt(offlineAttestation
+            ? 'Introduce la confirmación firmada de la consulta al ERP y de que la venta quedó sin cobrar.'
+            : 'Introduce la confirmación firmada de la consulta al ERP y a MSeller.', { required: true });
          if (confirmation === null) return;
-         if (!/^\d{13}\.[a-f0-9]{128}$/.test(confirmation.trim())) { setNote('El formato de la confirmación firmada no es válido.'); return; }
+         const tokenFormat = offlineAttestation ? /^offline\.\d{13}\.[a-f0-9]{128}$/ : /^\d{13}\.[a-f0-9]{128}$/;
+         if (!tokenFormat.test(confirmation.trim())) { setNote('El formato de la confirmación firmada no es válido.'); return; }
          const operator = await requestSupervisor(true);
          if (!operator) return;
          const confirmed = await clicConfirm('¿Liberar el intento verificado de Absolute? Se conservarán el intento y la evidencia de la autorización.');

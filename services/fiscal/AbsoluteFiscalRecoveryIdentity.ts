@@ -6,6 +6,8 @@ const terminalId = '31d2162e-1767-4f74-8e72-7c73a3341e96';
 const companyId = '39ac760d-bd18-4611-8251-84eaec00dea1';
 const storeId = '7f3a2d1a-4d10-4f9c-afed-9b4d55f417c2';
 export const ABSOLUTE_FISCAL_FOLLOWUP_PREFIX = '73896d01-';
+export const ABSOLUTE_FISCAL_OFFLINE_CHECKOUT_ID = '73896d01-f5b5-4b1e-894f-72bdbc7d1208';
+export const ABSOLUTE_FISCAL_OFFLINE_NCF = 'E320000000551';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 

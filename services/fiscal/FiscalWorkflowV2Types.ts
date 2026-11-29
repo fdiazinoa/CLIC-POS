@@ -57,6 +57,8 @@ export interface FiscalWorkflowStore {
 }
 
 export const fiscalWorkflowScopeKey=(scope:FiscalWorkflowScope):string=>JSON.stringify(Object.fromEntries(Object.keys(scope).sort().map(key=>[key,(scope as any)[key]])));
+export const offlineFiscalAllocationRefillKey = ({ scope, bindingHash }: { scope: FiscalWorkflowScope; bindingHash: string }): string =>
+    `${fiscalWorkflowScopeKey(scope)}|allocation-v2|${bindingHash}`;
 
 export interface FiscalRetirementProof {schemaVersion:1;commandId:string;checkoutId:string;permitId:string;transactionId:string;originalOperationId:string;cartIdentitySha256:string;reason:'EXPIRED_PREPARED_NO_EFFECTS'}
 export interface FiscalRetirementReceipt extends FiscalRetirementProof {scope:FiscalWorkflowScope;state:'HELD';closedAt:string;historyId:string}

@@ -1,3 +1,4 @@
+import { ABSOLUTE_FISCAL_OFFLINE_CHECKOUT_ID } from '../fiscal/AbsoluteFiscalRecoveryIdentity';
 import { measureSettingsReturnQa } from '../../settingsReturnQaTrace';
 import {issuedBaseLine} from '../dispatch/IssuedDispatchBaseLine';
 import {canonicalDispatchJSON} from './CompanyDispatchEscrowStore';
@@ -42,6 +43,7 @@ DROP TRIGGER IF EXISTS pos_pending_number_identity_v2;
 CREATE TRIGGER pos_pending_number_identity_v2 BEFORE UPDATE ON pos_fiscal_pending_numbers_v2 WHEN OLD.checkout_id IS NOT NEW.checkout_id OR OLD.transaction_id IS NOT NEW.transaction_id OR OLD.authorization_id IS NOT NEW.authorization_id OR OLD.account_key IS NOT NEW.account_key OR OLD.issuer_rnc IS NOT NEW.issuer_rnc OR OLD.environment IS NOT NEW.environment OR OLD.buffer_id IS NOT NEW.buffer_id OR OLD.allocation_id IS NOT NEW.allocation_id OR OLD.ncf IS NOT NEW.ncf OR OLD.sequence IS NOT NEW.sequence OR OLD.state IN('CONSUMED','ABANDONED') AND NEW.state<>OLD.state OR OLD.state='EFFECT_POSSIBLE' AND NEW.state NOT IN('EFFECT_POSSIBLE','CONSUMED') AND NOT (NEW.state='ABANDONED' AND OLD.account_key IS NULL AND EXISTS(
  SELECT 1 FROM pos_absolute_fiscal_recovery_audit_v3 r JOIN pos_fiscal_checkouts_v2 c ON c.checkout_id=r.checkout_id AND c.checkout_json=r.checkout_json AND c.scope_key=r.scope_key AND c.phase='EFFECT_POSSIBLE' JOIN pos_fiscal_checkout_current_v2 p ON p.checkout_id=c.checkout_id AND p.scope_key=c.scope_key
  WHERE r.checkout_id=OLD.checkout_id AND r.transaction_id=OLD.transaction_id AND c.transaction_id=r.transaction_id AND r.operation_id=json_extract(c.checkout_json,'$.operationId') AND r.payment_id=json_extract(c.checkout_json,'$.paymentIds[0]') AND r.authority_hash=json_extract(c.checkout_json,'$.allocation.authorityHash') AND r.authorization_id=OLD.authorization_id AND r.issuer_rnc=OLD.issuer_rnc AND r.environment=OLD.environment AND r.buffer_id=OLD.buffer_id AND r.allocation_id=OLD.allocation_id AND r.ncf=OLD.ncf AND r.sequence=OLD.sequence
+ AND (r.checkout_id<>'${ABSOLUTE_FISCAL_OFFLINE_CHECKOUT_ID}' OR EXISTS(SELECT 1 FROM pos_absolute_fiscal_offline_attestation_73896d01_v1 a WHERE a.checkout_id=r.checkout_id AND a.ncf=r.ncf AND a.confirmation_sha256=r.remote_reference))
  )) BEGIN SELECT RAISE(ABORT,'OFFLINE_FISCAL_NUMBER_OWNER_IMMUTABLE');END;
 CREATE TRIGGER IF NOT EXISTS pos_pending_number_durable_v2 BEFORE DELETE ON pos_fiscal_pending_numbers_v2 BEGIN SELECT RAISE(ABORT,'OFFLINE_FISCAL_NUMBER_OWNER_DURABLE');END;
 `;

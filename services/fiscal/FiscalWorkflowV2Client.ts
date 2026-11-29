@@ -7,7 +7,7 @@ import {assertDopFiscalSettlement} from './DopFiscalSettlement';
 import { setModifierQuantitiesSupported } from '../../utils/modifierQuantitiesCapability';
 import type {OfflineFiscalAllocation} from './OfflineFiscalAllocation';
 import {cartDigest,isExpiredPrepared,retirementReason,validateRetirementReceipt} from './FiscalWorkflowRetirement';
-import {fiscalWorkflowScopeKey} from './FiscalWorkflowV2Types';
+import {fiscalWorkflowScopeKey,offlineFiscalAllocationRefillKey} from './FiscalWorkflowV2Types';
 import type {FiscalRetirementProof,FiscalRetirementRecord} from './FiscalWorkflowV2Types';
 import {matchesPreparedRecovery,hasPreparedSalePermit} from './FiscalWorkflowCheckoutRecovery';
 import {hasFiscalWorkflowCapability,observeFiscalWorkflowCapability} from './FiscalWorkflowV2Capability';
@@ -197,7 +197,7 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
  async prefetchOfflineAllocation():Promise<void>{
   if(allocationPrefetch)return allocationPrefetch;
   allocationPrefetch=(async()=>{const native=store();if(!native?.saveAllocation)return;const local=await readOfflineAuthority(),epoch=generation,captured=readAuth();captured.assertCurrent();
-   const operationKey=fiscalWorkflowScopeKey(local.scope)+'|allocation-v2|'+local.bindingHash,operationId=await native.refillOperation(operationKey);
+   const operationKey=offlineFiscalAllocationRefillKey(local),operationId=await native.refillOperation(operationKey);
    let response;try{response=await request('offline-allocation/authority',{schemaVersion:2,operationId},undefined,ALLOCATION_TIMEOUT_MS);}catch(error){if(error instanceof Error&&error.message==='FISCAL_ALLOCATION_OPERATION_RETIRED')await native.savePermits(operationKey,operationId,[]);throw error;}const {data}=response;
    if(data?.schemaVersion!==2||data.capability!=='OFFLINE_FISCAL_ALLOCATION_V2')fail('OFFLINE_FISCAL_ALLOCATION_INVALID');
    captured.assertCurrent();if(epoch!==generation||JSON.stringify(await readOfflineAuthority())!==JSON.stringify(local))fail('OFFLINE_FISCAL_BINDING_CHANGED');
