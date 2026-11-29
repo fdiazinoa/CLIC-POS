@@ -31,6 +31,9 @@ import {ABSOLUTE_FISCAL_OFFLINE_CHECKOUT_ID,ABSOLUTE_FISCAL_OFFLINE_NCF} from '.
 import {offlineFiscalAllocationRefillKey} from '../services/fiscal/FiscalWorkflowV2Types';
 import {cartDigest} from '../services/fiscal/FiscalWorkflowRetirement';
 import {stableCheckoutAttemptId} from '../utils/checkoutAttemptIdentity';
+import {normalizeTransactionForSync} from '../services/sync/sourceIdentity';
+import {freezeNewV3PaymentTimestamps} from '../services/sync/NewV3PaymentTimestamps';
+import {buildPaymentSettlementSummary,buildTransactionSettlementFields} from '../utils/paymentSettlement';
 const uuid=(n:number)=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`;
 const scope={tenantId:'tenant',companyId:'company',storeId:'store',terminalId:uuid(1),deviceId:'device'};
 const credentialsFor=(scope: {tenantId:string;companyId:string;storeId:string;terminalId:string;deviceId:string})=>({...scope,erpTenantId:scope.tenantId,erpTerminalId:scope.terminalId,deviceToken:'synthetic-device',syncToken:'expired',syncTokenExpiresAt:'2020-01-01',authStatus:'BOUND'});
@@ -452,18 +455,27 @@ test('a provider intent under the same payment namespace blocks local retirement
 test('confirmed cash must close with its original terms after restart, leaving exactly one original receipt and outbox event',async()=>{
  const f=await fixture();try{
   const client=f.client(),checkout=await client.reserveOfflineCheckout(identity('paid'),uuid(320));
-  const payment={id:`${uuid(321)}:payment:0`,method:'CASH' as const,amount:654.9,currencyCode:'DOP',exchangeRate:1,timestamp:new Date().toISOString()};
+  const entered={id:`${uuid(321)}:payment:0`,method:'CASH' as const,methodId:'cash',amount:700,currencyCode:'DOP',exchangeRate:1,timestamp:new Date()};
+  const payment=buildPaymentSettlementSummary([entered],654.9,'DOP').payments[0];
   await client.recordPayment(checkout,payment.id,{manualCashDop:true,payment});
   const reopened=new NativeFiscalWorkflowV2Store(()=>f.bridge,work=>work());
   const retained=(await reopened.currentCheckout(checkout.scopeKey))!;
   const commit=await input(f,retained);
-  for(const item of commit.documents)if(['transactions','transactionHistory'].includes(item.collectionName))item.document.payments=[{...payment,methodId:'changed'}];
+  const document=commit.outboxEvent.payload.transaction;
+  Object.assign(document,buildTransactionSettlementFields([payment],document.total,'DOP'));
+  const [canonical]=freezeNewV3PaymentTimestamps(normalizeTransactionForSync(document),document.payments).payments;
+  assert.equal(Object.hasOwn(canonical,'gatewayProvider'),true);
+  document.payments=[{...canonical,methodId:'changed'}];
   await assert.rejects(f.adapter.commitFinancialTransaction(commit as any),/PAYMENT_INTENT_RECONCILIATION_REQUIRED/);
   assert.equal(f.count('sync_outbox_v2'),0);
-  for(const item of commit.documents)if(['transactions','transactionHistory'].includes(item.collectionName))item.document.payments=[payment];
+  document.payments=[canonical];
   await f.adapter.commitFinancialTransaction(commit as any);
   await assert.rejects(client.retirePendingAllocation(retained,'Fixture supervisor'),/ABANDON_NOT_SAFE/);
   assert.equal((await reopened.readCheckout(checkout.checkoutId))?.allocation?.ncf,checkout.allocation?.ncf);
+  const receipts=f.sql.prepare("SELECT data FROM documents WHERE collection_name='transactions' AND doc_id=?").all(checkout.transactionId);
+  assert.equal(receipts.length,1);
+  const [committed]=JSON.parse(String(receipts[0].data)).payments;
+  assert.deepEqual([committed.id,committed.amount,committed.amountApplied,committed.changeAmount,committed.timestamp],[payment.id,700,654.9,45.1,entered.timestamp.toISOString()]);
   assert.equal(f.count('sync_outbox_v2'),1);
  }finally{f.sql.close();}
 });

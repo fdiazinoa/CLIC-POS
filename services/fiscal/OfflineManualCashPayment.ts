@@ -9,7 +9,7 @@ export function isRecoverableManualCash(payment: PaymentEntry | undefined, expec
       && Number.isFinite(payment.amount) && payment.amount > 0 && payment.exchangeRate === 1
       && (payment.exchange_rate === undefined || payment.exchange_rate === 1)
       && Number.isFinite(new Date(payment.timestamp).getTime()) && !payment.creditOverrideApproved
-      && !payment.paymentIntentId && !Object.keys(payment).some(key => key.startsWith('gateway')));
+      && !payment.paymentIntentId && !Object.entries(payment).some(([key, value]) => key.startsWith('gateway') && value !== undefined));
 }
 
 export function offlineManualCashEvidence(payment: PaymentEntry, baseCurrency: string): OfflineFiscalPaymentEvidence | undefined {

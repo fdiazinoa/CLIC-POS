@@ -3,10 +3,13 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { createContext, Script } from 'node:vm';
 import ts from 'typescript';
-import type { PaymentEntry } from '../types';
+import type { PaymentEntry, Transaction } from '../types';
 import type { FiscalWorkflowCheckoutV2 } from '../services/fiscal/FiscalWorkflowV2Types';
 import { offlineManualCashEvidence, recoverableOfflineCash } from '../services/fiscal/OfflineManualCashPayment';
-import { buildPaymentSettlementSummary } from '../utils/paymentSettlement';
+import { sameRetainedManualCash } from '../services/db/OfflineFiscalAllocationRetirementStore';
+import { freezeNewV3PaymentTimestamps } from '../services/sync/NewV3PaymentTimestamps';
+import { normalizeTransactionForSync } from '../services/sync/sourceIdentity';
+import { buildPaymentSettlementSummary, buildTransactionSettlementFields } from '../utils/paymentSettlement';
 
 const enteredCash: PaymentEntry = {
   id: '81d7b6a1-64da-46f8-a865-12601c102bb1:payment:0', method: 'CASH', methodId: 'cash',
@@ -37,6 +40,27 @@ test('only exact durable ordinary DOP cash is offered to the original cart and k
   assert.equal(offlineManualCashEvidence({ ...tender, gatewayStatus: 'APPROVED' }, 'DOP'), undefined);
   assert.equal(offlineManualCashEvidence({ ...tender, currencyCode: 'USD' }, 'DOP'), undefined);
   assert.equal(offlineManualCashEvidence({ ...tender, timestamp: 'invalid' }, 'DOP'), undefined);
+});
+
+test('normalized POS cash survives the native sale guard with its original ID, amount, change and time', () => {
+  for (const total of [165.20, 115.20]) {
+    const entered = { ...enteredCash, amount: 165.20, amountOriginal: 165.20, timestamp: new Date(enteredCash.timestamp) };
+    const persistedTender = JSON.parse(JSON.stringify(buildPaymentSettlementSummary([entered], total, 'DOP').payments[0]));
+    const draft = { id: 'local-sale', documentType: 'TICKET', items: [], total,
+      ...buildTransactionSettlementFields([entered], total, 'DOP') } as Transaction;
+    const canonical = freezeNewV3PaymentTimestamps(normalizeTransactionForSync(draft), draft.payments).payments[0];
+    assert.equal(Object.hasOwn(canonical, 'gatewayProvider'), true);
+    assert.equal(canonical.gatewayProvider, undefined);
+    assert.equal(canonical.id, persistedTender.id);
+    assert.equal(canonical.amountApplied, total);
+    assert.equal(canonical.changeAmount, Math.round((165.20 - total) * 100) / 100);
+    assert.equal(canonical.timestamp, persistedTender.timestamp);
+    assert.equal(sameRetainedManualCash(persistedTender, canonical), true);
+    assert.equal(sameRetainedManualCash(persistedTender, { ...canonical, gatewayStatus: 'APPROVED' }), false);
+    assert.equal(sameRetainedManualCash(persistedTender, { ...canonical, gatewayProcessedAmount: 0 }), false);
+    assert.equal(sameRetainedManualCash(persistedTender, { ...canonical, gatewayReference: '' }), false);
+    assert.equal(sameRetainedManualCash(persistedTender, { ...canonical, amountApplied: total - 1 }), false);
+  }
 });
 
 function actualModal(options: { retained?: boolean; cashReceived?: boolean; invalidSettlement?: boolean; recoverReceipt?: boolean }) {
