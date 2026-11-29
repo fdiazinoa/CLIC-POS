@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { ArrowLeft, RefreshCw, ShieldCheck, ShieldAlert, Eraser, Loader2, ClipboardCopy } from 'lucide-react';
 import { clicConfirm, clicPrompt, clicAlert } from '../services/dialog/ClicDialogService';
 import type { RoleDefinition, User } from '../types';
+import { canAuthorizeOfflineFiscalRecovery } from '../utils/offlineFiscalRecoveryPermission';
 import type { AbsoluteFiscalRecoveryCandidate } from '../services/db/AbsoluteFiscalRecoveryStore';
 import { ABSOLUTE_FISCAL_OFFLINE_CHECKOUT_ID } from '../services/fiscal/AbsoluteFiscalRecoveryIdentity';
 
@@ -65,21 +66,27 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
    /** Ask a supervisor with checkout permission to authorize recovery. */
    const requestSupervisor = async (localOnly?: 'ABSOLUTE' | 'ALLOCATION'): Promise<{ actorId: string; pin: string } | null> => {
       const authorized = users.filter(user => {
+         if (localOnly === 'ALLOCATION') return canAuthorizeOfflineFiscalRecovery(user, roles);
          const role = roles.find(item => item.id === user.role);
          return Array.isArray(role?.permissions) && role!.permissions.includes('POS_CHECKOUT' as any) && (!localOnly || user.isActive !== false);
       });
       const candidates = authorized.length ? authorized : !localOnly && currentUser ? [currentUser] : [];
       if (!candidates.length) { setNote('Ningún usuario de esta caja puede autorizar el cierre del intento.'); return null; }
-      const pin = await clicPrompt(localOnly
-         ? 'Introduce el PIN de un supervisor con permiso de cobro para registrar esta liberación local.'
-         : 'Este intento ya registró un cobro. Escribe el PIN de un supervisor con permiso de cobro para que el ERP confirme el cierre.', { inputType: 'password', required: true });
+      const prompt = localOnly === 'ALLOCATION'
+         ? 'Introduce el PIN de un supervisor con permisos de cobro y ajustes para registrar la liberación.'
+         : localOnly
+            ? 'Introduce el PIN de un supervisor con permiso de cobro para registrar esta liberación local.'
+            : 'Este intento ya registró un cobro. Escribe el PIN de un supervisor con permiso de cobro para que el ERP confirme el cierre.';
+      const pin = await clicPrompt(prompt, { inputType: 'password', required: true });
       if (!pin) return null;
       const entered = String(pin).trim();
       const supervisor = candidates.find(user => String(user.pin) === entered);
       if (!supervisor) {
          const known = users.find(user => String(user.pin) === entered);
          setNote(known
-            ? `El PIN corresponde a ${known.name}, que no tiene permiso de cobro para autorizar el cierre.`
+            ? localOnly === 'ALLOCATION'
+               ? `El PIN corresponde a ${known.name}, que necesita permisos de cobro y ajustes para autorizar el cierre.`
+               : `El PIN corresponde a ${known.name}, que no tiene permiso de cobro para autorizar el cierre.`
             : 'PIN incorrecto.');
          return null;
       }
@@ -304,7 +311,7 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
             </div>
             <p className="mt-3 flex items-start gap-2 rounded-xl border border-gray-200 bg-white px-4 py-3 text-[11px] font-medium leading-relaxed text-gray-500">
                <ShieldAlert size={14} className="mt-0.5 shrink-0 text-gray-400" />
-               «Cerrar intento pendiente» solo descarta un intento que nunca llegó a tener efecto. Si el intento ya pudo cobrar, la caja se lo dirá y habrá que verificarlo en el ERP: nunca emite ni anula comprobantes por sí solo.
+               «Cerrar intento pendiente» verifica si el intento dejó efectos. En esta caja, un supervisor puede confirmar que no se recibió efectivo para cerrar una reserva local. Los demás intentos con posible cobro requieren conciliación. Este botón conserva el historial fiscal.
             </p>
          </div>
       </div>

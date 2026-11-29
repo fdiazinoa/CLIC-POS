@@ -1,3 +1,5 @@
+import {canAuthorizeOfflineFiscalRecovery} from '../utils/offlineFiscalRecoveryPermission';
+import type {RoleDefinition,User} from '../types';
 import {DISPATCH_POOL_INSTALL_SCHEMA,DISPATCH_STORE_POLICY_SCHEMA_V2} from '../services/db/CompanyDispatchPool';
 import {COMPANY_DISPATCH_ESCROW_SCHEMA} from '../services/db/CompanyDispatchEscrowStore';
 import {LARGE_MASTER_SYNC_V3_SCHEMA_SQL} from '../services/db/LargeMasterSyncV3Schema';
@@ -203,6 +205,26 @@ test('P0-4 diagnostics reports the effective V2 allocation with remaining per ty
   const sourceFile=source('components/FiscalDiagnostics.tsx');
   assert.match(sourceFile,/reserveAvailable/);assert.match(sourceFile,/reserveReason/);assert.match(sourceFile,/paymentIntents/);
  }finally{f.sql.close();}
+});
+
+test('local cash retirement honors the effective active administrator role and denies ordinary cashiers', () => {
+ const roles: RoleDefinition[] = [
+  {id:'admin',name:'Administrator',permissions:['ALL']},
+  {id:'manager',name:'Manager',permissions:['POS_CHECKOUT','SETTINGS_ACCESS']},
+  {id:'cashier',name:'Cashier',permissions:['POS_CHECKOUT']},
+  {id:'settings',name:'Settings',permissions:['SETTINGS_ACCESS']},
+  {id:'disabled',name:'Inactive',permissions:['ALL'],isActive:false},
+ ];
+ const user: User={id:'fixture-user',name:'Fixture',pin:'fixture-pin',role:'cashier'};
+ assert.equal(canAuthorizeOfflineFiscalRecovery({...user,roleId:'admin'},roles),true);
+ assert.equal(canAuthorizeOfflineFiscalRecovery({...user,role:'admin'},roles),true);
+ assert.equal(canAuthorizeOfflineFiscalRecovery({...user,roleId:'manager'},roles),true);
+ assert.equal(canAuthorizeOfflineFiscalRecovery(user,roles),false);
+ assert.equal(canAuthorizeOfflineFiscalRecovery({...user,roleId:'settings'},roles),false);
+ assert.equal(canAuthorizeOfflineFiscalRecovery({...user,roleId:'disabled'},roles),false);
+ assert.equal(canAuthorizeOfflineFiscalRecovery({...user,roleId:'admin',isActive:false},roles),false);
+ assert.equal(canAuthorizeOfflineFiscalRecovery({...user,role:'admin',roleId:'missing'},roles),false);
+ assert.match(source('components/FiscalDiagnostics.tsx'), /localOnly === 'ALLOCATION'\) return canAuthorizeOfflineFiscalRecovery\(user, roles\)/);
 });
 
 test('P0-2/B2 allocation EFFECT_POSSIBLE reads are pure: 0 UPDATE and max_local_ms intact',async()=>{
