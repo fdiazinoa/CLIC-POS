@@ -21,7 +21,7 @@ import {assertTableFiscalSaleContext} from '../../fiscal/OfflineTableFiscalCheck
 import {assertPresentationCommit} from '../../inventoryPresentations/nativeGuard';
 import { NativeFiscalWorkflowV2Store,FISCAL_WORKFLOW_V2_SCHEMA,reserveFiscalWorkflowCheckoutInTransaction,consumeFiscalWorkflowBirth } from '../FiscalWorkflowV2Store';
 import { ABSOLUTE_FISCAL_RECOVERY_RELATED_WRITER_SCHEMA, ABSOLUTE_FISCAL_RECOVERY_WRITER_SCHEMA } from '../AbsoluteFiscalRecoveryStore';
-import { OFFLINE_ALLOCATION_RETIREMENT_WRITER_SCHEMA } from '../OfflineFiscalAllocationRetirementStore';
+import { OFFLINE_ALLOCATION_MARKER_RELATED_WRITER_SCHEMA, OFFLINE_ALLOCATION_RETIREMENT_WRITER_SCHEMA } from '../OfflineFiscalAllocationRetirementStore';
 import {NativeTerminalAuthEvidenceStore,TERMINAL_AUTH_EVIDENCE_SCHEMA} from '../TerminalAuthEvidenceStore';
 import {FISCAL_OUTBOX_SOURCE_SQL,fiscalOutboxSourceParams,captureFiscalOutboxAnchors,type FiscalOutboxAnchor} from '../../fiscal/FiscalAppliedReceiptV2';
 import {assertV3ReservationSource,assertV3ReservationLines,assertV3ReservationInvoice,reservationClaimId} from '../../sync/LargeMasterSyncV3ReservationAuthority';
@@ -1740,6 +1740,7 @@ export class CapacitorSQLiteAdapter implements DatabaseAdapter {
             ${DISPATCH_FINANCIAL_SOURCE_GUARDS}
             ${TRACKING_OPERATION_SCHEMA}
             ${ABSOLUTE_FISCAL_RECOVERY_RELATED_WRITER_SCHEMA}
+            ${OFFLINE_ALLOCATION_MARKER_RELATED_WRITER_SCHEMA}
             ${LARGE_MASTER_SYNC_V3_SCHEMA_SQL}
             ${ARTICLE_FORMATS_SCHEMA}
             ${NATIVE_FISCAL_RECEIPTS_SCHEMA}

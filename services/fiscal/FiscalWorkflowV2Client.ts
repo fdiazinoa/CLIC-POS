@@ -8,13 +8,13 @@ import { setModifierQuantitiesSupported } from '../../utils/modifierQuantitiesCa
 import type {OfflineFiscalAllocation} from './OfflineFiscalAllocation';
 import {cartDigest,isExpiredPrepared,retirementReason,validateRetirementReceipt} from './FiscalWorkflowRetirement';
 import {fiscalWorkflowScopeKey,offlineFiscalAllocationRefillKey} from './FiscalWorkflowV2Types';
-import type {FiscalRetirementProof,FiscalRetirementRecord,OfflineFiscalPaymentEvidence} from './FiscalWorkflowV2Types';
+import type {FiscalRetirementProof,FiscalRetirementRecord,OfflineFiscalPaymentEvidence,OfflineAllocationRetirementApproval} from './FiscalWorkflowV2Types';
 import {matchesPreparedRecovery,hasPreparedSalePermit} from './FiscalWorkflowCheckoutRecovery';
 import {hasFiscalWorkflowCapability,observeFiscalWorkflowCapability} from './FiscalWorkflowV2Capability';
 import type {Transaction} from '../../types';
 import {dbAdapter} from '../db';
 import {createUuid} from '../../utils/uuid';
-import {forgetStableCheckoutAttemptIdIfMatches} from '../../utils/checkoutAttemptIdentity';
+import {forgetStableCheckoutAttemptIdIfMatches,stableCheckoutAttemptId} from '../../utils/checkoutAttemptIdentity';
 import {financialIdentity} from '../db/LargeMasterSyncV3FinancialRetention';
 import {captureFiscalStatusBoundContext} from './FiscalBoundContext';
 import {fiscalStatusSourceChecksum} from './FiscalStatusProof';
@@ -291,12 +291,21 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
   const retired=await native.releaseAbsoluteRecovery(scope,expected,observedNcf,confirmation,actor);
   forgetStableCheckoutAttemptIdIfMatches(retired.cartKey,retired.paymentNamespace);
  },
+ /** A stale UI/localStorage namespace can survive process death after native retirement commits. */
+ async reconcileRetiredOfflinePaymentNamespace(cartIdentity:string,namespace:string):Promise<string>{
+  if(!await store()?.isRetiredOfflineMarkerPayment?.(`${namespace}:payment:0`))return namespace;
+  forgetStableCheckoutAttemptIdIfMatches(cartIdentity,namespace);
+  const next=stableCheckoutAttemptId(cartIdentity,createUuid);
+  if(next!==namespace)return next;
+  // localStorage may be read-only after a restart; the new in-memory namespace still cannot replay the retired one.
+  return createUuid();
+ },
  /** Allocation retirement uses the native proof from the exact local checkout and no remote API. */
- async retirePendingAllocation(expected:FiscalWorkflowCheckoutV2,confirmedUnpaidBy?:string){
+ async retirePendingAllocation(expected:FiscalWorkflowCheckoutV2,approval?:OfflineAllocationRetirementApproval){
   const native=store();
   if(!native?.retireOfflineAllocation)fail('OFFLINE_FISCAL_NATIVE_REQUIRED');
-  await native.retireOfflineAllocation(expected,confirmedUnpaidBy);
-  const paymentId=expected.manualCashPayment?.id;
+  const retired=await native.retireOfflineAllocation(expected,approval);
+  const paymentId=retired?retired.paymentId:expected.manualCashPayment?.id;
   if(paymentId)forgetStableCheckoutAttemptIdIfMatches(expected.cartIdentity,paymentId.replace(/:payment:[0-9]+$/,''));
   if(typeof window!=='undefined'){
    const {scopeKey,checkoutId,operationId,cartIdentity}=expected;

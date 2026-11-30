@@ -7292,6 +7292,14 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       }
       if (processedCart.some(line => line.articleFormat)) await fiscalConfirmation;
       admission.assertCurrent();
+      if (v3Operational && !activeTable && fiscalCompliance.mode === 'ECF') {
+         const cartKey = currentFiscalCheckoutCartIdentity();
+         const current = paymentAttemptRef.current;
+         const id = current?.cartKey === cartKey ? current.id : stableCheckoutAttemptId(cartKey, createUuid);
+         const verifiedId = await fiscalWorkflowV2Client.reconcileRetiredOfflinePaymentNamespace(cartKey, id);
+         admission.assertCurrent();
+         paymentAttemptRef.current = { cartKey, id: verifiedId };
+      }
       setReturnToTableMapAfterPayment(false);
       recordCheckoutDiagnostic('CHECKOUT_OPEN', { items: processedCart, expectedItemCount: cart.length, total: cartTotal, tableId: activeTable?.id, orderId: activeTable?.currentOrderId, terminalId: activeTerminalId });
       expectInteractionDestination(trace, 'PAYMENT_MODAL');

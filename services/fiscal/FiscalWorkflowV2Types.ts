@@ -10,6 +10,9 @@ export interface FiscalWorkflowPreparedRecovery {
 }
 export interface FiscalWorkflowReserveOptions {requirePermit?:boolean;authorityHash?:string;expectedCurrent?:FiscalWorkflowPreparedRecovery;offline?:{authority:import('./OfflineFiscalLease').OfflineFiscalLocalAuthority;leaseId:string;allowPaidRecovery?:boolean;fiscalSaleContext?:import('./OfflineFiscalLease').TableFiscalSaleContext}}
 export interface FiscalWorkflowStateV2 {schemaVersion:2;source:'ERP_POS_FISCAL_WORKFLOW_V2';sourceKind?:'ORDINARY_SOURCE_V2'|'FORMAT_SOURCE_V2'|'RETURN_SOURCE_V1';profile?:string;preparationId?:string;operationKind?:string;originalReference?:import('./FiscalReturnV1').ReturnReference|null;originalReferenceReason?:string|null;documentId?:string;documentDate?:string;mode:'WORKFLOW'|'STATUS_ONLY'|'PREPARED';transactionId:string;workflowId:string|null;permitId:string|null;scope:FiscalWorkflowScope;issuerRnc:string;environment:number;ncf:string;ncfType:string;originalDigestV2:string;checksumV1:string|null;currency:string;exchangeRate:number;total:number;saleEventId:string|null;originalSourceEnvelope:Record<string,any>;state:string;decision:'PENDING'|'ACCEPTED'|'ACCEPTED_CONDITIONAL'|'REJECTED';signature:{schemaVersion:1;qrUrl:string;securityCode:string;signedAt:string}|null;draftRevision:number;buyer:Record<string,string>;projectionDigest:string|null;observationVersion:number;canCorrect:boolean;reason:string|null;history:Array<Record<string,any>>;observedAt:string}
+export interface OfflineMarkerSupervisorApproval { userId:string; pin:string; confirmedNoPayment:true }
+export type OfflineAllocationRetirementApproval = string | OfflineMarkerSupervisorApproval;
+export interface OfflineAllocationRetirementResult { paymentId:string }
 export interface FiscalWorkflowStore {
  readReturnAttempt?(transactionId:string):Promise<import('./FiscalReturnV1').ReturnAttempt|null>;
  saveAllocation?(value:import('./OfflineFiscalAllocation').OfflineFiscalAllocation,authority:import('./OfflineFiscalLease').OfflineFiscalLocalAuthority,serverTime:string):Promise<void>;
@@ -25,7 +28,8 @@ export interface FiscalWorkflowStore {
  releaseAbsoluteRecovery?(scope:FiscalWorkflowScope,expected:import('../db/AbsoluteFiscalRecoveryStore').AbsoluteFiscalRecoveryCandidate,observedNcf:string,confirmation:string,actor:string):Promise<{cartKey:string;paymentNamespace:string}>;
  checkoutForTable?(scopeKey:string,accountId:string,tableId:string):Promise<FiscalWorkflowCheckoutV2|null>;
  abandonedOfflineOperation?(scopeKey:string,operationId:string):Promise<FiscalWorkflowCheckoutV2|null>;
- retireOfflineAllocation?(expected:FiscalWorkflowCheckoutV2,confirmedUnpaidBy?:string):Promise<void>;
+ isRetiredOfflineMarkerPayment?(paymentId:string):Promise<boolean>;
+ retireOfflineAllocation?(expected:FiscalWorkflowCheckoutV2,approval?:OfflineAllocationRetirementApproval):Promise<void|OfflineAllocationRetirementResult>;
  abandonOfflinePrepared?(expected:FiscalWorkflowCheckoutV2):Promise<void>;
  abandonPreparedWithoutEffects?(expected:FiscalWorkflowCheckoutV2,options?:{allowOfflineEffect?:boolean}):Promise<void>;
  releaseAttemptWithoutErp?(expected:FiscalWorkflowCheckoutV2,actor:string,options?:{releasedPayments?:string[]}):Promise<void>;

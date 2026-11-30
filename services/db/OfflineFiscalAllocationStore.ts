@@ -46,7 +46,12 @@ CREATE TRIGGER pos_pending_number_identity_v2 BEFORE UPDATE ON pos_fiscal_pendin
  AND c.transaction_id=OLD.transaction_id AND r.operation_id=json_extract(c.checkout_json,'$.operationId')
  AND json_extract(c.checkout_json,'$.allocation.authorizationId')=OLD.authorization_id AND json_extract(c.checkout_json,'$.allocation.allocationId')=OLD.allocation_id
  AND json_extract(c.checkout_json,'$.allocation.bufferId')=OLD.buffer_id AND json_extract(c.checkout_json,'$.allocation.sequence')=OLD.sequence
- AND json_extract(c.checkout_json,'$.manualCashPayment.id')=json_extract(c.checkout_json,'$.paymentIds[0]')
+ AND (json_extract(c.checkout_json,'$.manualCashPayment.id')=json_extract(c.checkout_json,'$.paymentIds[0]')
+  OR (json_extract(c.checkout_json,'$.manualCashPayment') IS NULL AND json_array_length(c.checkout_json,'$.paymentIds')=1
+   AND EXISTS(SELECT 1 FROM pos_offline_allocation_marker_attestations_v1 m WHERE m.checkout_id=r.checkout_id AND m.scope_key=r.scope_key
+    AND m.transaction_id=r.transaction_id AND m.operation_id=r.operation_id AND m.ncf=r.ncf
+    AND m.authorization_id=OLD.authorization_id AND m.authority_hash=json_extract(c.checkout_json,'$.allocation.authorityHash')
+    AND m.device_id=json_extract(r.scope_key,'$.deviceId') AND m.payment_id=json_extract(c.checkout_json,'$.paymentIds[0]') AND m.payment_prefix=r.payment_prefix)))
  ) OR EXISTS(
  SELECT 1 FROM pos_absolute_fiscal_recovery_audit_v4 r JOIN pos_fiscal_checkouts_v2 c ON c.checkout_id=r.checkout_id AND c.checkout_json=r.checkout_json AND c.scope_key=r.scope_key AND c.phase='EFFECT_POSSIBLE' JOIN pos_fiscal_checkout_current_v2 p ON p.checkout_id=c.checkout_id AND p.scope_key=c.scope_key
  WHERE r.checkout_id=OLD.checkout_id AND r.transaction_id=OLD.transaction_id AND c.transaction_id=r.transaction_id AND r.operation_id=json_extract(c.checkout_json,'$.operationId') AND r.payment_id=json_extract(c.checkout_json,'$.paymentIds[0]') AND r.authority_hash=json_extract(c.checkout_json,'$.allocation.authorityHash') AND r.authorization_id=OLD.authorization_id AND r.issuer_rnc=OLD.issuer_rnc AND r.environment=OLD.environment AND r.buffer_id=OLD.buffer_id AND r.allocation_id=OLD.allocation_id AND r.ncf=OLD.ncf AND r.sequence=OLD.sequence

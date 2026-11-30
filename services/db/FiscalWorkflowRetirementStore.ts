@@ -181,13 +181,24 @@ export async function assertRetirementRecoveryPromotion(sql:SQL,mutations:import
  const absoluteFollowupExists=(await sql.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pos_absolute_fiscal_recovery_73896d01_v3'")).values?.length;
  const absolute28260de7Exists=(await sql.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pos_absolute_fiscal_recovery_28260de7_v4'")).values?.length;
  const retired=(await sql.query('SELECT transaction_id,checkout_id,permit_id FROM pos_fiscal_checkout_retirements_v1'+(abandonedExists?' UNION SELECT transaction_id,checkout_id,permit_id FROM pos_offline_fiscal_abandoned_v1':'')+(absoluteExists?' UNION SELECT transaction_id,checkout_id,operation_id FROM pos_absolute_fiscal_recovery_v2 UNION SELECT transaction_id,checkout_id,payment_id FROM pos_absolute_fiscal_recovery_v2':'')+(absoluteFollowupExists?' UNION SELECT transaction_id,checkout_id,operation_id FROM pos_absolute_fiscal_recovery_73896d01_v3 UNION SELECT transaction_id,checkout_id,payment_id FROM pos_absolute_fiscal_recovery_73896d01_v3':'')+(absolute28260de7Exists?' UNION SELECT transaction_id,checkout_id,operation_id FROM pos_absolute_fiscal_recovery_28260de7_v4':'')+' LIMIT 513')).values||[];
- if(!retired.length)return;if(retired.length>RETIREMENT_SCAN_LIMITS.rows)retirementFail();
+ const markerTable='pos_offline_allocation_marker_attestations_v1';
+ const hasMarkerTable=(await sql.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",[markerTable])).values?.length;
+ const hasMarkerRetirements=hasMarkerTable&&(await sql.query(`SELECT 1 FROM ${markerTable} LIMIT 1`)).values?.length;
+ if(!retired.length&&!hasMarkerRetirements)return;
+ if(retired.length>RETIREMENT_SCAN_LIMITS.rows)retirementFail();
+ const markerCandidates=new Set<string>();
+ const recordMarkerCandidate=(value:unknown)=>{
+  if(hasMarkerRetirements&&typeof value==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?:$|:payment:)/i.test(value)){
+   markerCandidates.add(value.toLowerCase().slice(0,45));
+  }
+ };
  const paymentPrefix=absolute28260de7Exists?(await sql.query('SELECT substr(payment_id,1,length(payment_id)-1) prefix FROM pos_absolute_fiscal_recovery_28260de7_v4')).values?.[0]?.prefix?.toLowerCase():undefined;
  const ids=new Set(retired.flatMap(row=>[row.transaction_id,row.checkout_id,row.permit_id].map(uuidIdentity)));let nodes=0,total=0;
  const scan=(value:any,depth=0,wrappers=0,key=''):void=>{
   if(++nodes>RETIREMENT_SCAN_LIMITS.nodes||depth>64||wrappers>8)retirementFail();
   if(typeof value==='string'){
    if(ids.has(uuidIdentity(value))||paymentPrefix&&value.toLowerCase().startsWith(paymentPrefix))throw Error('FISCAL_WORKFLOW_RETIREMENT_FENCED');
+   recordMarkerCandidate(value);
    if(['document','original','producerInput','configuration','item','body','requestBody','expectedDocument','declarationBody','capture'].includes(key))scan(decode(value),0,wrappers+1);
    else if(typedOriginalText(value)){retirementFail();
    }else if(['submissionBody','packetJson','requestJson','sourceExpected'].includes(key)){let parsed;try{parsed=JSON.parse(value);}catch{return retirementFail();}scan(parsed,0,wrappers+1);}
@@ -196,12 +207,24 @@ export async function assertRetirementRecoveryPromotion(sql:SQL,mutations:import
  const decode=(text:string)=>{if(typeof text!=='string'||new TextEncoder().encode(text).length>RETIREMENT_SCAN_LIMITS.decodedBytes)retirementFail();try{return decodeOriginal(text);}catch{return retirementFail();}};
  if(promoted.length>RETIREMENT_SCAN_LIMITS.rows)retirementFail();
  for(const mutation of promoted){
-  const r=mutation.recoveryOriginal!;if(r.encoding!=='pos.original.typed-json.v1'||r.version!==1||typeof r.bodyBase64!=='string'||r.bodyBase64.length>RETIREMENT_SCAN_LIMITS.encodedBytes)retirementFail();
+  const r=mutation.recoveryOriginal!;
+  recordMarkerCandidate(mutation.document.id);
+  recordMarkerCandidate(r.originalId);
+  if(r.encoding!=='pos.original.typed-json.v1'||r.version!==1||typeof r.bodyBase64!=='string'||r.bodyBase64.length>RETIREMENT_SCAN_LIMITS.encodedBytes)retirementFail();
   let bytes:Uint8Array;try{bytes=decodeBase64(r.bodyBase64);}catch{return retirementFail();}total+=bytes.length;
   if(bytes.length!==r.byteLength||total>RETIREMENT_SCAN_LIMITS.totalBytes||await originalDigest(bytes)!==r.bodySha256)retirementFail();
   let envelope:any;try{envelope=decode(new TextDecoder('utf-8',{fatal:true}).decode(bytes));}catch{return retirementFail();}
   if(envelope?.version!==1||CAPTURE_COLLECTIONS[envelope.collection]!==r.kind||typeof envelope.document!=='string'||typeof envelope.original!=='string'||Object.keys(envelope).some(k=>!['version','collection','document','original','originalStage','producerInput','configuration','transport','closeCommitId'].includes(k)))retirementFail();
   scan(envelope);for(const key of ['document','original','producerInput','configuration'])if(envelope[key]!==undefined)scan(decode(envelope[key]));
   if(envelope.transport!==undefined){const t=envelope.transport;if(t?.version!==1||!['/api/sync/transactions','/api/sync/cash/movements'].includes(t.route)||typeof t.item!=='string')retirementFail();scan(decode(t.item));}
+ }
+ const candidates=[...markerCandidates];
+ for(let start=0;start<candidates.length;start+=128){
+  const batch=candidates.slice(start,start+128);
+  if(await one(sql,`WITH incoming(value) AS (VALUES ${batch.map(()=>'(?)').join(',')})
+   SELECT 1 FROM incoming i WHERE EXISTS(SELECT 1 FROM ${markerTable} a
+    WHERE a.checkout_id=i.value OR a.transaction_id=i.value OR a.operation_id=i.value OR a.payment_prefix=i.value) LIMIT 1`,batch)){
+   throw Error('FISCAL_WORKFLOW_RETIREMENT_FENCED');
+  }
  }
 }
