@@ -1,9 +1,10 @@
-import type {Transaction} from '../../types';
+import type {PaymentEntry,Transaction} from '../../types';
 export interface FiscalWorkflowScope {tenantId:string;companyId:string;storeId:string;terminalId:string;deviceId:string}
 export interface FiscalWorkflowPermitV2 {schemaVersion:2;permitId:string;transactionId:string;nonce:string;createdAt:string;expiresAt:string;scope:FiscalWorkflowScope;issuerRnc:string;environment:0|1|2;authorityHash:string;operationKind:'SALE'|'RETURN'|'VOID';originalReference?:{documentId:string;transactionId:string;ncf:string;issuerRnc:string;environment:0|1|2;sourceChecksum:string};state?:string;leaseId?:string}
 export interface FiscalWorkflowPermitBirthV2 {schemaVersion:2;permitId:string;transactionId:string;nonce:string;checkoutId:string}
 export type FiscalWorkflowBirthV2=FiscalWorkflowPermitBirthV2|import('./OfflineFiscalAllocation').OfflineFiscalAllocationBirth;
-export interface FiscalWorkflowCheckoutV2 {allocation?:import('./OfflineFiscalAllocation').OfflineFiscalAllocationSelection;allocationIssuance?:import('../../types').FiscalIssuanceSnapshot;committedNumbering?:{displayId?:string;globalSequence?:number;seriesNumber?:number};checkoutId:string;operationId:string;transactionId:string;scopeKey:string;cartIdentity:string;permit:FiscalWorkflowPermitV2|null;phase:'PREPARED'|'EFFECT_POSSIBLE'|'COMMITTED'|'ACKNOWLEDGED';paymentIds:string[];offlineBindingHash?:string;offlineSaleDate?:string;offlineEffectAt?:string;fiscalSaleContext?:import('./OfflineFiscalLease').TableFiscalSaleContext}
+export interface OfflineFiscalPaymentEvidence {manualCashDop:true;payment:PaymentEntry}
+export interface FiscalWorkflowCheckoutV2 {manualCashPayment?:PaymentEntry;allocation?:import('./OfflineFiscalAllocation').OfflineFiscalAllocationSelection;allocationIssuance?:import('../../types').FiscalIssuanceSnapshot;committedNumbering?:{displayId?:string;globalSequence?:number;seriesNumber?:number};checkoutId:string;operationId:string;transactionId:string;scopeKey:string;cartIdentity:string;permit:FiscalWorkflowPermitV2|null;phase:'PREPARED'|'EFFECT_POSSIBLE'|'COMMITTED'|'ACKNOWLEDGED';paymentIds:string[];offlineBindingHash?:string;offlineSaleDate?:string;offlineEffectAt?:string;fiscalSaleContext?:import('./OfflineFiscalLease').TableFiscalSaleContext}
 export interface FiscalWorkflowPreparedRecovery {
  scopeKey:string;checkoutId:string;transactionId:string;operationId:string;cartIdentity:string;phase:'PREPARED';paymentIds:[];
 }
@@ -20,8 +21,11 @@ export interface FiscalWorkflowStore {
 
  /** Payment intents bound to an attempt transaction (why a local release may refuse). */
  intentStates?(transactionId:string):Promise<Array<{paymentId:string;status:string}>>;
+ readAbsoluteRecoveryCandidate?(scope:FiscalWorkflowScope):Promise<import('../db/AbsoluteFiscalRecoveryStore').AbsoluteFiscalRecoveryCandidate|null>;
+ releaseAbsoluteRecovery?(scope:FiscalWorkflowScope,expected:import('../db/AbsoluteFiscalRecoveryStore').AbsoluteFiscalRecoveryCandidate,observedNcf:string,confirmation:string,actor:string):Promise<{cartKey:string;paymentNamespace:string}>;
  checkoutForTable?(scopeKey:string,accountId:string,tableId:string):Promise<FiscalWorkflowCheckoutV2|null>;
  abandonedOfflineOperation?(scopeKey:string,operationId:string):Promise<FiscalWorkflowCheckoutV2|null>;
+ retireOfflineAllocation?(expected:FiscalWorkflowCheckoutV2,confirmedUnpaidBy?:string):Promise<void>;
  abandonOfflinePrepared?(expected:FiscalWorkflowCheckoutV2):Promise<void>;
  abandonPreparedWithoutEffects?(expected:FiscalWorkflowCheckoutV2,options?:{allowOfflineEffect?:boolean}):Promise<void>;
  releaseAttemptWithoutErp?(expected:FiscalWorkflowCheckoutV2,actor:string,options?:{releasedPayments?:string[]}):Promise<void>;
@@ -41,7 +45,7 @@ export interface FiscalWorkflowStore {
  rotateRefillOperation?(scopeKey:string):Promise<string>;
  savePermits(scopeKey:string,operationId:string,permits:FiscalWorkflowPermitV2[]):Promise<void>;
  reserveCheckout(scopeKey:string,cartIdentity:string,selection?:{operationKind:'RETURN'|'VOID';originalReference:NonNullable<FiscalWorkflowPermitV2['originalReference']>},operationId?:string,options?:FiscalWorkflowReserveOptions):Promise<FiscalWorkflowCheckoutV2>;
- markPaymentPossible(checkoutId:string,paymentId:string):Promise<void>;
+ markPaymentPossible(checkoutId:string,paymentId:string,evidence?:OfflineFiscalPaymentEvidence):Promise<void>;
  acknowledgeCheckout(checkoutId:string):Promise<void>;
  currentCheckout(scopeKey:string):Promise<FiscalWorkflowCheckoutV2|null>;
  readCheckout(checkoutId:string):Promise<FiscalWorkflowCheckoutV2|null>;
@@ -55,6 +59,8 @@ export interface FiscalWorkflowStore {
 }
 
 export const fiscalWorkflowScopeKey=(scope:FiscalWorkflowScope):string=>JSON.stringify(Object.fromEntries(Object.keys(scope).sort().map(key=>[key,(scope as any)[key]])));
+export const offlineFiscalAllocationRefillKey = ({ scope, bindingHash }: { scope: FiscalWorkflowScope; bindingHash: string }): string =>
+    `${fiscalWorkflowScopeKey(scope)}|allocation-v2|${bindingHash}`;
 
 export interface FiscalRetirementProof {schemaVersion:1;commandId:string;checkoutId:string;permitId:string;transactionId:string;originalOperationId:string;cartIdentitySha256:string;reason:'EXPIRED_PREPARED_NO_EFFECTS'}
 export interface FiscalRetirementReceipt extends FiscalRetirementProof {scope:FiscalWorkflowScope;state:'HELD';closedAt:string;historyId:string}

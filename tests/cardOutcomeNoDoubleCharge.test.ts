@@ -5,6 +5,7 @@ import Database from 'better-sqlite3';
 import type { DatabaseAdapter } from '../services/db/DatabaseAdapter';
 import { DURABLE_OUTBOX_SCHEMA_SQL } from '../services/sync/DurableOutboxSchema';
 import { PaymentIntentService } from '../services/payments/PaymentIntentService';
+import { FISCAL_WORKFLOW_V2_SCHEMA } from '../services/db/FiscalWorkflowV2Store';
 import { isUnknownCardOutcomeStatus } from '../utils/cardOutcomeException';
 
 class MemoryAdapter implements DatabaseAdapter {
@@ -18,6 +19,7 @@ class MemoryAdapter implements DatabaseAdapter {
                 PRIMARY KEY (collection_name, doc_id)
             );
             ${DURABLE_OUTBOX_SCHEMA_SQL}
+            ${FISCAL_WORKFLOW_V2_SCHEMA}
         `);
     }
 
@@ -44,6 +46,38 @@ class MemoryAdapter implements DatabaseAdapter {
 }
 
 const input = { paymentId: 'ns:payment:0', provider: 'AZUL', integrationId: 'azul-main', amount: 100, currencyCode: 'DOP' };
+
+test('an unanswered fiscal card reuses the original fenced intent and cannot authorize again', async () => {
+    const adapter = new MemoryAdapter();
+    try {
+        const service = new PaymentIntentService(adapter, () => true);
+        const futureCheckout = { checkoutId: 'checkout-1', transactionId: 'transaction-1' };
+        adapter.sqlite.prepare(`INSERT INTO pos_fiscal_checkouts_v2
+          (checkout_id, transaction_id, scope_key, cart_identity, checkout_json, phase) VALUES (?, ?, ?, ?, ?, 'EFFECT_POSSIBLE')`)
+            .run(futureCheckout.checkoutId, futureCheckout.transactionId, 'scope', 'cart', JSON.stringify({ paymentIds: [input.paymentId] }));
+        adapter.sqlite.prepare('INSERT INTO pos_fiscal_checkout_current_v2 (scope_key, checkout_id) VALUES (?,?)')
+            .run('scope', futureCheckout.checkoutId);
+
+        const attemptInput = { ...input, futureCheckout };
+        const original = await service.create(attemptInput);
+        await service.markAuthorizing(original!.intentId, false, futureCheckout);
+        for (const status of ['AUTHORIZING', 'UNKNOWN', 'RECONCILIATION_REQUIRED']) {
+            adapter.sqlite.prepare('UPDATE payment_intents_v2 SET status=?').run(status);
+            const retained = await service.create(attemptInput);
+            assert.equal(retained?.intentId, original?.intentId);
+            assert.equal(retained?.status, status);
+            assert.equal(isUnknownCardOutcomeStatus(retained?.status), true);
+            await assert.rejects(service.markAuthorizing(original!.intentId, false, futureCheckout), /PAYMENT_INTENT_RECONCILIATION_REQUIRED/);
+        }
+        await assert.rejects(service.create({ ...attemptInput, amount: 99 }), /PAYMENT_INTENT_RECONCILIATION_REQUIRED/);
+        await assert.rejects(service.create({ ...attemptInput, futureCheckout: { ...futureCheckout, checkoutId: 'another' } }), /PAYMENT_INTENT_RECONCILIATION_REQUIRED/);
+        adapter.sqlite.prepare('DELETE FROM pos_fiscal_checkout_current_v2').run();
+        await assert.rejects(service.create(attemptInput), /PAYMENT_INTENT_RECONCILIATION_REQUIRED/);
+        assert.deepEqual(adapter.sqlite.prepare('SELECT status, count(*) AS count FROM payment_intents_v2').get(), { status: 'RECONCILIATION_REQUIRED', count: 1 });
+    } finally {
+        await adapter.disconnect();
+    }
+});
 
 test('a card the terminal never answered cannot be sent twice: the retry asks for the voucher', async () => {
     const adapter = new MemoryAdapter();

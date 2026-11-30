@@ -1,6 +1,7 @@
 import {COMPANY_DISPATCH_ESCROW_SCHEMA} from '../services/db/CompanyDispatchEscrowStore';
 import {LARGE_MASTER_SYNC_V3_SCHEMA_SQL} from '../services/db/LargeMasterSyncV3Schema';
 import {buildTransactionSettlementFields} from '../utils/paymentSettlement';
+import {isCardOutcomeUnknownError} from '../utils/cardOutcomeException';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
@@ -71,7 +72,8 @@ for(const {environment,oldDraft,foreign=false} of [...([0,1,2] as const).flatMap
  }finally{f.sql.close();}});
 
 test('actual finalization rejects insufficient amount before cash marker or constructor',async()=>{
- const source=readFileSync(root+'/components/PaymentModal.tsx','utf8'),start=source.indexOf('   const handleFinalize ='),end=source.indexOf('\n   const ',start+10);let effects=0,confirmations=0,alerts=0;
- const context=createContext({recordCheckoutDiagnostic:()=>{},items:[],total:710.4,payments:[{id:'original-cash',method:'CASH',amount:1}],finalizationMountedRef:{current:true},finalizationSubmissionRef:{current:false},finalizationProgressRef:{current:null},finalizationContextRef:{current:{}},yieldInteractionPaint:async()=>{},isFinalizing:false,isProcessingGateway:false,isSuccessScreen:false,recoverCommittedReceipt:undefined,canFinalize:false,paymentOperationId:undefined,alert:()=>{alerts++;},workflowPaymentFenceRef:{current:{recordPaymentEffect:async()=>{effects++;}}},onConfirm:async()=>{confirmations++;}});
- new Script(ts.transpileModule(source.slice(start,end)+'\nglobalThis.finalize=handleFinalize;',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText).runInContext(context);await (context.finalize as ()=>Promise<void>)();assert.equal(alerts,1);assert.equal(effects,0);assert.equal(confirmations,0);
+ const source=readFileSync(root+'/components/PaymentModal.tsx','utf8'),start=source.indexOf('   const handleFinalize ='),end=source.indexOf('\n   const ',start+10);
+ let effects=0,confirmations=0,reservations=0;const alerts:string[]=[];
+ const context=createContext({isCardOutcomeUnknownError,retainedOfflineCash:null,recordCheckoutDiagnostic:()=>{},items:[],total:710.4,payments:[{id:'original-cash',method:'CASH',amount:1}],finalizationMountedRef:{current:true},finalizationSubmissionRef:{current:false},finalizationProgressRef:{current:null},finalizationContextRef:{current:{}},yieldInteractionPaint:async()=>{},isFinalizing:false,isProcessingGateway:false,isSuccessScreen:false,recoverCommittedReceipt:undefined,canFinalize:false,paymentOperationId:undefined,alert:(message:string)=>alerts.push(message),beforePaymentEffects:async()=>{reservations++;},workflowPaymentFenceRef:{current:{recordPaymentEffect:async()=>{effects++;}}},onConfirm:async()=>{confirmations++;}});
+ new Script(ts.transpileModule(source.slice(start,end)+'\nglobalThis.finalize=handleFinalize;',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText).runInContext(context);await (context.finalize as ()=>Promise<void>)();assert.deepEqual(alerts,['Monto insuficiente']);assert.equal(reservations,0);assert.equal(effects,0);assert.equal(confirmations,0);
 });

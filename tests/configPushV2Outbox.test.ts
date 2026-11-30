@@ -450,6 +450,134 @@ test('bootstrap y timer comparten un único heartbeat HTTP en vuelo', async () =
     await Promise.all([bootstrapHeartbeat, periodicHeartbeat]);
 });
 
+test('opt-in snapshot transport retry preserves Outbox after fetch and successful body-read failures', async () => {
+    resetRuntime();
+    localStorage.setItem('clic_pos_feature_config_push_download_retry', 'true');
+    const pending = {
+        ...event('inventory-network-retry'),
+        payload: {
+            ...event('inventory-network-retry').payload,
+            version_hash: 'inventory-v2',
+            versions: { inventory: 2 },
+            scopes: ['inventory'],
+        },
+    };
+    let downloads = 0;
+    const acks: string[] = [];
+    globalThis.fetch = async (input, init) => {
+        const url = String(input);
+        if (url.includes('/outbox/pull')) return Response.json({ events: [pending] });
+        if (url.includes('/outbox/ack')) {
+            acks.push(JSON.parse(String(init?.body)).status);
+            return Response.json({ status: 'success', outbox_id: pending.id, applied_status: 'APPLIED' });
+        }
+        assert.match(url, /config-snapshots/);
+        downloads += 1;
+        if (downloads === 1) throw new TypeError('Failed to fetch');
+        if (downloads === 2) {
+            return new Response(new ReadableStream({ start(controller) {
+                controller.error(new TypeError('Connection closed'));
+            } }), { status: 200 });
+        }
+        return Response.json({
+            snapshot_id: pending.payload.snapshot_id,
+            version_hash: pending.payload.version_hash,
+            scopes: ['inventory'],
+            versions: { inventory: 2 },
+            domains: { inventory: { productStocks: [{ id: 'network-stock', quantity: 7 }] } },
+        });
+    };
+    const result = await lifecycle.triggerErpSyncOutbox('connection_restored');
+    assert.equal(result?.applied, 1);
+    assert.equal(downloads, 3);
+    assert.deepEqual(acks, ['APPLIED']);
+    assert.deepEqual(await dbAdapter.getCollection('productStocks'), [{ id: 'network-stock', quantity: 7 }]);
+});
+
+test('download retry never reclassifies malformed responses or scope denial and is disabled by default', async () => {
+    const cases = [
+        { flag: false, send: () => { throw new TypeError('Failed to fetch'); } },
+        { flag: true, send: () => Response.json({ code: 'SYNC_SNAPSHOT_SCOPE_FORBIDDEN' }, { status: 403 }) },
+        { flag: true, send: () => new Response('{broken-json', { status: 200 }) },
+    ];
+    for (const { flag, send } of cases) {
+        resetRuntime();
+        if (flag) localStorage.setItem('clic_pos_feature_config_push_download_retry', 'true');
+        const pending = {
+            ...event('inventory-download-permanent'),
+            payload: {
+                ...event('inventory-download-permanent').payload,
+                version_hash: 'inventory-v2',
+                versions: { inventory: 2 },
+                scopes: ['inventory'],
+            },
+        };
+        let downloads = 0;
+        const acks: string[] = [];
+        globalThis.fetch = async (input, init) => {
+            const url = String(input);
+            if (url.includes('/outbox/pull')) return Response.json({ events: [pending] });
+            if (url.includes('/outbox/ack')) {
+                acks.push(JSON.parse(String(init?.body)).status);
+                return Response.json({ status: 'success', outbox_id: pending.id, applied_status: 'FAILED' });
+            }
+            assert.match(url, /config-snapshots/);
+            downloads += 1;
+            return send();
+        };
+        const result = await lifecycle.triggerErpSyncOutbox('connection_restored');
+        assert.equal(result?.failed, 1);
+        assert.equal(downloads, 1);
+        assert.deepEqual(acks, ['FAILED']);
+    }
+});
+
+test('download retry exhausts the existing cycle without ACK and resumes on a later trigger', async () => {
+    resetRuntime();
+    localStorage.setItem('clic_pos_feature_config_push_download_retry', 'true');
+    const pending = {
+        ...event('inventory-offline-cycle'),
+        payload: {
+            ...event('inventory-offline-cycle').payload,
+            version_hash: 'inventory-v3',
+            versions: { inventory: 3 },
+            scopes: ['inventory'],
+        },
+    };
+    let online = false;
+    let downloads = 0;
+    let acks = 0;
+    const scheduler = window.setTimeout;
+    window.setTimeout = ((callback: () => void) => scheduler(callback, 0)) as typeof window.setTimeout;
+    globalThis.fetch = async (input) => {
+        const url = String(input);
+        if (url.includes('/outbox/pull')) return Response.json({ events: [pending] });
+        if (url.includes('/outbox/ack')) {
+            acks += 1;
+            return Response.json({ status: 'success', outbox_id: pending.id, applied_status: 'APPLIED' });
+        }
+        assert.match(url, /config-snapshots/);
+        downloads += 1;
+        if (!online) throw new TypeError('Network unavailable');
+        return Response.json({
+            snapshot_id: pending.payload.snapshot_id, version_hash: pending.payload.version_hash,
+            scopes: ['inventory'], versions: { inventory: 3 },
+            domains: { inventory: { productStocks: [{ id: 'network-stock', quantity: 8 }] } },
+        });
+    };
+    try {
+        assert.deepEqual(await lifecycle.triggerErpSyncOutbox('startup'), { processed: 1, applied: 0, failed: 0 });
+        assert.equal(downloads, 3);
+        assert.equal(acks, 0);
+        online = true;
+        assert.deepEqual(await lifecycle.triggerErpSyncOutbox('connection_restored'), { processed: 1, applied: 1, failed: 0 });
+        assert.equal(downloads, 4);
+        assert.equal(acks, 1);
+    } finally {
+        window.setTimeout = scheduler;
+    }
+});
+
 test('security v2 bypasses generic version cache only after durable commit; stale/304/failure never ACK APPLIED', async () => {
     resetRuntime();
     localStorage.setItem('CLIC_ERP_ACTIVE', 'true');

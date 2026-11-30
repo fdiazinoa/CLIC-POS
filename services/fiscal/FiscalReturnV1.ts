@@ -164,8 +164,14 @@ export function returnFiscalTime(preparation: ReturnPreparation, clockMs: number
 export function assertReturnAdmission(c: ReturnCapability, scope: FiscalWorkflowScope, p?: ReturnPreparation, now = Date.now()) {
     returnNeed(c?.schemaVersion === 1 && c.version === 1 && c.capability === 'fiscalReturnV1' && c.profile === RETURN_PROFILE && c.enabled === true && c.ready === true && c.readiness?.admission === true && c.operationKind === 'RETURN' && c.ncfType === 'E34' && c.birthSchemaVersion === 3 && c.eventSchemaVersion === 1 && c.requiresOnlinePreparation === true && sameReturn(c.scope, scope) && uuid(c.authorizationId) && /^[a-f0-9]{64}$/.test(c.authorityHash) && /^[a-f0-9]{64}$/.test(c.bindingAuthorityHash) && [0, 1, 2].includes(c.environment) && /^\d{9}(?:\d{2})?$/.test(c.issuerRnc), 'FISCAL_RETURN_AUTHORITY_REQUIRED');
     returnNeed(c.transport?.requiresPreservedOuterContract === true && ((c.transport.batch?.enabled === true && c.transport.batch.path === '/api/sync/inbox/batch') || (c.transport.singular?.enabled === true && c.transport.singular.path === '/api/sync/inbox')), 'FISCAL_RETURN_TRANSPORT_REQUIRED');
-    if (p)
-        returnNeed(p.authorizationId === c.authorizationId && p.authorityHash === c.authorityHash && p.environment === c.environment && p.issuerRnc === c.issuerRnc && sameReturn(p.scope, scope) && Date.parse(p.preparedAt) <= now && now <= Date.parse(p.expiresAt), 'FISCAL_RETURN_PREPARATION_EXPIRED');
+    if (!p) return;
+    returnNeed(p.authorizationId === c.authorizationId && p.authorityHash === c.authorityHash && p.environment === c.environment
+        && p.issuerRnc === c.issuerRnc && sameReturn(p.scope, scope), 'FISCAL_RETURN_AUTHORITY_REQUIRED');
+    const preparedAt = Date.parse(p.preparedAt);
+    const expiresAt = Date.parse(p.expiresAt);
+    returnNeed(Number.isFinite(now) && Number.isFinite(preparedAt) && Number.isFinite(expiresAt) && preparedAt <= expiresAt);
+    returnNeed(preparedAt <= now, 'FISCAL_RETURN_POS_CLOCK_BEHIND');
+    returnNeed(now <= expiresAt, 'FISCAL_RETURN_PREPARATION_EXPIRED');
 }
 /** Verify the exact PostgreSQL UTF-8 input before interpreting any snapshot values. */
 export async function assertReturnSnapshotDigest(p: Pick<ReturnPreparation, 'returnSnapshot' | 'returnSnapshotDigest' | 'returnSnapshotDigestScheme' | 'returnSnapshotDigestInput'>, supplement?: ReturnDigestProof): Promise<void> {
@@ -264,8 +270,16 @@ export function originalReferencePendingCode(reason: unknown): string {
     return typeof reason === 'string' && /^FISCAL_ORIGINAL_REFERENCE_[A-Z0-9_]{1,96}$/.test(reason)
         ? reason : 'FISCAL_RETURN_ACCEPTED_ORIGINAL_REQUIRED';
 }
+export function returnPreparationTimingMessage(code: unknown): string | undefined {
+    if (code === 'FISCAL_RETURN_POS_CLOCK_BEHIND')
+        return 'El reloj de esta caja está atrasado. Ajusta la fecha y la hora y vuelve a intentar la misma nota de crédito.';
+    if (code === 'FISCAL_RETURN_PREPARATION_EXPIRED')
+        return 'La preparación de esta nota de crédito venció. Pide a un supervisor que revise el intento antes de continuar.';
+}
 export function returnOperatorMessage(error: unknown): string {
     const code = (error as Error)?.message || '';
+    const timing = returnPreparationTimingMessage(code);
+    if (timing) return timing;
     // A deterministic ERP validation on one line is retryable; the cashier only needs the next step.
     if (/LINE_TAX_ATTRIBUTION|TAX_ATTRIBUTION_REQUIRED/.test(code))
         return 'No se pudo preparar la nota de crédito de esta línea. Reintenta la devolución; se conserva la misma operación y no se emitió ningún comprobante.';

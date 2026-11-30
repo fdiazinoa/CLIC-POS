@@ -13,12 +13,15 @@ import {TRACKING_OPERATION_SCHEMA,prepareTrackingOperation,readTrackingOperation
 import {base6,readV3Base6Stock} from '../V3Base6Stock';
 import {TRACKING_ALLOCATION_SCHEMA,installTrackingAllocation,prepareTrackingCheckout,fenceTrackingCheckout,abandonTrackingCheckout,consumeTrackingCheckout} from '../TrackingAllocationStore';
 import type {Transaction} from '../../../types';
+import type { ConfigPushInventoryReceipt, ConfigPushInventoryReceiptStore } from '../DatabaseAdapter';
 import type {TrackingAuthority,TrackingSelection} from '../../tracking/TrackingAuthority';
 import {OFFLINE_FISCAL_ALLOCATION_WRITER_SCHEMA,prepareAllocationCheckout} from '../OfflineFiscalAllocationStore';
 import {FISCAL_RETIREMENT_WRITER_SCHEMA,OFFLINE_FISCAL_ABANDON_WRITER_SCHEMA,assertRetirementRecoveryPromotion} from '../FiscalWorkflowRetirementStore';
 import {assertTableFiscalSaleContext} from '../../fiscal/OfflineTableFiscalCheckout';
 import {assertPresentationCommit} from '../../inventoryPresentations/nativeGuard';
 import { NativeFiscalWorkflowV2Store,FISCAL_WORKFLOW_V2_SCHEMA,reserveFiscalWorkflowCheckoutInTransaction,consumeFiscalWorkflowBirth } from '../FiscalWorkflowV2Store';
+import { ABSOLUTE_FISCAL_RECOVERY_WRITER_SCHEMA } from '../AbsoluteFiscalRecoveryStore';
+import { OFFLINE_ALLOCATION_RETIREMENT_WRITER_SCHEMA } from '../OfflineFiscalAllocationRetirementStore';
 import {NativeTerminalAuthEvidenceStore,TERMINAL_AUTH_EVIDENCE_SCHEMA} from '../TerminalAuthEvidenceStore';
 import {FISCAL_OUTBOX_SOURCE_SQL,fiscalOutboxSourceParams,captureFiscalOutboxAnchors,type FiscalOutboxAnchor} from '../../fiscal/FiscalAppliedReceiptV2';
 import {assertV3ReservationSource,assertV3ReservationLines,assertV3ReservationInvoice,reservationClaimId} from '../../sync/LargeMasterSyncV3ReservationAuthority';
@@ -316,6 +319,87 @@ export class CapacitorSQLiteAdapter implements DatabaseAdapter {
     async saveCollection<T>(collectionName: string, data: T[]): Promise<void> {
         const docs = this.toStoredDocuments(collectionName, data);
         await this.replaceStoredDocuments(collectionName, docs);
+    }
+
+    readonly configPushInventoryReceiptStore: ConfigPushInventoryReceiptStore = {
+        read: binding => this.withWriteLock(async () => {
+            const entry = await this.readConfigPushInventoryReceipt(binding);
+            return entry?.confirmed ? null : entry?.receipt ?? null;
+        }),
+        isSuperseded: (binding, eventId) => this.withWriteLock(async () =>
+            Boolean(await this.getMetaValue(this.configPushInventorySupersededKey(binding, eventId)))),
+        commit: (receipt, writes, assertBinding, supersede) => this.withWriteLock(async () => {
+            const collections = new Set(writes.map(write => write.collection));
+            if (!collections.has('productStocks') || collections.size !== writes.length
+                || writes.some(({ collection, value }) => !['productStocks', 'warehouses'].includes(collection) || !Array.isArray(value))) {
+                throw new Error('CONFIG_PUSH_V2_INVENTORY_RECEIPT_INVALID');
+            }
+            const now = new Date().toISOString();
+            const statements = writes.flatMap(({ collection, value }) => {
+                const rows = this.toDocumentRows(collection, this.toStoredDocuments(collection, value));
+                return [
+                    ...this.collectionReplacementStatements(collection, rows.map(row => row.docId), now),
+                    ...rows.map(row => ({
+                        statement: DOCUMENT_UPSERT_SQL,
+                        values: [collection, row.docId, row.data, collection, row.docId, collection, now],
+                    })),
+                ];
+            });
+            statements.push(this.writeConfigPushInventoryReceipt(receipt, false, now));
+            await this.executeUnlocked(statements, async () => {
+                assertBinding();
+                const current = await this.readConfigPushInventoryReceipt(receipt.binding);
+                if (current?.receipt.eventId === receipt.eventId) {
+                    if (JSON.stringify(current.receipt) !== JSON.stringify(receipt)) {
+                        throw new Error('CONFIG_PUSH_V2_INVENTORY_RECEIPT_CONFLICT');
+                    }
+                    return false;
+                }
+                if (await this.getMetaValue(this.configPushInventorySupersededKey(receipt.binding, receipt.eventId))) {
+                    throw new Error('CONFIG_PUSH_V2_INVENTORY_RECEIPT_SUPERSEDED');
+                }
+                if (!current || current.confirmed) {
+                    if (supersede) throw new Error('CONFIG_PUSH_V2_INVENTORY_RECEIPT_CONFLICT');
+                    return;
+                }
+                if (!supersede || JSON.stringify(current.receipt) !== JSON.stringify(supersede.receipt)
+                    || receipt.inventoryVersion <= current.receipt.inventoryVersion) {
+                    throw new Error('CONFIG_PUSH_V2_INVENTORY_ACK_PENDING');
+                }
+                await this.ensureDb().run('INSERT INTO storage_meta (key, value, updatedAt) VALUES (?, ?, ?)', [
+                    this.configPushInventorySupersededKey(receipt.binding, current.receipt.eventId),
+                    JSON.stringify(supersede), now,
+                ], false);
+            }, true, async () => assertBinding(), 'configPushInventoryReceipt');
+        }),
+        confirm: (receipt, assertBinding) => this.withWriteLock(() => this.executeUnlocked([
+            this.writeConfigPushInventoryReceipt(receipt, true, new Date().toISOString()),
+        ], async () => {
+            assertBinding();
+            const current = await this.readConfigPushInventoryReceipt(receipt.binding);
+            if (JSON.stringify(current?.receipt) !== JSON.stringify(receipt)) {
+                throw new Error('CONFIG_PUSH_V2_INVENTORY_RECEIPT_CONFLICT');
+            }
+            if (current?.confirmed) return false;
+        }, true, async () => assertBinding(), 'configPushInventoryAck')),
+    };
+
+    private configPushInventorySupersededKey(binding: string, eventId: string): string {
+        return `config_push_inventory_ack_superseded:${binding}:${eventId}`;
+    }
+
+    private async readConfigPushInventoryReceipt(binding: string): Promise<{
+        receipt: ConfigPushInventoryReceipt; confirmed: boolean;
+    } | null> {
+        const value = await this.getMetaValue(`config_push_inventory_ack:${binding}`);
+        return value ? JSON.parse(value) : null;
+    }
+
+    private writeConfigPushInventoryReceipt(receipt: ConfigPushInventoryReceipt, confirmed: boolean, now: string) {
+        return {
+            statement: 'INSERT OR REPLACE INTO storage_meta (key, value, updatedAt) VALUES (?, ?, ?)',
+            values: [`config_push_inventory_ack:${receipt.binding}`, JSON.stringify({ receipt, confirmed }), now],
+        };
     }
 
     async saveConfigIfUnchanged(expected: import('../../../types').BusinessConfig,
@@ -1643,6 +1727,8 @@ export class CapacitorSQLiteAdapter implements DatabaseAdapter {
             ${DURABLE_OUTBOX_SCHEMA_SQL}
             ${FISCAL_RETIREMENT_WRITER_SCHEMA}
             ${OFFLINE_FISCAL_ABANDON_WRITER_SCHEMA}
+            ${ABSOLUTE_FISCAL_RECOVERY_WRITER_SCHEMA}
+            ${OFFLINE_ALLOCATION_RETIREMENT_WRITER_SCHEMA}
             ${OFFLINE_FISCAL_ALLOCATION_WRITER_SCHEMA}
             ${TRACKING_ALLOCATION_SCHEMA}
             ${COMPANY_DISPATCH_ESCROW_SCHEMA}
@@ -1980,6 +2066,11 @@ export class CapacitorSQLiteAdapter implements DatabaseAdapter {
                 [current.syncId, current.syncVersion, binding, syncId, syncVersion, inventoryVersion, cursor]);
               if (!receipt.values?.length) throw new Error('SYNC_V3_STOCK_AUTHORITY_INVALID');
             }
+            const verifiedReturnHistory = verifiedFiscalReturnSource && mutation.requireAbsent &&
+                mutation.collectionName === 'transactionHistory' && document.id === verifiedFiscalReturnSource.document.id &&
+                JSON.stringify(mutation.v3ExpectedRetainedDocument) === JSON.stringify(verifiedFiscalReturnSource.v3ExpectedRetainedDocument) &&
+                JSON.stringify(document) === JSON.stringify(verifiedFiscalReturnSource.document);
+            const verifiedReturn = mutation === verifiedFiscalReturnSource || verifiedReturnHistory;
             for (const line of document.items || []) {
               // A sealed E34 proves its replenishment inside this write transaction.
               // Coverage of a live balance is still required for other checkout writes.
@@ -2026,8 +2117,8 @@ export class CapacitorSQLiteAdapter implements DatabaseAdapter {
                 const sources = source.lines.get(JSON.stringify([sourceLineId,line.id])) || [];
                 if (formatSourceLine && (source.document.articleFormatEventId !== document.articleFormatWire?.source_event_id
                   || JSON.stringify(sources[0]?.articleFormat) !== JSON.stringify(line.articleFormat))) throw new Error('SYNC_V3_RETAINED_LINE_CHANGED');
-                if (sources.length !== 1 || !sameV3RetainedLine(sources[0], formatSourceLine ? {...line,cartId:sourceLineId} : line,
-                  document.documentType === 'REFUND')) {
+                if (sources.length !== 1 || (!verifiedReturn && !sameV3RetainedLine(sources[0], formatSourceLine ? {...line,cartId:sourceLineId} : line,
+                  document.documentType === 'REFUND'))) {
                   throw new Error('SYNC_V3_RETAINED_LINE_CHANGED');
                 }
                 if (!['transactions','transactionHistory'].includes(context.collection)) {

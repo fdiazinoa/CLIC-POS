@@ -13,6 +13,10 @@ import {createUuid} from '../../utils/uuid';
 import {financialIdentity} from './LargeMasterSyncV3FinancialRetention';
 import type {Transaction} from '../../types';
 import type {FiscalWorkflowCheckoutV2,FiscalWorkflowPermitV2,FiscalWorkflowStateV2,FiscalWorkflowStore,FiscalWorkflowBirthV2,FiscalWorkflowReserveOptions} from '../fiscal/FiscalWorkflowV2Types';
+import {ABSOLUTE_FISCAL_RECOVERY_SCHEMA,absoluteFiscalRecoveryCandidate,releaseAbsoluteFiscalAttempt,type AbsoluteFiscalRecoveryCandidate} from './AbsoluteFiscalRecoveryStore';
+import type {FiscalWorkflowScope,OfflineFiscalPaymentEvidence} from '../fiscal/FiscalWorkflowV2Types';
+import {isRecoverableManualCash} from '../fiscal/OfflineManualCashPayment';
+import {allocationRetirementTable,OFFLINE_ALLOCATION_RETIREMENT_SCHEMA,supportsOfflineCashRetirement,sameRetainedManualCash,retireOfflineAllocation} from './OfflineFiscalAllocationRetirementStore';
 type Connection={execute(sql:string,transaction?:boolean):Promise<any>;run(sql:string,params?:any[],transaction?:boolean):Promise<any>;query(sql:string,params?:any[]):Promise<{values?:any[]}>};
 export const FISCAL_WORKFLOW_V2_SCHEMA=`
 CREATE TABLE IF NOT EXISTS pos_fiscal_permits_v2(permit_id TEXT PRIMARY KEY,transaction_id TEXT NOT NULL UNIQUE,scope_key TEXT NOT NULL,permit_json TEXT NOT NULL,expires_at TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('AVAILABLE','RESERVED','CONSUMED')),checkout_id TEXT UNIQUE);
@@ -33,12 +37,12 @@ CREATE TRIGGER IF NOT EXISTS pos_fiscal_permit_delete_v2 BEFORE DELETE ON pos_fi
 CREATE TRIGGER IF NOT EXISTS pos_fiscal_checkout_delete_v2 BEFORE DELETE ON pos_fiscal_checkouts_v2 BEGIN SELECT RAISE(ABORT,'FISCAL_WORKFLOW_DURABLE_IDENTITY');END;
 CREATE TRIGGER IF NOT EXISTS pos_fiscal_state_delete_v2 BEFORE DELETE ON pos_fiscal_state_v2 BEGIN SELECT RAISE(ABORT,'FISCAL_WORKFLOW_DURABLE_IDENTITY');END;
 DROP TRIGGER IF EXISTS pos_fiscal_state_identity_v2;
-CREATE TRIGGER pos_fiscal_state_identity_v2 BEFORE UPDATE ON pos_fiscal_state_v2 WHEN OLD.transaction_id IS NOT NEW.transaction_id OR OLD.scope_key IS NOT NEW.scope_key OR OLD.source_identity IS NOT NEW.source_identity OR OLD.source_original IS NOT NEW.source_original OR NEW.version<OLD.version OR NEW.version=OLD.version AND NOT (json_extract(OLD.state_json,'$.sourceKind')='RETURN_SOURCE_V1' AND json_extract(OLD.state_json,'$.mode')='PREPARED' AND json_extract(NEW.state_json,'$.sourceKind')='RETURN_SOURCE_V1' AND json_extract(NEW.state_json,'$.mode')='WORKFLOW') BEGIN SELECT RAISE(ABORT,'FISCAL_WORKFLOW_SIDECAR_CAS');END;`+FISCAL_RETIREMENT_IDENTITY_SCHEMA+OFFLINE_FISCAL_LEASE_SCHEMA+OFFLINE_FISCAL_ABANDON_SCHEMA+OFFLINE_FISCAL_ALLOCATION_SCHEMA;
+CREATE TRIGGER pos_fiscal_state_identity_v2 BEFORE UPDATE ON pos_fiscal_state_v2 WHEN OLD.transaction_id IS NOT NEW.transaction_id OR OLD.scope_key IS NOT NEW.scope_key OR OLD.source_identity IS NOT NEW.source_identity OR OLD.source_original IS NOT NEW.source_original OR NEW.version<OLD.version OR NEW.version=OLD.version AND NOT (json_extract(OLD.state_json,'$.sourceKind')='RETURN_SOURCE_V1' AND json_extract(OLD.state_json,'$.mode')='PREPARED' AND json_extract(NEW.state_json,'$.sourceKind')='RETURN_SOURCE_V1' AND json_extract(NEW.state_json,'$.mode')='WORKFLOW') BEGIN SELECT RAISE(ABORT,'FISCAL_WORKFLOW_SIDECAR_CAS');END;`+FISCAL_RETIREMENT_IDENTITY_SCHEMA+OFFLINE_FISCAL_LEASE_SCHEMA+OFFLINE_FISCAL_ABANDON_SCHEMA+ABSOLUTE_FISCAL_RECOVERY_SCHEMA+OFFLINE_ALLOCATION_RETIREMENT_SCHEMA+OFFLINE_FISCAL_ALLOCATION_SCHEMA;
 const fail=():never=>{throw Error('FISCAL_WORKFLOW_NATIVE_CONFLICT');};
 const one=(r:{values?:any[]})=>r.values?.[0];
 const parseJson=(value:unknown):any=>{try{return value===undefined||value===null?null:JSON.parse(String(value));}catch{return null;}};
 export class NativeFiscalWorkflowV2Store implements FiscalWorkflowStore {
- constructor(private readonly connection:()=>Connection,private readonly lock:<T>(operation:()=>Promise<T>)=>Promise<T>){}
+ constructor(private readonly connection:()=>Connection,private readonly lock:<T>(operation:()=>Promise<T>)=>Promise<T>,private readonly absoluteRecoveryTestPublicKey?:JsonWebKey){}
  private async transaction<T>(work:(sql:Connection)=>Promise<T>, traceAllocation = false):Promise<T>{
   return this.lock(() => {
    const execute = async () => {
@@ -89,14 +93,25 @@ export class NativeFiscalWorkflowV2Store implements FiscalWorkflowStore {
   * checkout stay fenced, so the same identity can never be reused. */
  async releaseAttemptWithoutErp(expected:FiscalWorkflowCheckoutV2,actor:string,options:{releasedPayments?:string[]}={}):Promise<void>{await this.transaction(async sql=>{
   const row=(await sql.query('SELECT c.checkout_json FROM pos_fiscal_checkout_current_v2 p JOIN pos_fiscal_checkouts_v2 c ON c.checkout_id=p.checkout_id AND c.scope_key=p.scope_key WHERE p.scope_key=? AND p.checkout_id=?',[expected.scopeKey,expected.checkoutId])).values?.[0];
-  if(!row||row.checkout_json!==JSON.stringify(expected)||!expected.permit?.permitId||!['PREPARED','EFFECT_POSSIBLE'].includes(expected.phase))throw Error('FISCAL_ATTEMPT_RELEASE_NOT_SAFE');
-  if(!expected.operationId||!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(expected.operationId))throw Error('FISCAL_ATTEMPT_RELEASE_NOT_SAFE');
+  if(!row||row.checkout_json!==JSON.stringify(expected))throw Error('FISCAL_ATTEMPT_RELEASE_NOT_SAFE: CURRENT_CHECKOUT_MISMATCH');
+  if(!expected.permit?.permitId)throw Error('FISCAL_ATTEMPT_RELEASE_NOT_SAFE: MISSING_PERMIT');
+  if(!['PREPARED','EFFECT_POSSIBLE'].includes(expected.phase))throw Error('FISCAL_ATTEMPT_RELEASE_NOT_SAFE: PHASE_NOT_RELEASABLE');
+  if(!expected.operationId||!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(expected.operationId))throw Error('FISCAL_ATTEMPT_RELEASE_NOT_SAFE: INVALID_OPERATION_ID');
   await assertRetirementHasNoEffects(sql,{transactionId:expected.transactionId,checkoutId:expected.checkoutId,permitId:expected.permit.permitId},{targetedQueues:true,releasedPayments:options.releasedPayments});
-  if(actor.length<2||actor.length>120)throw Error('FISCAL_ATTEMPT_RELEASE_NOT_SAFE');
+  if(actor.length<2||actor.length>120)throw Error('FISCAL_ATTEMPT_RELEASE_NOT_SAFE: INVALID_SUPERVISOR');
   await sql.run("INSERT INTO pos_fiscal_attempt_releases_v1(checkout_id,transaction_id,permit_id,scope_key,operation_id,phase,actor,created_at,reason)VALUES(?,?,?,?,?,?,?,?,'ERP_RETIREMENT_UNAVAILABLE')",[expected.checkoutId,expected.transactionId,expected.permit.permitId,expected.scopeKey,expected.operationId,expected.phase,actor,new Date().toISOString()],false);
   await sql.run('DELETE FROM pos_fiscal_checkout_current_v2 WHERE scope_key=? AND checkout_id=?',[expected.scopeKey,expected.checkoutId],false);
-  if(Number((await sql.query('SELECT changes() count')).values?.[0]?.count)!==1)throw Error('FISCAL_ATTEMPT_RELEASE_NOT_SAFE');
+  if(Number((await sql.query('SELECT changes() count')).values?.[0]?.count)!==1)throw Error('FISCAL_ATTEMPT_RELEASE_NOT_SAFE: CURRENT_CHECKOUT_DELETE_MISMATCH');
  });}
+ async retireOfflineAllocation(expected:FiscalWorkflowCheckoutV2,confirmedUnpaidBy?:string){
+  return this.transaction(sql=>retireOfflineAllocation(sql,expected,confirmedUnpaidBy));
+ }
+ async readAbsoluteRecoveryCandidate(scope:FiscalWorkflowScope):Promise<AbsoluteFiscalRecoveryCandidate|null>{
+  return absoluteFiscalRecoveryCandidate(await this.currentCheckout(fiscalWorkflowScopeKey(scope)),scope);
+ }
+ async releaseAbsoluteRecovery(scope:FiscalWorkflowScope,expected:AbsoluteFiscalRecoveryCandidate,observedNcf:string,confirmation:string,actor:string){
+  return this.transaction(sql=>releaseAbsoluteFiscalAttempt(sql,scope,expected,observedNcf,confirmation,actor,this.absoluteRecoveryTestPublicKey));
+ }
  async abandonPreparedWithoutEffects(expected:FiscalWorkflowCheckoutV2,options:{allowOfflineEffect?:boolean}={}):Promise<void>{await this.transaction(async sql=>{
   const proof=(await sql.query('SELECT original_identity FROM pos_offline_fiscal_abandoned_v1 WHERE checkout_id=?',[expected.checkoutId])).values?.[0];if(proof){if(proof.original_identity!==JSON.stringify(expected))throw Error('OFFLINE_FISCAL_ABANDON_NOT_SAFE');return;}
   const row=(await sql.query('SELECT c.checkout_json FROM pos_fiscal_checkout_current_v2 p JOIN pos_fiscal_checkouts_v2 c ON c.checkout_id=p.checkout_id AND c.scope_key=p.scope_key WHERE p.scope_key=? AND p.checkout_id=?',[expected.scopeKey,expected.checkoutId])).values?.[0];
@@ -151,7 +166,36 @@ export class NativeFiscalWorkflowV2Store implements FiscalWorkflowStore {
  async revokeAllocations(scopeKey:string){await this.transaction(async sql=>{await sql.run("UPDATE pos_offline_fiscal_allocations_v2 SET revoked=1 WHERE scope_key=? OR ?='*'",[scopeKey,scopeKey],false);});}
  async revokeOfflineLeases(scopeKey:string){await this.transaction(async sql=>{await sql.run("UPDATE pos_offline_fiscal_leases_v1 SET revoked=1 WHERE scope_key=? OR ?='*'",[scopeKey,scopeKey],false);});}
  async reserveCheckout(scopeKey:string,cartIdentity:string,selection?:{operationKind:'RETURN'|'VOID';originalReference:NonNullable<FiscalWorkflowPermitV2['originalReference']>},operationId?:string,options?:FiscalWorkflowReserveOptions):Promise<FiscalWorkflowCheckoutV2>{return this.transaction(sql=>reserveFiscalWorkflowCheckoutInTransaction(sql,scopeKey,cartIdentity,selection,operationId,options));}
- async markPaymentPossible(checkoutId:string,paymentId:string):Promise<void>{await this.transaction(async sql=>{await assertNotRetired(sql,checkoutId);await assertNotAbandoned(sql,checkoutId);const row=one(await sql.query('SELECT checkout_json FROM pos_fiscal_checkouts_v2 WHERE checkout_id=?',[checkoutId]));if(!row)fail();const checkout=JSON.parse(row.checkout_json) as FiscalWorkflowCheckoutV2;if(!['PREPARED','EFFECT_POSSIBLE'].includes(checkout.phase))fail();if(checkout.allocation){const proof=await assertAllocationCheckout(sql,checkout,checkout.phase==='EFFECT_POSSIBLE'&&checkout.paymentIds.includes(paymentId),true);checkout.offlineEffectAt=checkout.offlineEffectAt||new Date(proof.now).toISOString();checkout.offlineSaleDate=checkout.offlineEffectAt;await sql.run("UPDATE pos_fiscal_pending_numbers_v2 SET state='EFFECT_POSSIBLE' WHERE checkout_id=? AND state IN('PREPARED','EFFECT_POSSIBLE')",[checkoutId],false);}if(checkout.permit?.leaseId){await assertOfflineCheckoutAuthority(sql,checkout,checkout.phase==='EFFECT_POSSIBLE'&&checkout.paymentIds.includes(paymentId));checkout.offlineEffectAt=checkout.offlineEffectAt||await offlineSaleDate(sql,checkout.permit.leaseId);}checkout.phase='EFFECT_POSSIBLE';checkout.paymentIds=[...new Set([...checkout.paymentIds,paymentId])];await sql.run("UPDATE pos_fiscal_checkouts_v2 SET phase='EFFECT_POSSIBLE',checkout_json=? WHERE checkout_id=?",[JSON.stringify(checkout),checkoutId],false);});}
+ async markPaymentPossible(checkoutId:string,paymentId:string,evidence?:OfflineFiscalPaymentEvidence):Promise<void>{
+  await this.transaction(async sql=>{
+   await assertNotRetired(sql,checkoutId);
+   await assertNotAbandoned(sql,checkoutId);
+   const row=one(await sql.query('SELECT checkout_json FROM pos_fiscal_checkouts_v2 WHERE checkout_id=?',[checkoutId]));
+   if(!row)fail();
+   const checkout=JSON.parse(row.checkout_json) as FiscalWorkflowCheckoutV2;
+   if(!['PREPARED','EFFECT_POSSIBLE'].includes(checkout.phase))fail();
+   if(checkout.allocation){
+    const proof=await assertAllocationCheckout(sql,checkout,checkout.phase==='EFFECT_POSSIBLE'&&checkout.paymentIds.includes(paymentId),true);
+    checkout.offlineEffectAt=checkout.offlineEffectAt||new Date(proof.now).toISOString();
+    checkout.offlineSaleDate=checkout.offlineEffectAt;
+    const payment=evidence?.manualCashDop===true?evidence.payment:undefined;
+    if(checkout.phase==='PREPARED'&&!checkout.paymentIds.length&&isRecoverableManualCash(payment,paymentId)&&supportsOfflineCashRetirement(checkout)){
+     checkout.manualCashPayment=payment;
+    }else if(checkout.manualCashPayment&&!sameRetainedManualCash(checkout.manualCashPayment,payment)){
+     // Only a retry of exactly the cash that was durably marked can use this checkout.
+     throw Error('OFFLINE_FISCAL_MANUAL_CASH_CHANGED');
+    }
+    await sql.run("UPDATE pos_fiscal_pending_numbers_v2 SET state='EFFECT_POSSIBLE' WHERE checkout_id=? AND state IN('PREPARED','EFFECT_POSSIBLE')",[checkoutId],false);
+   }
+   if(checkout.permit?.leaseId){
+    await assertOfflineCheckoutAuthority(sql,checkout,checkout.phase==='EFFECT_POSSIBLE'&&checkout.paymentIds.includes(paymentId));
+    checkout.offlineEffectAt=checkout.offlineEffectAt||await offlineSaleDate(sql,checkout.permit.leaseId);
+   }
+   checkout.phase='EFFECT_POSSIBLE';
+   checkout.paymentIds=[...new Set([...checkout.paymentIds,paymentId])];
+   await sql.run("UPDATE pos_fiscal_checkouts_v2 SET phase='EFFECT_POSSIBLE',checkout_json=? WHERE checkout_id=?",[JSON.stringify(checkout),checkoutId],false);
+  });
+ }
  async acknowledgeCheckout(checkoutId:string):Promise<void>{await this.transaction(async sql=>{const row=one(await sql.query("SELECT checkout_json FROM pos_fiscal_checkouts_v2 WHERE checkout_id=? AND phase IN ('COMMITTED','ACKNOWLEDGED')",[checkoutId]));if(!row)fail();const checkout=JSON.parse(row.checkout_json);if(checkout.phase==='ACKNOWLEDGED')return;checkout.phase='ACKNOWLEDGED';await sql.run("UPDATE pos_fiscal_checkouts_v2 SET phase='ACKNOWLEDGED',checkout_json=? WHERE checkout_id=?",[JSON.stringify(checkout),checkoutId],false);});}
  async currentCheckout(scopeKey:string):Promise<FiscalWorkflowCheckoutV2|null>{return this.lock(async()=>{const row=one(await this.connection().query('SELECT c.checkout_json FROM pos_fiscal_checkout_current_v2 p JOIN pos_fiscal_checkouts_v2 c ON c.checkout_id=p.checkout_id WHERE p.scope_key=?',[scopeKey]));const checkout=row?JSON.parse(row.checkout_json):null;if(checkout?.allocation)await assertCommittedAllocationReceipt(this.connection(),checkout);return checkout;});}
  /** Payment intents bound to an attempt's transaction: the reason a local release may refuse. */
@@ -206,7 +250,7 @@ async function assertOfflineCheckoutAuthority(sql:Connection,checkout:FiscalWork
  return lease;
 }
 
-async function assertNotAbandoned(sql:Connection,checkoutId:string){if((await sql.query('SELECT 1 FROM pos_offline_fiscal_abandoned_v1 WHERE checkout_id=? COLLATE NOCASE',[checkoutId])).values?.length)throw Error('OFFLINE_FISCAL_ABANDONED');}
+async function assertNotAbandoned(sql:Connection,checkoutId:string){if((await sql.query(`SELECT 1 FROM pos_offline_fiscal_abandoned_v1 WHERE checkout_id=? COLLATE NOCASE UNION ALL SELECT 1 FROM pos_absolute_fiscal_recovery_audit_v3 WHERE checkout_id=? COLLATE NOCASE UNION ALL SELECT 1 FROM ${allocationRetirementTable} WHERE checkout_id=? COLLATE NOCASE`,[checkoutId,checkoutId,checkoutId])).values?.length)throw Error('OFFLINE_FISCAL_ABANDONED');}
 
 /** Uses the caller-owned writer transaction. Never opens, commits or releases a transaction. */
 export async function reserveFiscalWorkflowCheckoutInTransaction(sql:Connection,scopeKey:string,cartIdentity:string,selection?:{operationKind:'RETURN'|'VOID';originalReference:NonNullable<FiscalWorkflowPermitV2['originalReference']>},operationId?:string,options?:FiscalWorkflowReserveOptions):Promise<FiscalWorkflowCheckoutV2>{

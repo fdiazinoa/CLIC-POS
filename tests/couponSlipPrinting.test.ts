@@ -42,10 +42,14 @@ test('actual print orchestration isolates optional issuance failures, retries on
       b.onResolve({ filter: /(?:\/db|FiscalPrintEvidence|CheckoutPrintTracking|PrintRouterService|PrintFeedback|PrintRuntime|ClicDialogService|CouponIssuanceRuntime)$/ }, args => ({ path: args.path, namespace: 'fixture' }));
       b.onLoad({ filter: /.*/, namespace: 'fixture' }, ({ path }) => ({ contents: 'const E=globalThis.__couponPrintingFixture;' + (
         path.endsWith('/db') ? 'exports.dbAdapter={getDocument:async()=>E.durable,getCollection:async()=>[]};' :
-        path.endsWith('FiscalPrintEvidence') ? 'exports.resolveFiscalPrintReadiness=async()=>undefined;exports.fiscalPrintTransaction=t=>t;exports.isVerifiedFiscalPrintDisplay=()=>false;' :
+        path.endsWith('FiscalPrintEvidence') ? [
+          'function requiresSignature(tx){if(tx.fiscalProvider || tx.fiscalWorkflowCheckoutId)throw Error("unexpected fiscal checkout");return false;}',
+          'exports.canPrintUnsignedMSellerSaleTicket=exports.requiresMSellerPrintSignature=requiresSignature;',
+          'exports.resolveFiscalPrintReadiness=async()=>undefined;exports.fiscalPrintTransaction=t=>t;exports.isVerifiedFiscalPrintDisplay=()=>false;',
+        ].join('') :
         path.endsWith('CheckoutPrintTracking') ? 'exports.trackCheckoutPrint=(_meta,action)=>action();' :
         path.endsWith('PrintRouterService') ? 'exports.PrintRouterService={routeAndPrintEscPos:async job=>{E.jobs.push(job);return E.native;},routeAndPrintHtml:async()=>false};' :
-        path.endsWith('PrintFeedback') ? 'exports.PrintOutputError=Error;exports.runPrintTask=(_key,_title,action)=>action();' :
+        path.endsWith('PrintFeedback') ? 'exports.PrintOutputError=Error;exports.runPrintTask=(_key,_title,action)=>action();exports.notifyPrintFailure=(_title,error)=>{throw error || Error("unexpected print failure");};' :
         path.endsWith('PrintRuntime') ? 'exports.shouldSuppressBrowserPrintFallback=()=>E.suppress;' :
         path.endsWith('ClicDialogService') ? 'exports.clicAlert=async message=>{E.notices.push(message);};' :
         'exports.readCouponPrintIdentity=()=>E.identity;exports.acquireReceiptCoupons=async()=>{E.calls++;if(E.fail)throw Error("pending");return E.result;};'

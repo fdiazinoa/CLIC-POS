@@ -7,13 +7,14 @@ import {assertDopFiscalSettlement} from './DopFiscalSettlement';
 import { setModifierQuantitiesSupported } from '../../utils/modifierQuantitiesCapability';
 import type {OfflineFiscalAllocation} from './OfflineFiscalAllocation';
 import {cartDigest,isExpiredPrepared,retirementReason,validateRetirementReceipt} from './FiscalWorkflowRetirement';
-import {fiscalWorkflowScopeKey} from './FiscalWorkflowV2Types';
-import type {FiscalRetirementProof,FiscalRetirementRecord} from './FiscalWorkflowV2Types';
+import {fiscalWorkflowScopeKey,offlineFiscalAllocationRefillKey} from './FiscalWorkflowV2Types';
+import type {FiscalRetirementProof,FiscalRetirementRecord,OfflineFiscalPaymentEvidence} from './FiscalWorkflowV2Types';
 import {matchesPreparedRecovery,hasPreparedSalePermit} from './FiscalWorkflowCheckoutRecovery';
 import {hasFiscalWorkflowCapability,observeFiscalWorkflowCapability} from './FiscalWorkflowV2Capability';
 import type {Transaction} from '../../types';
 import {dbAdapter} from '../db';
 import {createUuid} from '../../utils/uuid';
+import {forgetStableCheckoutAttemptIdIfMatches} from '../../utils/checkoutAttemptIdentity';
 import {financialIdentity} from '../db/LargeMasterSyncV3FinancialRetention';
 import {captureFiscalStatusBoundContext} from './FiscalBoundContext';
 import {fiscalStatusSourceChecksum} from './FiscalStatusProof';
@@ -21,6 +22,8 @@ import {sha256Utf8} from '../sync/LargeMasterSyncV3Client';
 import {readOfflineFiscalLocalAuthority,offlineFiscalSessionState} from './OfflineFiscalLeaseContext';
 import {recordCheckoutTrace} from '../audit/CheckoutTrace';
 import {notifyOfflineFiscalReserveDegraded} from './OfflineFiscalReconciliation';
+import {absoluteFiscalRecoveryIdentity,isAbsoluteFiscalRecoveryScope} from './AbsoluteFiscalRecoveryIdentity';
+import type {AbsoluteFiscalRecoveryCandidate} from '../db/AbsoluteFiscalRecoveryStore';
 import {validateOfflineFiscalLease,validateOfflineFiscalPermit,type OfflineFiscalLease,type TableFiscalSaleContext} from './OfflineFiscalLease';
 import type {FiscalWorkflowCheckoutV2,FiscalWorkflowPermitV2,FiscalWorkflowScope,FiscalWorkflowStateV2,FiscalWorkflowPreparedRecovery} from './FiscalWorkflowV2Types';
 const canonical=(value:any):any=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().filter(k=>value[k]!==undefined).map(k=>[k,canonical(value[k])])):value;
@@ -68,6 +71,8 @@ async function verifyFormatWorkflowSource(source:Transaction,state:FiscalWorkflo
 export interface FiscalDiagnosticsSnapshot {
  authStatus:string;scope:string;session:string;enabled:boolean;offlineReady:boolean;readiness:string;
  attempt:string;payments:string;paymentIntents:string;erpRetirement:string;binding:string;lease:string;lastError:string;
+ attemptAuthority:'V2_ALLOCATION'|'V1_OFFLINE_LEASE'|'ERP_PERMIT'|'NO_CONTRACT'|null;
+ absoluteRecoveryAvailable:boolean;
  /** Effective downloaded reserve, not the historical permit count. */
  reserveKind:'V2_ALLOCATION'|'V1_LEASE'|'NONE';reserveAvailable:boolean;reserveReason:string;
  bindingHash:string;recordBindingHash:string;transport:string;
@@ -191,15 +196,39 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
  },
  async prefetchOfflineAllocation():Promise<void>{
   if(allocationPrefetch)return allocationPrefetch;
+  let repeatedAuthorityChange=false;
   allocationPrefetch=(async()=>{const native=store();if(!native?.saveAllocation)return;const local=await readOfflineAuthority(),epoch=generation,captured=readAuth();captured.assertCurrent();
-   const operationKey=fiscalWorkflowScopeKey(local.scope)+'|allocation-v2|'+local.bindingHash,operationId=await native.refillOperation(operationKey);
-   let response;try{response=await request('offline-allocation/authority',{schemaVersion:2,operationId},undefined,ALLOCATION_TIMEOUT_MS);}catch(error){if(error instanceof Error&&error.message==='FISCAL_ALLOCATION_OPERATION_RETIRED')await native.savePermits(operationKey,operationId,[]);throw error;}const {data}=response;
+   const operationKey=offlineFiscalAllocationRefillKey(local);
+   let operationId=await native.refillOperation(operationKey);
+   const requestAuthority=()=>request('offline-allocation/authority',{schemaVersion:2,operationId},undefined,ALLOCATION_TIMEOUT_MS);
+   let response;
+   try{response=await requestAuthority();}
+   catch(error){
+    const code=error instanceof Error?error.message:'';
+    if(!['FISCAL_ALLOCATION_OPERATION_RETIRED','FISCAL_ALLOCATION_AUTHORITY_CHANGED'].includes(code))throw error;
+    captured.assertCurrent();
+    if(epoch!==generation||JSON.stringify(await readOfflineAuthority())!==JSON.stringify(local))fail('OFFLINE_FISCAL_BINDING_CHANGED');
+    if(code==='FISCAL_ALLOCATION_OPERATION_RETIRED'){
+     await native.savePermits(operationKey,operationId,[]);
+     operationId=await native.refillOperation(operationKey);
+    }
+    try{response=await requestAuthority();}
+    catch(retryError){
+     if(code==='FISCAL_ALLOCATION_AUTHORITY_CHANGED'&&retryError instanceof Error&&retryError.message===code){
+      captured.assertCurrent();
+      if(epoch!==generation||JSON.stringify(await readOfflineAuthority())!==JSON.stringify(local))fail('OFFLINE_FISCAL_BINDING_CHANGED');
+      repeatedAuthorityChange=true;
+     }
+     throw retryError;
+    }
+   }
+   const {data}=response;
    if(data?.schemaVersion!==2||data.capability!=='OFFLINE_FISCAL_ALLOCATION_V2')fail('OFFLINE_FISCAL_ALLOCATION_INVALID');
    captured.assertCurrent();if(epoch!==generation||JSON.stringify(await readOfflineAuthority())!==JSON.stringify(local))fail('OFFLINE_FISCAL_BINDING_CHANGED');
    await native.saveAllocation(data.authorization as OfflineFiscalAllocation,local,data.serverTime);await native.savePermits(operationKey,operationId,[]);allocationPreparationError=null;
    if(typeof window!=='undefined')window.dispatchEvent(new CustomEvent('offlineFiscalReserveUpdated'));
   })().catch(async error=>{allocationPreparationError=error instanceof Error&&/^[A-Z0-9_]+$/.test(error.message)?error.message:error instanceof Error&&error.name==='AbortError'?'OFFLINE_FISCAL_PREPARATION_TIMEOUT':'OFFLINE_FISCAL_PREPARATION_FAILED';if(typeof console!=='undefined')console.warn('[fiscal] offline allocation preparation failed',preparationDiagnostic(error));const code=allocationPreparationError;
-   if(/^(FISCAL_ALLOCATION_(AUTHORITY_CHANGED|MASTER_REQUIRED|RANGE_REQUIRED)|FISCAL_WORKFLOW_(SCOPE_CHANGED|DEVICE_CHANGED|ERP_ACTIVE_REQUIRED|ASSIGNMENT_REQUIRED|ISSUER_SCOPE_REQUIRED))$/.test(code))await withdrawErpAuthority('allocation',code);else notifyOfflineFiscalReserveDegraded(code);throw error;}).finally(()=>{allocationPrefetch=null;});return allocationPrefetch;
+   if(repeatedAuthorityChange||/^(FISCAL_ALLOCATION_(MASTER_REQUIRED|RANGE_REQUIRED)|FISCAL_WORKFLOW_(SCOPE_CHANGED|DEVICE_CHANGED|ERP_ACTIVE_REQUIRED|ASSIGNMENT_REQUIRED|ISSUER_SCOPE_REQUIRED))$/.test(code))await withdrawErpAuthority('allocation',code);else notifyOfflineFiscalReserveDegraded(code);throw error;}).finally(()=>{allocationPrefetch=null;});return allocationPrefetch;
  },
  async allocationDraft(checkout:FiscalWorkflowCheckoutV2){const native=store();if(!native?.allocationDraft)fail('OFFLINE_FISCAL_NATIVE_REQUIRED');const draft=await native!.allocationDraft!(checkout);if(!checkout.allocation||![0,1,2].includes(draft.fiscalEnvironment)||checkout.allocation.environment!==undefined&&checkout.allocation.environment!==draft.fiscalEnvironment)fail('OFFLINE_FISCAL_SOURCE_AUTHORITY_CHANGED');checkout.allocation.environment=draft.fiscalEnvironment;return draft;},
  async offlineStatus():Promise<{remaining:number;validUntil:string|null;remainingByType?:Record<string,number>}|null>{try{const native=store(),local=await readOfflineAuthority(),allocation=await native?.allocationAvailability?.(local);if(allocation)return {remaining:Object.values(allocation.remaining).reduce((sum,n)=>sum+n,0),validUntil:null,remainingByType:allocation.remaining};if(!native?.offlineLease||!native.offlineLeasePermitCount)return null;const lease=await native.offlineLease(await readOfflineAuthority());return lease?{remaining:await native.offlineLeasePermitCount(lease.leaseId,true),validUntil:lease.validUntil}:null;}catch{return null;}},
@@ -247,6 +276,34 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
   try{await native.releaseAttemptWithoutErp(current,actor,{releasedPayments});return {released:true,note:`Se liberó la caja del intento ${id}. Queda registrado quién lo autorizó; verifica en el ERP que no exista comprobante para ese intento.`};}
   catch(error){return {released:false,note:`No se pudo liberar el intento ${id}: ${error instanceof Error?error.message:String(error)}`};}
  },
+ async readAbsoluteRecoveryCandidate():Promise<AbsoluteFiscalRecoveryCandidate|null>{
+  const auth=readAuth(),scope=scopeOf(auth.descriptor),native=store();
+  if(!native?.readAbsoluteRecoveryCandidate||!isAbsoluteFiscalRecoveryScope(scope))return null;
+  auth.assertCurrent();
+  const candidate=await native.readAbsoluteRecoveryCandidate(scope);
+  auth.assertCurrent();
+  return candidate;
+ },
+ async releaseAbsoluteRecovery(expected:AbsoluteFiscalRecoveryCandidate,observedNcf:string,confirmation:string,actor:string):Promise<void>{
+  const auth=readAuth(),scope=scopeOf(auth.descriptor),native=store();
+  auth.assertCurrent();
+  if(!native?.releaseAbsoluteRecovery||!isAbsoluteFiscalRecoveryScope(scope))fail('ABSOLUTE_FISCAL_RECOVERY_UNAVAILABLE');
+  const retired=await native.releaseAbsoluteRecovery(scope,expected,observedNcf,confirmation,actor);
+  forgetStableCheckoutAttemptIdIfMatches(retired.cartKey,retired.paymentNamespace);
+ },
+ /** Allocation retirement uses the native proof from the exact local checkout and no remote API. */
+ async retirePendingAllocation(expected:FiscalWorkflowCheckoutV2,confirmedUnpaidBy?:string){
+  const native=store();
+  if(!native?.retireOfflineAllocation)fail('OFFLINE_FISCAL_NATIVE_REQUIRED');
+  await native.retireOfflineAllocation(expected,confirmedUnpaidBy);
+  const paymentId=expected.manualCashPayment?.id;
+  if(paymentId)forgetStableCheckoutAttemptIdIfMatches(expected.cartIdentity,paymentId.replace(/:payment:[0-9]+$/,''));
+  if(typeof window!=='undefined'){
+   const {scopeKey,checkoutId,operationId,cartIdentity}=expected;
+   window.dispatchEvent(new CustomEvent('offlineFiscalAttemptRetired',{detail:{scopeKey,checkoutId,operationId,cartIdentity,paymentId}}));
+   window.dispatchEvent(new CustomEvent('offlineFiscalReserveUpdated'));
+  }
+ },
  /** Read-only snapshot of the fiscal attempt held by this terminal. Never mutates state. */
  async pendingCheckoutInfo():Promise<{checkoutId:string;phase:string;operationId:string;cartIdentity:string;payments:number;permitExpiresAt:string|null;permitId:string|null;offlineBindingHash:string|null;localBindingHash:string|null;leaseId:string|null}|null>{
   try{const auth=readAuth(),native=store();if(!native)return null;const current=await native.currentCheckout(fiscalWorkflowScopeKey(scopeOf(auth.descriptor)));
@@ -259,21 +316,32 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
   * effect is reported and left untouched for ERP verification. */
  async cancelUnreconcilableAttempt(options:{tags?:string[];cartIdentity?:string;operator?:{actorId:string;pin:string}}={}):Promise<{cancelled:boolean;note:string}>{
   const native=store();if(!native)return {cancelled:false,note:'La caja no tiene almacén fiscal local.'};
-  const auth=readAuth();auth.assertCurrent();
-  const key=fiscalWorkflowScopeKey(scopeOf(auth.descriptor)),current=await native.currentCheckout(key);auth.assertCurrent();
+  const local=await readOfflineAuthority().catch(()=>null);
+  const localCheckout=local?await native.currentCheckout(fiscalWorkflowScopeKey(local.scope)):null;
+  let current=localCheckout?.allocation?localCheckout:null;
+  if(!current){
+   const auth=readAuth();auth.assertCurrent();
+   current=await native.currentCheckout(fiscalWorkflowScopeKey(scopeOf(auth.descriptor)));auth.assertCurrent();
+  }
   if(!current)return {cancelled:false,note:'No hay un intento fiscal pendiente.'};
   const id=current.checkoutId.slice(0,8);
   if(['COMMITTED','ACKNOWLEDGED'].includes(current.phase))return {cancelled:false,note:`El intento ${id} ya está cerrado (${current.phase}).`};
   if(!['PREPARED','EFFECT_POSSIBLE'].includes(current.phase))return {cancelled:false,note:`El intento ${id} está en un estado que requiere revisión manual (${current.phase}).`};
   const tags=[...new Set((options.tags||[]).filter(Boolean))];
   const sameOperation=tags.length>0&&tags.every(tag=>tag===current.operationId);
-  const local=await readOfflineAuthority().catch(()=>null);
   const sameBinding=Boolean(local&&await bindingCompatible(store(),current.offlineBindingHash,local));
   const expiresAt=Date.parse(current.permit?.expiresAt||'');
   const expired=Number.isFinite(expiresAt)&&expiresAt<=Date.now();
   const sameTicket=sameOperation&&(!options.cartIdentity||options.cartIdentity===current.cartIdentity)
    &&(!current.offlineBindingHash||sameBinding);
   if(sameTicket&&!expired)return {cancelled:false,note:`El intento ${id} corresponde a este mismo ticket.`};
+  if(current.allocation){
+   if(current.phase==='EFFECT_POSSIBLE')return {cancelled:false,note:`El intento ${id} tiene un posible pago. Revísalo en Diagnóstico fiscal antes de volver a cobrar.`};
+   try{
+    await this.retirePendingAllocation(current);
+    return {cancelled:true,note:`Se cerró el intento ${id} sin consumir el e‑NCF.`};
+   }catch(error){return {cancelled:false,note:`No se pudo cerrar el intento ${id}: ${error instanceof Error?error.message:String(error)}`};}
+  }
   // 1. An offline-lease attempt never leaves the terminal: its own abandon proof is authoritative,
   //    even with a payment marked as possible, because the number is consumed by the local commit.
   if(current.permit?.leaseId&&native.abandonOfflinePrepared){
@@ -309,14 +377,17 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
  },
  /** What the deployed ERP says about its own fiscal workflow flags (read-only, no auth). */
  async erpDeployment():Promise<{onlineRetirement:string;host:string}>{
-  try{const auth=readAuth();const response=await fetchImpl(`${auth.base}/version`,{method:'GET',headers:{Accept:'application/json'},credentials:'omit',cache:'no-store',redirect:'error'});
+  if(typeof navigator!=='undefined'&&navigator.onLine===false)return {onlineRetirement:'sin conexión',host:''};
+  const controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),2500);
+  try{const auth=readAuth();const response=await fetchImpl(`${auth.base}/version`,{method:'GET',headers:{Accept:'application/json'},credentials:'omit',cache:'no-store',redirect:'error',signal:controller.signal});
    const data=await response.json().catch(()=>null);const flag=(data as any)?.fiscalWorkflowV2;
    if(flag&&typeof flag.retirement==='boolean')return {onlineRetirement:flag.retirement?'activo':'desactivado',host:String(auth.base||'')};
-   return {onlineRetirement:'no informado',host:String(auth.base||'')};}catch{return {onlineRetirement:'sin respuesta',host:''};}
+   return {onlineRetirement:'no informado',host:String(auth.base||'')};}catch{return {onlineRetirement:'sin respuesta',host:''};}finally{clearTimeout(timeout);}
  },
  async diagnostics():Promise<FiscalDiagnosticsSnapshot>{
   const out:FiscalDiagnosticsSnapshot={authStatus:'',scope:'',session:'',enabled:false,offlineReady:false,readiness:'',attempt:'SIN INTENTO',payments:'SIN INTENTO',paymentIntents:'SIN INTENTO',erpRetirement:'sin consultar',binding:'',lease:'SIN RESERVA',lastError:leasePreparationError||allocationPreparationError||'',
-   reserveKind:'NONE',reserveAvailable:false,reserveReason:'',bindingHash:'',recordBindingHash:'',transport:''};
+   attemptAuthority:null,absoluteRecoveryAvailable:false,reserveKind:'NONE',reserveAvailable:false,reserveReason:'',bindingHash:'',recordBindingHash:'',transport:''};
   // A missing/expired session must not hide the local reserve: the screen is read-only evidence.
   try{const auth=readAuth();out.authStatus='OK';out.scope=`${auth.descriptor.storeId.slice(0,8)} · ${auth.descriptor.terminalId.slice(0,8)}`;const expiry=(auth as any).sessionExpiresAt;out.session=expiry?new Date(expiry).toLocaleString('es-DO'):'sin vencimiento';out.enabled=this.enabled();}catch(error){out.authStatus=error instanceof Error?error.message:String(error);out.session='sin sesión verificada';}
   try{const transportState=offlineFiscalSessionState();out.transport=transportState.verified?'Sesión local verificada':`Sesión sin verificar (${transportState.detail})`;}catch{out.transport='Sesión sin verificar';}
@@ -328,7 +399,14 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
   try{const native=store(),local=await readOfflineAuthority().catch(()=>null);
    if(local&&native){
     const key=fiscalWorkflowScopeKey(local.scope),current=await native.currentCheckout(key).catch(()=>null);
-    if(current)out.attempt=`${current.phase} · ${current.checkoutId.slice(0,8)} · ${(current.paymentIds||[]).length} pago(s)`;
+    if(current){
+     out.attempt=`${current.phase} · ${current.checkoutId.slice(0,8)} · ${(current.paymentIds||[]).length} pago(s)`;
+     if(current.allocation)out.attemptAuthority='V2_ALLOCATION';
+     else if(current.permit?.leaseId)out.attemptAuthority='V1_OFFLINE_LEASE';
+     else if(current.permit?.permitId)out.attemptAuthority='ERP_PERMIT';
+     else out.attemptAuthority='NO_CONTRACT';
+     out.absoluteRecoveryAvailable=out.authStatus==='OK'&&Boolean(absoluteFiscalRecoveryIdentity(local.scope,current));
+    }
     // A bound payment intent is why a local release refuses an attempt with a payment. Payments taken
     // by the attempt and provider intents are different sources and are reported separately.
     out.payments=(current?.paymentIds||[]).length?current!.paymentIds.map(id=>id.slice(-6)).join(' · '):'sin pagos';
@@ -564,7 +642,7 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
   const p=data.permits[0] as FiscalWorkflowPermitV2;if(!contexts(p.scope,scopeOf(auth.descriptor))||p.operationKind!==operationKind||json(p.originalReference)!==json(originalReference)||p.authorityHash!==data.authorityHash)fail();
   auth.assertCurrent();await native.savePermits(operationKey,requestOperationId,[p]);const checkout=await native.reserveCheckout(scopeKey,cartIdentity,{operationKind,originalReference},operationId,{requirePermit:true,authorityHash:p.authorityHash});auth.assertCurrent();return checkout;
  },
- async recordPayment(checkout:FiscalWorkflowCheckoutV2,paymentId:string){const native=store();if(!native)fail();let markError:unknown;try{await native.markPaymentPossible(checkout.checkoutId,paymentId);}catch(error){markError=error;}const durable=await native.readCheckout(checkout.checkoutId);if(!durable||durable.phase!=='EFFECT_POSSIBLE'||!durable.paymentIds.includes(paymentId)){if(markError)throw markError;fail('PAYMENT_INTENT_RECONCILIATION_REQUIRED');}Object.assign(checkout,durable);},
+ async recordPayment(checkout:FiscalWorkflowCheckoutV2,paymentId:string,evidence?:OfflineFiscalPaymentEvidence){const native=store();if(!native)fail();let markError:unknown;try{await native.markPaymentPossible(checkout.checkoutId,paymentId,evidence);}catch(error){if(error instanceof Error&&error.message==='OFFLINE_FISCAL_MANUAL_CASH_CHANGED')throw error;markError=error;}const durable=await native.readCheckout(checkout.checkoutId);if(!durable||durable.phase!=='EFFECT_POSSIBLE'||!durable.paymentIds.includes(paymentId)){if(markError)throw markError;fail('PAYMENT_INTENT_RECONCILIATION_REQUIRED');}if(!durable.manualCashPayment)delete checkout.manualCashPayment;Object.assign(checkout,durable);},
  async acknowledge(checkout:FiscalWorkflowCheckoutV2){await store()?.acknowledgeCheckout(checkout.checkoutId);},
  async cached(id:string){return await store()?.readState(id)||null;},
  async consult(id:string,signal?:AbortSignal,timeoutMs?:number):Promise<FiscalWorkflowStateV2>{
