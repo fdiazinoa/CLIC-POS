@@ -100,11 +100,8 @@ const retiredNamespaceMatches = (value: string) =>
 const incident28260de7Writers = ['INSERT', 'UPDATE'].flatMap(event => {
     const suffix = event.toLowerCase() + '_28260de7';
     return [
-        ...['pos_fiscal_permits_v2', 'pos_dispatch_precharge_v1', 'pos_dispatch_native_capture_v1', 'pos_tracking_checkout_v1', 'pos_tracking_operations_v1'].map(table =>
-            `CREATE TRIGGER IF NOT EXISTS pos_absolute_offline_${table}_${suffix} BEFORE ${event} ON ${table}
- WHEN EXISTS(SELECT 1 FROM ${recovery28260de7Table} r WHERE r.checkout_id=NEW.checkout_id COLLATE NOCASE OR r.transaction_id=NEW.transaction_id COLLATE NOCASE) BEGIN SELECT RAISE(ABORT,'ABSOLUTE_FISCAL_RECOVERY_FENCED');END;`),
-        `CREATE TRIGGER IF NOT EXISTS pos_absolute_offline_tracking_namespace_${suffix} BEFORE ${event} ON pos_tracking_operations_v1
- WHEN EXISTS(SELECT 1 FROM ${recovery28260de7Table} r JOIN json_each(NEW.payment_ids_json) j ON j.type='text' AND ${retiredNamespaceMatches('j.value')}) BEGIN SELECT RAISE(ABORT,'ABSOLUTE_FISCAL_RECOVERY_FENCED');END;`,
+        `CREATE TRIGGER IF NOT EXISTS pos_absolute_offline_pos_fiscal_permits_v2_${suffix} BEFORE ${event} ON pos_fiscal_permits_v2
+ WHEN EXISTS(SELECT 1 FROM ${recovery28260de7Table} r WHERE r.checkout_id=NEW.checkout_id COLLATE NOCASE OR r.transaction_id=NEW.transaction_id COLLATE NOCASE) BEGIN SELECT RAISE(ABORT,'ABSOLUTE_FISCAL_RECOVERY_FENCED');END;`,
         `CREATE TRIGGER IF NOT EXISTS pos_absolute_offline_payment_${suffix} BEFORE ${event} ON payment_intents_v2
  WHEN EXISTS(SELECT 1 FROM ${recovery28260de7Table} r WHERE ${retiredNamespaceMatches('NEW.payment_id')}) BEGIN SELECT RAISE(ABORT,'ABSOLUTE_FISCAL_RECOVERY_FENCED');END;`,
         `CREATE TRIGGER IF NOT EXISTS pos_absolute_offline_queue_${suffix} BEFORE ${event} ON sync_queue
@@ -116,6 +113,18 @@ const incident28260de7Writers = ['INSERT', 'UPDATE'].flatMap(event => {
  WHEN NEW.collection_name IN ('transactions','transactionHistory','inventoryLedger','inventoryTracking','collections','cashMovements','wallet_transactions','nativeFiscalReservations','recoveryOriginals','recoveryStage','recoveryState','v3RestoredTicketSources','fiscalDispatchClaims')
  AND EXISTS(SELECT 1 FROM ${recovery28260de7Table} r WHERE NEW.doc_id COLLATE NOCASE IN (r.transaction_id,r.checkout_id,r.operation_id) OR ${retiredNamespaceMatches('NEW.doc_id')}
  OR EXISTS(SELECT 1 FROM json_tree(NEW.data) j WHERE j.type='text' AND (j.value COLLATE NOCASE IN (r.transaction_id,r.checkout_id,r.operation_id) OR ${retiredNamespaceMatches('j.value')}))) BEGIN SELECT RAISE(ABORT,'ABSOLUTE_FISCAL_RECOVERY_FENCED');END;`,
+    ];
+}).join('\n');
+
+/** Install after dispatch and tracking schemas have created their writer targets. */
+export const ABSOLUTE_FISCAL_RECOVERY_RELATED_WRITER_SCHEMA = ['INSERT', 'UPDATE'].flatMap(event => {
+    const suffix = event.toLowerCase() + '_28260de7';
+    return [
+        ...['pos_dispatch_precharge_v1', 'pos_dispatch_native_capture_v1', 'pos_tracking_checkout_v1', 'pos_tracking_operations_v1'].map(table =>
+            `CREATE TRIGGER IF NOT EXISTS pos_absolute_offline_${table}_${suffix} BEFORE ${event} ON ${table}
+ WHEN EXISTS(SELECT 1 FROM ${recovery28260de7Table} r WHERE r.checkout_id=NEW.checkout_id COLLATE NOCASE OR r.transaction_id=NEW.transaction_id COLLATE NOCASE) BEGIN SELECT RAISE(ABORT,'ABSOLUTE_FISCAL_RECOVERY_FENCED');END;`),
+        `CREATE TRIGGER IF NOT EXISTS pos_absolute_offline_tracking_namespace_${suffix} BEFORE ${event} ON pos_tracking_operations_v1
+ WHEN EXISTS(SELECT 1 FROM ${recovery28260de7Table} r JOIN json_each(NEW.payment_ids_json) j ON j.type='text' AND ${retiredNamespaceMatches('j.value')}) BEGIN SELECT RAISE(ABORT,'ABSOLUTE_FISCAL_RECOVERY_FENCED');END;`,
     ];
 }).join('\n');
 

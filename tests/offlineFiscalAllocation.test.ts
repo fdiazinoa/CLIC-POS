@@ -23,7 +23,7 @@ import {tableFiscalSourceDigest} from '../services/fiscal/OfflineFiscalLease';
 import {createFiscalWorkflowV2Client} from '../services/fiscal/FiscalWorkflowV2Client';
 import {assertFiscalWorkflowCheckoutReplay,readFiscalWorkflowLocalScope} from '../services/fiscal/FiscalWorkflowCheckoutReplay';
 import {allocationRetirementTable,OFFLINE_ALLOCATION_RETIREMENT_WRITER_SCHEMA} from '../services/db/OfflineFiscalAllocationRetirementStore';
-import {ABSOLUTE_FISCAL_RECOVERY_WRITER_SCHEMA} from '../services/db/AbsoluteFiscalRecoveryStore';
+import {ABSOLUTE_FISCAL_RECOVERY_RELATED_WRITER_SCHEMA,ABSOLUTE_FISCAL_RECOVERY_WRITER_SCHEMA} from '../services/db/AbsoluteFiscalRecoveryStore';
 import {TRACKING_ALLOCATION_SCHEMA} from '../services/db/TrackingAllocationStore';
 import {TRACKING_OPERATION_SCHEMA} from '../services/db/TrackingCheckoutOperation';
 import {absoluteFiscalConfirmationBytes,absoluteFiscalOfflineConfirmationBytes,absoluteFiscalOffline28260de7ConfirmationBytes} from '../services/fiscal/AbsoluteFiscalRecoveryConfirmation';
@@ -42,7 +42,7 @@ async function fixture({buffer=true,expiry=null as string|null,download=true,blo
  const scope=fixtureScope,credentials=credentialsFor(scope);
  const entries=new Map([['clic_terminal_credentials_v1',JSON.stringify(credentials)],['CLIC_POS_DEVICE_ID','device']]);
  Object.defineProperty(globalThis,'localStorage',{value:{getItem:(k:string)=>entries.get(k)||null,setItem:(k:string,v:string)=>entries.set(k,v),removeItem:(k:string)=>entries.delete(k)},configurable:true});
- const sql=new DatabaseSync(':memory:');sql.exec(FISCAL_RETURN_SCHEMA+FISCAL_WORKFLOW_V2_SCHEMA+DURABLE_OUTBOX_SCHEMA_SQL+COMPANY_DISPATCH_ESCROW_SCHEMA+TRACKING_ALLOCATION_SCHEMA+TRACKING_OPERATION_SCHEMA+DISPATCH_TRACKING_CLOCK_SCHEMA_V2+DISPATCH_POOL_INSTALL_SCHEMA+DISPATCH_STORE_POLICY_SCHEMA_V2+LARGE_MASTER_SYNC_V3_SCHEMA_SQL.match(/CREATE TABLE IF NOT EXISTS master_v3_operational_owner \([\s\S]*?\n\);/)![0]+`CREATE TABLE documents(collection_name TEXT,doc_id TEXT,data TEXT,sort_order INTEGER,updatedAt TEXT,PRIMARY KEY(collection_name,doc_id));CREATE TABLE sync_queue(id TEXT PRIMARY KEY,payload TEXT);`+NATIVE_FISCAL_RECEIPTS_SCHEMA+OFFLINE_FISCAL_ALLOCATION_WRITER_SCHEMA+ABSOLUTE_FISCAL_RECOVERY_WRITER_SCHEMA+OFFLINE_ALLOCATION_RETIREMENT_WRITER_SCHEMA);
+ const sql=new DatabaseSync(':memory:');sql.exec(FISCAL_RETURN_SCHEMA+FISCAL_WORKFLOW_V2_SCHEMA+DURABLE_OUTBOX_SCHEMA_SQL+COMPANY_DISPATCH_ESCROW_SCHEMA+TRACKING_ALLOCATION_SCHEMA+TRACKING_OPERATION_SCHEMA+DISPATCH_TRACKING_CLOCK_SCHEMA_V2+DISPATCH_POOL_INSTALL_SCHEMA+DISPATCH_STORE_POLICY_SCHEMA_V2+LARGE_MASTER_SYNC_V3_SCHEMA_SQL.match(/CREATE TABLE IF NOT EXISTS master_v3_operational_owner \([\s\S]*?\n\);/)![0]+`CREATE TABLE documents(collection_name TEXT,doc_id TEXT,data TEXT,sort_order INTEGER,updatedAt TEXT,PRIMARY KEY(collection_name,doc_id));CREATE TABLE sync_queue(id TEXT PRIMARY KEY,payload TEXT);`+NATIVE_FISCAL_RECEIPTS_SCHEMA+OFFLINE_FISCAL_ALLOCATION_WRITER_SCHEMA+ABSOLUTE_FISCAL_RECOVERY_WRITER_SCHEMA+ABSOLUTE_FISCAL_RECOVERY_RELATED_WRITER_SCHEMA+OFFLINE_ALLOCATION_RETIREMENT_WRITER_SCHEMA);
  const range={id:uuid(2),type:'E32',prefix:'E32',startNumber:1,endNumber:blockEnd,isActive:true,expiryDate:expiry||''};
  const allocation={id:uuid(3),terminalId:scope.terminalId,fiscalRangeId:range.id,ncfType:'E32',prefix:'E32',reservedStart:1,reservedEnd:blockEnd,nextNumber:buffer?blockEnd+1:1,status:'ACTIVE',releasedAt:null};
  const config:any={id:'current',companyInfo:{rnc:issuer},terminals:[{id:scope.terminalId,config:{erpBinding:scope,erpTerminalId:scope.terminalId,currentDeviceId:'device',isPrimaryNode:true,governedByMaster:false,syncConfig:{mode:'MASTER'},fiscal:{providerId:'MSELLER',mode:'ECF',enabled:true,environment,credentialKey:issuer,fiscalRanges:[range],fiscalAllocations:[allocation]}}}]};
@@ -737,6 +737,33 @@ test('exact Absolute offline attestation is immutable and precedes release and s
 
 const ledger28260de7='pos_absolute_fiscal_recovery_28260de7_v4';
 const attestation28260de7='pos_absolute_fiscal_offline_attestation_28260de7_v1';
+
+test('actual native schema opens fresh and existing databases with all 28260de7 writer fences installed',async()=>{
+ const sql=new DatabaseSync(':memory:');
+ const bridge={
+  execute:async(q:string)=>sql.exec(q),
+  query:async(q:string,v:any[]=[])=>({values:sql.prepare(q).all(...v)}),
+  run:async(q:string,v:any[]=[])=>({changes:sql.prepare(q).run(...v)}),
+  beginTransaction:async()=>sql.exec('BEGIN IMMEDIATE'),
+  commitTransaction:async()=>sql.exec('COMMIT'),
+  rollbackTransaction:async()=>sql.exec('ROLLBACK'),
+  isTransactionActive:async()=>({result:sql.isTransaction}),
+ };
+ const adapter=new CapacitorSQLiteAdapter();
+ Object.assign(adapter,{db:bridge,isReady:true});
+ try {
+  await (adapter as any).initSchema();
+  const writers=sql.prepare("SELECT name,tbl_name FROM sqlite_master WHERE type='trigger' AND name LIKE 'pos_absolute_offline_%28260de7' ORDER BY name");
+  const installed=writers.all();
+  for(const table of ['pos_tracking_checkout_v1','pos_tracking_operations_v1','pos_dispatch_precharge_v1','pos_dispatch_native_capture_v1']){
+   assert.ok(installed.some(writer=>writer.tbl_name===table),table);
+  }
+  sql.exec("INSERT INTO documents(collection_name,doc_id,data,updatedAt) VALUES('products','retained','{}','before')");
+  await (adapter as any).initSchema();
+  assert.deepEqual(writers.all(),installed);
+  assert.equal(sql.prepare("SELECT updatedAt FROM documents WHERE collection_name='products' AND doc_id='retained'").get()?.updatedAt,'before');
+ } finally { sql.close(); }
+});
 
 test('28260de7 requires the exact device-bound attestation and holds any prior fiscal, payment or queue effect',async t=>{
  const f=await absoluteFixture(t,checkout28260de7);
