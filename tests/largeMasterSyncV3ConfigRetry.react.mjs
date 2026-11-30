@@ -16,12 +16,13 @@ const cart=()=>[{id:'retained',cartId:'same-line',quantity:2,price:45,v3SaleAuth
 const mocks={
  react:'module.exports=globalThis.__v3ConfigRetry.React;module.exports.default=module.exports;',
  './POSInterface':`const E=globalThis.__v3ConfigRetry,R=E.React;module.exports=function POS(props){const [retained]=R.useState({ticket:'same-ticket',reservation:'same-reservation',payment:'same-local-state'});R.useEffect(()=>{E.mounts++;return()=>E.unmounts++;},[]);E.child={props,retained};return R.createElement('section',{'data-pos':true});};`,
- '../services/sync/LargeMasterSyncV3OperationalSession':`exports.acquireLargeMasterSyncV3ConfigContext=(config)=>globalThis.__v3ConfigRetry.acquire(config);exports.getLargeMasterSyncV3OperationalSession=async()=>globalThis.__v3ConfigRetry.nativeSession;exports.isRecoverableV3SessionRead=error=>error?.code==='SYNC_V3_RUNTIME_VERSION_CHANGED';`,
+ '../services/sync/LargeMasterSyncV3OperationalSession':`exports.acquireLargeMasterSyncV3ConfigContext=(config)=>globalThis.__v3ConfigRetry.acquire(config);exports.getLargeMasterSyncV3OperationalSession=exports.getLargeMasterSyncV3RetainedSession=async()=>globalThis.__v3ConfigRetry.nativeSession;exports.isRecoverableV3SessionRead=error=>error?.code==='SYNC_V3_RUNTIME_VERSION_CHANGED';`,
  '../services/sync/LargeMasterSyncV3CatalogUpdates':'exports.subscribeLargeMasterSyncV3CatalogUpdates=callback=>{globalThis.__v3ConfigRetry.catalogUpdated=callback;return()=>{globalThis.__v3ConfigRetry.catalogUpdated=undefined;};};',
  '../services/sync/LargeMasterSyncV3FinancialCommit':'exports.readV3CompletedReservation=()=>{throw Error("unused-financial-boundary")};',
  '../services/sync/LargeMasterSyncV3ReservationRecovery':'exports.restoreV3ReservationReference=exports.expireV3Reservation=()=>{throw Error("unused-financial-boundary")};',
  '../services/sync/LargeMasterSyncV3DirectTicketSource':'exports.claimV3DirectTicket=exports.readV3DirectWaitingTickets=exports.updateV3DirectTicket=()=>{throw Error("unused-financial-boundary")};',
 };
+mocks['./LargeMasterSyncV3OperationalSession']=mocks['../services/sync/LargeMasterSyncV3OperationalSession'];
 const built=await build({stdin:{contents:`
  export { default } from './components/LargeMasterSyncV3OperationalPOS';
  export { setLargeMasterSyncV3CriticalOperation } from './services/sync/LargeMasterSyncV3OperationGate';
