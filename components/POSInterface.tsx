@@ -7827,7 +7827,8 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       },{
         ...(recoveredLocalPayments ? { recoveryPayments: recoveredLocalPayments, reusesLocalPaymentSnapshot: storedLocalConfirmation } : {}),
         ...(preparedOrdinaryCheckout && ['E31', 'E32'].includes(preparedOrdinaryCheckout.allocation!.ncfType)
-           && cartTip === 0 && voluntaryTip === 0 && !processedCart.some(line => line.recipeDetails?.length) ? {
+           && cartTip === 0 && voluntaryTip === 0
+           && !processedCart.some(line => line.isReturnLine || line.recipeDetails?.length || line.inventoryPresentation !== undefined) ? {
           confirmLocalPayment: async (draft: Transaction, confirm: LocalPaymentConfirmation) => {
              const checkout = preparedOrdinaryCheckout;
              if (!matchesLiveOrdinaryFiscalAttempt(checkout) || checkout.phase !== 'PREPARED'

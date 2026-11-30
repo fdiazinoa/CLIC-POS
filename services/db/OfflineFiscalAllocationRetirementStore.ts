@@ -4,7 +4,8 @@ import { canAuthorizeOfflineFiscalRecovery } from '../../utils/offlineFiscalReco
 import { cartDigest } from '../fiscal/FiscalWorkflowRetirement';
 import { isRecoverableManualCash, offlineMarkerOnlyPaymentId } from '../fiscal/OfflineManualCashPayment';
 import { offlineFiscalAuthorityFromConfig } from '../fiscal/OfflineFiscalLeaseContext';
-import { allocationHash, type OfflineFiscalAllocation } from '../fiscal/OfflineFiscalAllocation';
+import { allocationHash, validateOfflineFiscalAllocation, type OfflineFiscalAllocation } from '../fiscal/OfflineFiscalAllocation';
+import { offlineFiscalRecordIdentityMatches } from '../fiscal/OfflineFiscalLease';
 import { fiscalWorkflowScopeKey, type FiscalWorkflowCheckoutV2, type OfflineAllocationRetirementApproval, type OfflineAllocationRetirementResult, type OfflineMarkerSupervisorApproval } from '../fiscal/FiscalWorkflowV2Types';
 import { assertRetirementHasNoEffects, FISCAL_RETIREMENT_WRITER_SCHEMA } from './FiscalWorkflowRetirementStore';
 import { NATIVE_FISCAL_HISTORY_FIELDS } from './NativeFiscalReservation';
@@ -255,12 +256,20 @@ export async function retireOfflineAllocation(sql: SQL, expected: FiscalWorkflow
     const persisted = await one(sql, 'SELECT authority_json, binding_hash, revoked FROM pos_offline_fiscal_allocations_v2 WHERE authorization_id=? AND scope_key=?',
         [allocation.authorizationId, expected.scopeKey]);
     if (!persisted) reject();
-    if ((marker || staged) && (persisted.revoked !== 0 || persisted.binding_hash !== local.bindingHash || expected.offlineBindingHash !== local.bindingHash
-        || allocation.environment !== local.environment || !/^E(?:31|32)\d{10}$/.test(allocation.ncf)
+    if (marker && (persisted.binding_hash !== local.bindingHash || expected.offlineBindingHash !== local.bindingHash)) reject();
+    if ((marker || staged) && (persisted.revoked !== 0 || allocation.environment !== local.environment || !/^E(?:31|32)\d{10}$/.test(allocation.ncf)
         || ![expected.checkoutId, expected.transactionId, expected.operationId].every(value => uuid.test(value))
         || cart.items.some((line: any) => line.isReturnLine || line.inventoryPresentation || !(Number(line.quantity)>0)))) reject();
     // An old or revoked authorization proves only the historical ownership of this attempt.
     const grant: OfflineFiscalAllocation = JSON.parse(persisted.authority_json);
+    if (staged) {
+        // Use the same historical-binding proof as allocation reads. The exact native checkout,
+        // issuer/device scope and immutable signed grant must still match.
+        const legacyBinding = persisted.binding_hash !== local.bindingHash;
+        if (legacyBinding ? !offlineFiscalRecordIdentityMatches(local, grant)
+            : expected.offlineBindingHash !== local.bindingHash) reject();
+        await validateOfflineFiscalAllocation(grant, local);
+    }
     const { authorityHash, ...unsigned } = grant;
     if (grant.authorizationId !== allocation.authorizationId || grant.contractVersion !== 2 || grant.authorizationKind !== 'OFFLINE_FISCAL_ALLOCATION_V2'
         || grant.issuerRnc !== local.issuerRnc || grant.environment !== local.environment || grant.provider !== 'MSELLER'

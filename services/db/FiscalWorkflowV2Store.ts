@@ -195,6 +195,10 @@ export class NativeFiscalWorkflowV2Store implements FiscalWorkflowStore {
    if(!row)fail();
    const checkout=JSON.parse(row.checkout_json) as FiscalWorkflowCheckoutV2;
    if(!hasSameLocalCheckoutIdentity(expected,checkout)||!supportsOfflineCashRetirement(checkout))fail();
+   // Staged local confirmation must remain eligible for the existing audited release if unpaid.
+   if(JSON.parse(checkout.cartIdentity).items.some((line: {isReturnLine?:boolean;inventoryPresentation?:unknown;quantity:number})=>
+    line.isReturnLine||line.inventoryPresentation||!(Number(line.quantity)>0)))
+    throw Error('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
    if(confirm&&checkout.phase==='EFFECT_POSSIBLE'&&checkout.localConfirmedPayments
     && sameLocalTenderSnapshot(checkout.localConfirmedPayments,snapshot)
     && JSON.stringify(checkout.paymentIds)===JSON.stringify(snapshot.map(payment=>payment.id)))return;

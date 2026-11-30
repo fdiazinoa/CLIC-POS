@@ -29,7 +29,7 @@ import {TRACKING_ALLOCATION_SCHEMA} from '../services/db/TrackingAllocationStore
 import {TRACKING_OPERATION_SCHEMA} from '../services/db/TrackingCheckoutOperation';
 import {absoluteFiscalConfirmationBytes,absoluteFiscalOfflineConfirmationBytes,absoluteFiscalOffline28260de7ConfirmationBytes} from '../services/fiscal/AbsoluteFiscalRecoveryConfirmation';
 import {ABSOLUTE_FISCAL_OFFLINE_CHECKOUT_ID,ABSOLUTE_FISCAL_OFFLINE_NCF} from '../services/fiscal/AbsoluteFiscalRecoveryIdentity';
-import {offlineFiscalAllocationRefillKey} from '../services/fiscal/FiscalWorkflowV2Types';
+import {fiscalWorkflowScopeKey,offlineFiscalAllocationRefillKey} from '../services/fiscal/FiscalWorkflowV2Types';
 import {recoverableLocalTenders,sameLocalTenderSnapshot} from '../services/fiscal/LocalOfflinePaymentEvidence';
 import {cartDigest} from '../services/fiscal/FiscalWorkflowRetirement';
 import {assertRetirementRecoveryPromotion} from '../services/db/FiscalWorkflowRetirementStore';
@@ -623,6 +623,18 @@ async function markerFixture(t:TestContext) {
  return {...f,client,checkout};
 }
 
+test('local confirmation is unavailable for a cart outside the staged release policy',async t=>{
+ const f=await fixture(),client=f.client();
+ t.after(()=>f.sql.close());
+ const cart=JSON.parse(identity('inventory presentation'));
+ cart.items[0].inventoryPresentation={id:'synthetic-presentation'};
+ const checkout=await client.reserveOfflineCheckout(JSON.stringify(cart),uuid(422));
+ const cash={id:uuid(423)+':payment:0',method:'CASH' as const,methodId:'CASH',amount:654.9,timestamp:new Date().toISOString()};
+ await assert.rejects(client.prepareLocalPaymentConfirmation(checkout,[cash]),/PAYMENT_INTENT_RECONCILIATION_REQUIRED/);
+ assert.equal((await f.store.readCheckout(checkout.checkoutId))?.localTenderDraft,undefined);
+ assert.equal((await f.store.readCheckout(checkout.checkoutId))?.phase,'PREPARED');
+});
+
 test('a staged local payment survives dismissal until native supervisor attests no receipt',async t=>{
  const f=await fixture(),client=f.client(),cart=identity('staged-confirmation');
  t.after(()=>f.sql.close());
@@ -639,6 +651,23 @@ test('a staged local payment survives dismissal until native supervisor attests 
  const next=await client.reserveOfflineCheckout(cart,uuid(421));
  assert.equal(next.allocation?.ncf,checkout.allocation?.ncf);
  await assert.rejects(client.prepareLocalPaymentConfirmation(next,payments),/OFFLINE_FISCAL_ABANDONED/);
+});
+
+test('staged decline accepts an unchanged historical fiscal binding after native proof',async t=>{
+ const f=await fixture({download:false}),client=f.client(),cart=identity('historical binding staged confirmation');
+ t.after(()=>f.sql.close());
+ f.put('users',markerOperator);f.put('roles',markerRole);
+ const binding='b'.repeat(64);
+ assert.notEqual(binding,f.local.bindingHash);
+ f.sql.prepare(`INSERT INTO pos_offline_fiscal_allocations_v2
+  (authorization_id,scope_key,authority_json,binding_hash,server_offset_ms,max_local_ms,revoked)
+  VALUES(?,?,?,?,0,0,0)`).run(f.grant.authorizationId,fiscalWorkflowScopeKey(scope),JSON.stringify(f.grant),binding);
+ const checkout=await client.reserveOfflineCheckout(cart,uuid(425));
+ const payment={id:uuid(426)+':payment:0',method:'CASH' as const,methodId:'CASH',amount:654.9,timestamp:new Date().toISOString()};
+ await client.prepareLocalPaymentConfirmation(checkout,[payment]);
+ await client.declineLocalPaymentConfirmation(checkout,markerApproval);
+ assert.equal(await f.store.currentCheckout(checkout.scopeKey),null);
+ assert.equal((await client.reserveOfflineCheckout(cart,uuid(427))).allocation?.ncf,checkout.allocation?.ncf);
 });
 
 test('marker-only Finalizar timeout is closed locally with exact authorized operator and same free number',async t=>{
