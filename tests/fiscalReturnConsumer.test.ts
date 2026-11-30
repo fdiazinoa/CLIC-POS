@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { returnFixture } from './fiscalReturnConsumerFixture';
 import { fiscalWorkflowScopeKey } from '../services/fiscal/FiscalWorkflowV2Types';
-import { returnDigest, returnJSON } from '../services/fiscal/FiscalReturnV1';
+import { assertReturnAdmission, returnDigest, returnFiscalTime, returnJSON, type ReturnAttempt } from '../services/fiscal/FiscalReturnV1';
 test('native RETURN commits original snapshot, enriched payments and stable events together', async (t) => {
     const f = await returnFixture();
     t.after(() => f.cleanup());
@@ -330,6 +330,45 @@ test('a broken HTTP 200 body recovers within the first confirm using the fiscal 
     const events = f.db.prepare('SELECT event_type FROM sync_outbox_v2 ORDER BY local_sequence').all();
     assert.deepEqual(events.map((event: any) => event.event_type), ['SALES_CREDIT_NOTE_POSTED', 'PAYMENT_POSTED']);
     assert.equal(f.documents('internalSequences').find(s => s.documentType === 'REFUND').nextNumber, 2);
+});
+test('un reloj atrasado conserva la misma preparación E34 hasta que se corrige, sin consumir el comprobante', async (t) => {
+    const preparedAt = '2026-11-30T00:43:00.000Z';
+    const expiresAt = '2026-11-30T00:53:00.000Z';
+    t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-29T18:56:00.000Z') });
+    const f = await returnFixture();
+    t.after(() => f.cleanup());
+    f.setProofTransform(preparation => ({ ...preparation, preparedAt, expiresAt }));
+
+    await assert.rejects(f.run(), { message: 'FISCAL_RETURN_POS_CLOCK_BEHIND' });
+    const row = f.db.prepare('SELECT data FROM pos_fiscal_return_attempts_v1').get() as { data: string };
+    const retained: ReturnAttempt = JSON.parse(row.data);
+    assert.equal(retained.phase, 'PREPARED');
+    assert.equal(retained.preparation.preparedAt, preparedAt);
+    assert.equal(f.documents('transactions').filter(transaction => transaction.ncfType === 'E34').length, 0);
+    assert.equal((f.db.prepare('SELECT count(*) n FROM sync_outbox_v2').get() as { n: number }).n, 0);
+    assert.equal(f.documents('internalSequences').find(series => series.documentType === 'REFUND').nextNumber, 1);
+
+    t.mock.timers.setTime(Date.parse(preparedAt) + 2000);
+    const transaction = await f.run();
+    const committed = (await f.adapter.fiscalReturnStore!.byTransaction(transaction.id))!;
+    assert.equal(committed.phase, 'COMMITTED');
+    assert.equal(committed.commandBytes, retained.commandBytes);
+    assert.equal(committed.preparation?.preparationId, retained.preparation.preparationId);
+    assert.equal(transaction.id, retained.checkout.transactionId);
+    assert.equal(transaction.ncf, retained.checkout.allocation.ncf);
+    assert.equal(f.prepareCalls.length, 1);
+    assert.equal(f.documents('transactions').filter(entry => entry.ncfType === 'E34').length, 1);
+    assert.equal((f.db.prepare("SELECT count(*) n FROM sync_outbox_v2 WHERE event_type='SALES_CREDIT_NOTE_POSTED'").get() as { n: number }).n, 1);
+
+    const preparation = committed.preparation!;
+    const capability = committed.admission!.capability;
+    const before = Date.parse(preparedAt), expiry = Date.parse(expiresAt);
+    assert.doesNotThrow(() => assertReturnAdmission(capability, f.scope, preparation, returnFiscalTime(preparation, before - 1000)));
+    assert.throws(() => assertReturnAdmission(capability, f.scope, preparation, returnFiscalTime(preparation, before - 1001)), { message: 'FISCAL_RETURN_POS_CLOCK_BEHIND' });
+    assert.doesNotThrow(() => assertReturnAdmission(capability, f.scope, preparation, expiry));
+    assert.throws(() => assertReturnAdmission(capability, f.scope, preparation, expiry + 1), { message: 'FISCAL_RETURN_PREPARATION_EXPIRED' });
+    assert.throws(() => assertReturnAdmission(capability, f.scope, { ...preparation, scope: { ...f.scope, storeId: 'other-store' } }, before - 6_000), { message: 'FISCAL_RETURN_AUTHORITY_REQUIRED' });
+    assert.throws(() => assertReturnAdmission(capability, f.scope, { ...preparation, expiresAt: 'invalid' }, before - 6_000), { message: 'FISCAL_RETURN_PROOF_INVALID' });
 });
 test('prepare replay is bounded by the original signal and a structured rejection ends it', async () => {
     const { createFiscalReturnTransport } = await import('../services/fiscal/FiscalReturnConsumer');

@@ -7,7 +7,7 @@ import {canViewTicketHistory} from './utils/ticketHistoryPermission';
 import { fiscalReceiptEmailQueue } from './services/email/fiscalReceiptEmailDelivery';
 import {createFiscalReturnConsumer,createFiscalReturnTransport} from './services/fiscal/FiscalReturnConsumer';
 import {markOriginalReturnPending} from './services/fiscal/ReturnFiscalState';
-import {returnOperatorMessage} from './services/fiscal/FiscalReturnV1';
+import {returnOperatorMessage, returnPreparationTimingMessage} from './services/fiscal/FiscalReturnV1';
 import {recoverCommittedRefundRetry} from './services/fiscal/RefundRetryRecovery';
 import {refundRetryIdentity,refundRetryScopeKey,withRefundProcessingLock} from './services/fiscal/RefundRetryIdentity';
 import { useLargeMasterSyncV3Kiosk } from './components/kiosk/useLargeMasterSyncV3Kiosk';
@@ -13438,9 +13438,9 @@ const AppContent: React.FC = () => {
           status: 'FAILED',
           reason: code,
         });
-        const detail = returnOperatorMessage(error);
-        // The technical code stays in the checkout diagnostic/console; the cashier sees a natural message.
-        throw Error(`${detail} [${code}]`);
+        const timingDetail = returnPreparationTimingMessage(code);
+        if (timingDetail) throw Object.assign(new Error(timingDetail), { cause: error });
+        throw Error(`${returnOperatorMessage(error)} [${code}]`);
       }
     }
     originalTx = await readRefundOriginal(originalTx);
@@ -15026,8 +15026,12 @@ const AppContent: React.FC = () => {
                 console.warn('[RETURN/OUTER]', refundError?.message || refundError);
                 console.error('❌ Refund flow failed:', refundError);
                 const refundDetail = describeV3Error(refundError);
+                const timingDetail = returnPreparationTimingMessage(refundError?.cause?.message);
                 if (options?.settlementMode === 'CARD_VOID') {
                   alert(`AZUL anuló el pago, pero el POS no pudo completar la nota de crédito.\nDetalle: ${refundDetail}`);
+                } else if (timingDetail) {
+                  // Standard refunds display this error in TicketHistory/RefundModal.
+                  if (options?.settlementMode === 'CARD_REFUND') alert(timingDetail);
                 } else {
                   alert(`Error procesando devolución: ${refundDetail} [${refundError?.message || refundError}]`);
                 }
