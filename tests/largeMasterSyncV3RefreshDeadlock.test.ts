@@ -154,8 +154,9 @@ for(const hold of ['PAYMENT','CART'] as const)test(`financial work settles while
     items:[{...item,cartId:'refresh-payment-line',quantity:1,netAmount:45,taxAmount:0,totalAmount:45}],
     payments:[{id:id(901),method:'CASH',amount:45,timestamp:'2026-10-15T00:00:00Z'}],
    };
-   assert.equal((await bounded(persist(invoice,f.config,warehouse))).created,true);
-   assert.equal((await bounded(persist(invoice,f.config,warehouse))).created,false);
+   const post=()=>bounded<{created:boolean}>(persist(invoice,f.config,warehouse));
+   assert.equal((await post()).created,true);
+   assert.equal((await post()).created,false);
    assert.equal(f.documents('transactions').length,1);
    assert.equal(f.documents('transactions')[0].payments.length,1);
    assert.deepEqual(f.db.prepare('SELECT event_type FROM sync_outbox_v2 ORDER BY local_sequence').pluck().all(),['SALE_POSTED','PAYMENT_POSTED']);
