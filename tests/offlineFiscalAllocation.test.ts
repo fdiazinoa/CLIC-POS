@@ -26,7 +26,7 @@ import {allocationRetirementTable,OFFLINE_ALLOCATION_RETIREMENT_WRITER_SCHEMA} f
 import {ABSOLUTE_FISCAL_RECOVERY_WRITER_SCHEMA} from '../services/db/AbsoluteFiscalRecoveryStore';
 import {TRACKING_ALLOCATION_SCHEMA} from '../services/db/TrackingAllocationStore';
 import {TRACKING_OPERATION_SCHEMA} from '../services/db/TrackingCheckoutOperation';
-import {absoluteFiscalConfirmationBytes,absoluteFiscalOfflineConfirmationBytes} from '../services/fiscal/AbsoluteFiscalRecoveryConfirmation';
+import {absoluteFiscalConfirmationBytes,absoluteFiscalOfflineConfirmationBytes,absoluteFiscalOffline28260de7ConfirmationBytes} from '../services/fiscal/AbsoluteFiscalRecoveryConfirmation';
 import {ABSOLUTE_FISCAL_OFFLINE_CHECKOUT_ID,ABSOLUTE_FISCAL_OFFLINE_NCF} from '../services/fiscal/AbsoluteFiscalRecoveryIdentity';
 import {offlineFiscalAllocationRefillKey} from '../services/fiscal/FiscalWorkflowV2Types';
 import {cartDigest} from '../services/fiscal/FiscalWorkflowRetirement';
@@ -511,6 +511,7 @@ test('reserve preparation rotates an explicitly retired operation once and prese
 
 const absoluteScope={tenantId:'b2e01916-309a-414f-b9f0-636352d25318',companyId:'39ac760d-bd18-4611-8251-84eaec00dea1',storeId:'7f3a2d1a-4d10-4f9c-afed-9b4d55f417c2',terminalId:'31d2162e-1767-4f74-8e72-7c73a3341e96',deviceId:'device'};
 const absoluteCheckoutId='496e3827-0000-4000-8000-000000000001';
+const checkout28260de7='28260de7-0000-4000-8000-000000000001';
 const absoluteMarker=`${uuid(98)}:payment:0`;
 
 async function absoluteFixture(t: TestContext, checkoutId=absoluteCheckoutId) {
@@ -539,11 +540,15 @@ async function absoluteFixture(t: TestContext, checkoutId=absoluteCheckoutId) {
   const signature=await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},keys.privateKey,absoluteFiscalOfflineConfirmationBytes(target,checkedAtMs));
   return `offline.${checkedAtMs}.${Buffer.from(signature).toString('hex')}`;
  };
- const confirmation=await (offlineIncident?signOffline:sign)(Date.now());
+ const sign28260de7=async (checkedAtMs:number, target=candidate!)=>{
+  const signature=await crypto.subtle.sign({name:'ECDSA',hash:'SHA-256'},keys.privateKey,absoluteFiscalOffline28260de7ConfirmationBytes(target,checkedAtMs));
+  return `offline28260de7.${checkedAtMs}.${Buffer.from(signature).toString('hex')}`;
+ };
+ const confirmation=await (checkoutId===checkout28260de7?sign28260de7:offlineIncident?signOffline:sign)(Date.now());
  let networkCalls=0;
  const verifiedClient=createFiscalWorkflowV2Client({store:()=>fixtureStore,readAuth:()=>({descriptor:absoluteScope,assertCurrent(){}}),
   fetchImpl:async()=>{networkCalls++;throw Error('UNEXPECTED_FISCAL_NETWORK_REQUEST');}} as any);
- return { ...f, checkout, candidate:candidate!, sign, signOffline, fixtureStore, confirmation, networkCalls:()=>networkCalls,
+ return { ...f, checkout, candidate:candidate!, sign, signOffline, sign28260de7, fixtureStore, confirmation, networkCalls:()=>networkCalls,
   release:()=>verifiedClient.releaseAbsoluteRecovery(candidate!,candidate!.ncf,confirmation,'Fixture supervisor') };
 }
 
@@ -728,6 +733,99 @@ test('exact Absolute offline attestation is immutable and precedes release and s
  const next=await f.client().reserveOfflineCheckout(identity('confirmed-next'),uuid(806));
  assert.equal(next.allocation?.ncf,f.candidate.ncf);
  assert.notEqual(next.checkoutId,f.candidate.checkoutId);
+});
+
+const ledger28260de7='pos_absolute_fiscal_recovery_28260de7_v4';
+const attestation28260de7='pos_absolute_fiscal_offline_attestation_28260de7_v1';
+
+test('28260de7 requires the exact device-bound attestation and holds any prior fiscal, payment or queue effect',async t=>{
+ const f=await absoluteFixture(t,checkout28260de7);
+ const release=(confirmation:string)=>f.fixtureStore.releaseAbsoluteRecovery(absoluteScope,f.candidate,f.candidate.ncf,confirmation,'Fixture supervisor');
+ assert.equal(f.candidate.deviceId,absoluteScope.deviceId);
+ await assert.rejects(release(await f.signOffline(Date.now())),/OFFLINE_ATTESTATION_INVALID/);
+ await assert.rejects(release(await f.sign(Date.now())),/OFFLINE_ATTESTATION_INVALID/);
+ for(const identity of [{deviceId:'other-device'},{checkoutId:'28260de7-0000-4000-8000-000000000005'},{transactionId:uuid(222)},{ncf:'E320000000002'},{snapshotHash:'b'.repeat(64)}]){
+  await assert.rejects(release(await f.sign28260de7(Date.now(),{...f.candidate,...identity})),/OFFLINE_ATTESTATION_INVALID/);
+ }
+ await assert.rejects(release(await f.sign28260de7(Date.now()-11*60_000)),/OFFLINE_ATTESTATION_INVALID/);
+ const sibling=absoluteMarker.replace(/:0$/,':1');
+ const insertIntent=f.sql.prepare(`INSERT INTO payment_intents_v2(intent_id,idempotency_key,payment_id,provider,amount,currency_code,status,created_at,updated_at)
+  VALUES('held','held',?,'AZUL',100,'DOP','UNKNOWN','now','now')`);
+ insertIntent.run(sibling);
+ await assert.rejects(f.release,/PAYMENT_INTENT_EXISTS/);
+ f.sql.exec("DELETE FROM payment_intents_v2 WHERE intent_id='held'");
+ f.put('fiscalDispatchClaims',{id:uuid(222),appliedReceiptExpectation:{ncf:f.candidate.ncf}});
+ await assert.rejects(f.release,/RETIREMENT/);
+ f.sql.exec("DELETE FROM documents WHERE collection_name='fiscalDispatchClaims'");
+ f.put('cashMovements',{id:sibling});
+ await assert.rejects(f.release,/RETIREMENT/);
+ f.sql.exec("DELETE FROM documents WHERE collection_name='cashMovements'");
+ const outbox=f.sql.prepare(`INSERT INTO sync_outbox_v2(event_id,event_type,aggregate_type,aggregate_id,schema_version,payload_json,created_at,updated_at)
+  VALUES('held','SALE_POSTED','TRANSACTION',?,1,?,'now','now')`);
+ outbox.run(sibling,'{}');
+ await assert.rejects(f.release,/RETIREMENT/);
+ f.sql.exec("DELETE FROM sync_outbox_v2 WHERE event_id='held'");
+ f.sql.prepare("INSERT INTO sync_queue VALUES('held',?)").run(JSON.stringify({paymentId:sibling}));
+ await assert.rejects(f.release,/RETIREMENT/);
+ f.sql.exec("DELETE FROM sync_queue WHERE id='held'");
+ f.sql.prepare("INSERT INTO pos_tracking_operations_v1(checkout_id,transaction_id,scope_key,cart_identity,payment_ids_json) VALUES(?,?,?, 'other',?)")
+  .run(uuid(210),uuid(211),'tracking scope',JSON.stringify([sibling]));
+ await assert.rejects(f.release,/RELATED_CHECKOUT_EXISTS/);
+ assert.equal(f.count(ledger28260de7),0);
+});
+
+test('28260de7 requires an active historical grant for the same attempt',async t=>{
+ const f=await absoluteFixture(t,checkout28260de7);
+ f.sql.prepare("UPDATE pos_offline_fiscal_allocations_v2 SET revoked=1 WHERE authorization_id=?").run(f.grant.authorizationId);
+ await assert.rejects(f.release,/LOCAL_GRANT_UNAVAILABLE/);
+ assert.equal(f.count(ledger28260de7),0);
+ assert.equal(f.count(attestation28260de7),0);
+ assert.deepEqual(await f.store.currentCheckout(f.checkout.scopeKey),f.checkout);
+ assert.equal(f.networkCalls(),0);
+});
+
+test('28260de7 appends immutable device-bound evidence before releasing and fences old identities without renewing or consuming a number',async t=>{
+ const f=await absoluteFixture(t,checkout28260de7);
+ const sequenceState=()=>f.sql.prepare("SELECT * FROM documents WHERE collection_name IN ('fiscalRanges','fiscalAllocations','localFiscalBuffer','internalSequences') ORDER BY doc_id").all();
+ const before=sequenceState();
+ const refill=offlineFiscalAllocationRefillKey(f.local);
+ const refillOperation=await f.store.refillOperation(refill);
+ const claim=f.sql.prepare('SELECT state FROM pos_fiscal_pending_numbers_v2 WHERE checkout_id=?');
+ assert.throws(()=>f.sql.prepare("UPDATE pos_fiscal_pending_numbers_v2 SET state='ABANDONED' WHERE checkout_id=?").run(checkout28260de7),/OWNER_IMMUTABLE/);
+ f.setFault('DELETE FROM pos_fiscal_checkout_current_v2');
+ await assert.rejects(f.release,/SYNTHETIC_DISK_FAILURE/);
+ assert.equal(f.count(ledger28260de7),0);
+ assert.equal(f.count(attestation28260de7),0);
+ assert.equal(claim.get(checkout28260de7)!.state,'EFFECT_POSSIBLE');
+ assert.deepEqual(await f.store.currentCheckout(f.checkout.scopeKey),f.checkout);
+ f.setFault('');
+ await f.release();
+ assert.equal(claim.get(checkout28260de7)!.state,'ABANDONED');
+ assert.equal(await f.store.currentCheckout(f.checkout.scopeKey),null);
+ assert.deepEqual(sequenceState(),before);
+ assert.equal(await f.store.refillOperation(refill),refillOperation);
+ assert.equal(f.count('sync_outbox_v2'),0);
+ assert.equal(f.count('pos_absolute_fiscal_recovery_audit_v3'),0);
+ assert.equal(f.count('pos_absolute_fiscal_recovery_audit_v4'),1);
+ const proof=f.sql.prepare(`SELECT * FROM ${attestation28260de7}`).get()!;
+ assert.equal(proof.confirmation,f.confirmation);
+ assert.equal(proof.confirmation_sha256,await cartDigest(f.confirmation));
+ assert.equal(proof.device_id,absoluteScope.deviceId);
+ assert.throws(()=>f.sql.exec(`DELETE FROM ${attestation28260de7}`),/RECOVERY_IMMUTABLE/);
+ assert.throws(()=>f.sql.exec(`UPDATE ${ledger28260de7} SET actor='other'`),/RECOVERY_IMMUTABLE/);
+ await assert.rejects(f.release,/CHECKOUT_MISMATCH/);
+ await assert.rejects(f.store.markPaymentPossible(checkout28260de7,absoluteMarker),/OFFLINE_FISCAL_ABANDONED/);
+ const sibling=absoluteMarker.replace(/:0$/,':1');
+ assert.throws(()=>f.sql.prepare("INSERT INTO sync_queue VALUES('late',?)").run(JSON.stringify({paymentId:sibling})),/RECOVERY_FENCED/);
+ assert.throws(()=>f.put('fiscalDispatchClaims',{id:f.checkout.transactionId}),/RECOVERY_FENCED/);
+ assert.throws(()=>f.sql.prepare("INSERT INTO pos_tracking_operations_v1(checkout_id,transaction_id,scope_key,cart_identity,payment_ids_json) VALUES(?,?,?,'other',?)")
+  .run(uuid(210),uuid(211),'tracking scope',JSON.stringify([sibling])),/RECOVERY_FENCED/);
+ assert.throws(()=>f.sql.prepare(`INSERT INTO sync_outbox_v2(event_id,event_type,aggregate_type,aggregate_id,schema_version,payload_json,created_at,updated_at)
+  VALUES('late','SALES_CREDIT_NOTE_POSTED','TRANSACTION',?,1,'{}','now','now')`).run(f.checkout.transactionId),/RECOVERY_FENCED/);
+ const next=await f.client().reserveOfflineCheckout(identity('next-sale'),uuid(224));
+ assert.notEqual(next.checkoutId,checkout28260de7);
+ assert.equal(next.allocation?.ncf,f.candidate.ncf);
+ assert.equal(f.networkCalls(),0);
 });
 
 test('audited Absolute release refuses a stale snapshot, incorrect e-NCF or an existing unbound provider intent',async t=>{

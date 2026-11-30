@@ -4,7 +4,9 @@ import { clicConfirm, clicPrompt, clicAlert } from '../services/dialog/ClicDialo
 import type { RoleDefinition, User } from '../types';
 import { canAuthorizeOfflineFiscalRecovery } from '../utils/offlineFiscalRecoveryPermission';
 import type { AbsoluteFiscalRecoveryCandidate } from '../services/db/AbsoluteFiscalRecoveryStore';
-import { ABSOLUTE_FISCAL_OFFLINE_CHECKOUT_ID } from '../services/fiscal/AbsoluteFiscalRecoveryIdentity';
+import { ABSOLUTE_FISCAL_OFFLINE_CHECKOUT_ID, isAbsoluteFiscalIncident28260de7 } from '../services/fiscal/AbsoluteFiscalRecoveryIdentity';
+
+import { absoluteFiscalOffline28260de7TokenPattern } from '../services/fiscal/AbsoluteFiscalRecoveryConfirmation';
 
 type Snapshot = Awaited<ReturnType<typeof readSnapshot>>;
 
@@ -186,7 +188,8 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
    const releaseAbsolute = async (candidate: AbsoluteFiscalRecoveryCandidate) => {
       setBusy('absolute-recovery');
       try {
-         const offlineAttestation = candidate.checkoutId === ABSOLUTE_FISCAL_OFFLINE_CHECKOUT_ID;
+         const incident28260de7 = isAbsoluteFiscalIncident28260de7(candidate.checkoutId);
+         const offlineAttestation = incident28260de7 || candidate.checkoutId === ABSOLUTE_FISCAL_OFFLINE_CHECKOUT_ID;
          const verification = offlineAttestation
             ? 'Confirma que la venta quedó sin cobrar y que la transacción y su e-NCF no figuran en el ERP. El POS comprobará si este intento dejó una venta, un pago o un envío local.'
             : 'Verifica que la venta quedó sin cobrar y que la transacción y su e-NCF no figuran en el ERP ni en MSeller.';
@@ -197,9 +200,9 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
             ? 'Introduce la confirmación firmada de la consulta al ERP y de que la venta quedó sin cobrar.'
             : 'Introduce la confirmación firmada de la consulta al ERP y a MSeller.', { required: true });
          if (confirmation === null) return;
-         const tokenFormat = offlineAttestation ? /^offline\.\d{13}\.[a-f0-9]{128}$/ : /^\d{13}\.[a-f0-9]{128}$/;
+         const tokenFormat = incident28260de7 ? absoluteFiscalOffline28260de7TokenPattern : offlineAttestation ? /^offline\.\d{13}\.[a-f0-9]{128}$/ : /^\d{13}\.[a-f0-9]{128}$/;
          if (!tokenFormat.test(confirmation.trim())) { setNote('El formato de la confirmación firmada no es válido.'); return; }
-         const operator = await requestSupervisor('ABSOLUTE');
+         const operator = await requestSupervisor(incident28260de7 ? 'ALLOCATION' : 'ABSOLUTE');
          if (!operator) return;
          const confirmed = await clicConfirm('¿Liberar el intento verificado de Absolute? Se conservarán el intento y la evidencia de la autorización.');
          if (!confirmed) return;
@@ -293,6 +296,7 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
                      <dt>Autorización fiscal</dt><dd>{absoluteIdentity.authorizationId}</dd>
                      <dt>Asignación fiscal</dt><dd>{absoluteIdentity.allocationId}</dd>
                      <dt>Huella del intento</dt><dd>{absoluteIdentity.snapshotHash}</dd>
+                     {absoluteIdentity.deviceId && <><dt>Dispositivo</dt><dd>{absoluteIdentity.deviceId}</dd></>}
                   </dl>}
                   {absoluteIdentity && <button onClick={() => { void releaseAbsolute(absoluteIdentity); }} disabled={busy !== null} className="rounded-lg bg-rose-700 px-4 py-2 font-bold text-white disabled:opacity-40">Liberar el intento de Absolute tras la conciliación</button>}
                </section>
