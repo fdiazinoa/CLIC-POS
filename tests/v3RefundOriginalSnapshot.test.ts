@@ -133,7 +133,7 @@ test('the reversal path never negotiates a master and reopens once after a sync'
 test('a reversal-only batch posts locally while a sale batch keeps live authority', () => {
   const src = commit();
   assert.match(src, /const reversalOnly = entries\.every\(entry => entry\.options\?\.refund === true\);/);
-  assert.match(src, /await \(reversalOnly \? getLargeMasterSyncV3RetainedSession\(\) : getLargeMasterSyncV3OperationalSession\(\)\)/);
+  assert.match(src, /await \(reversalOnly \? getLargeMasterSyncV3RetainedSession\(\) : getLargeMasterSyncV3FinancialSession\(\)\)/);
   assert.match(src, /export const readV3CommittedRefundReplay[\s\S]{0,400}?getLargeMasterSyncV3RetainedSession\(\);await session\.assertCurrent\(\)/);
 });
 
