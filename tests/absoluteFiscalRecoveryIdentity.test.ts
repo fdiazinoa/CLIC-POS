@@ -49,3 +49,15 @@ test('the Absolute incident identity is local, read-only and limited to its exac
     assert.equal(absoluteFiscalRecoveryIdentity(scope, { ...checkout, scopeKey: fiscalWorkflowScopeKey({ ...scope, deviceId: 'different' }) }), null);
     assert.equal(absoluteFiscalRecoveryIdentity(scope, { ...checkout, allocation: { ...checkout.allocation!, environment: 1 } }), null);
 });
+
+test('28260de7 discovery binds the current device and excludes classified cash or non-Master-01 attempts', async () => {
+    const incident = { ...checkout, checkoutId: '28260de7-0000-4000-8000-000000000001' };
+    assert.equal((await absoluteFiscalRecoveryCandidate(incident, scope))?.deviceId, scope.deviceId);
+    assert.equal(absoluteFiscalRecoveryIdentity({ ...scope, terminalId: uuid(100) }, incident), null);
+    assert.equal(absoluteFiscalRecoveryIdentity({ ...scope, deviceId: 'other' }, incident), null);
+    assert.equal(absoluteFiscalRecoveryIdentity(scope, {
+        ...incident,
+        manualCashPayment: { id: incident.paymentIds[0], method: 'CASH', amount: 100, currencyCode: 'DOP' },
+    } as FiscalWorkflowCheckoutV2), null);
+    assert.equal(absoluteFiscalRecoveryIdentity(scope, { ...incident, checkoutId: '28260de7-not-a-uuid' }), null);
+});

@@ -2,9 +2,12 @@ import { useCallback, useEffect, useState } from 'react';
 import { ArrowLeft, RefreshCw, ShieldCheck, ShieldAlert, Eraser, Loader2, ClipboardCopy } from 'lucide-react';
 import { clicConfirm, clicPrompt, clicAlert } from '../services/dialog/ClicDialogService';
 import type { RoleDefinition, User } from '../types';
+import { offlineMarkerOnlyPaymentId } from '../services/fiscal/OfflineManualCashPayment';
 import { canAuthorizeOfflineFiscalRecovery } from '../utils/offlineFiscalRecoveryPermission';
 import type { AbsoluteFiscalRecoveryCandidate } from '../services/db/AbsoluteFiscalRecoveryStore';
-import { ABSOLUTE_FISCAL_OFFLINE_CHECKOUT_ID } from '../services/fiscal/AbsoluteFiscalRecoveryIdentity';
+import { ABSOLUTE_FISCAL_OFFLINE_CHECKOUT_ID, isAbsoluteFiscalIncident28260de7 } from '../services/fiscal/AbsoluteFiscalRecoveryIdentity';
+
+import { absoluteFiscalOffline28260de7TokenPattern } from '../services/fiscal/AbsoluteFiscalRecoveryConfirmation';
 
 type Snapshot = Awaited<ReturnType<typeof readSnapshot>>;
 
@@ -64,7 +67,7 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
    };
 
    /** Ask a supervisor with checkout permission to authorize recovery. */
-   const requestSupervisor = async (localOnly?: 'ABSOLUTE' | 'ALLOCATION'): Promise<{ actorId: string; pin: string } | null> => {
+   const requestSupervisor = async (localOnly?: 'ABSOLUTE' | 'ALLOCATION'): Promise<{ actorId: string; userId: string; pin: string } | null> => {
       const authorized = users.filter(user => {
          if (localOnly === 'ALLOCATION') return canAuthorizeOfflineFiscalRecovery(user, roles);
          const role = roles.find(item => item.id === user.role);
@@ -90,7 +93,7 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
             : 'PIN incorrecto.');
          return null;
       }
-      return { actorId: `${supervisor.name} (${supervisor.id})`, pin: entered };
+      return { actorId: `${supervisor.name} (${supervisor.id})`, userId: supervisor.id, pin: entered };
    };
 
    const release = async () => {
@@ -99,20 +102,30 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
          setReleaseOffered(false);
          const { fiscalWorkflowV2Client } = await import('../services/fiscal/FiscalWorkflowV2Client');
          const local = await fiscalWorkflowV2Client.localCheckout().catch(() => null);
+         if (local?.phase === 'COMMITTED' || local?.phase === 'ACKNOWLEDGED') {
+            setNote('Este intento ya registró una venta. Recupera el mismo comprobante desde el historial.');
+            return;
+         }
          if (local?.allocation && (local.phase === 'PREPARED' || local.phase === 'EFFECT_POSSIBLE')) {
             const ncf = local.allocation.ncf;
-            if (local.phase === 'EFFECT_POSSIBLE' && !local.manualCashPayment) {
+            const markerOnly = offlineMarkerOnlyPaymentId(local);
+            const paidPossible = local.phase === 'EFFECT_POSSIBLE';
+            if (paidPossible && !local.manualCashPayment && !markerOnly) {
                setNote('El intento tiene un posible pago sin evidencia local suficiente. Verifica si se cobró antes de continuar.');
                return;
             }
-            const paidPossible = local.phase === 'EFFECT_POSSIBLE';
             const operator = paidPossible ? await requestSupervisor('ALLOCATION') : null;
             if (paidPossible && !operator) return;
-            const confirmed = await clicConfirm(paidPossible
-               ? `Confirma que no se recibió efectivo para el intento ${ncf}. Si el cobro ocurrió, conserva el intento para recuperar el mismo pago.`
-               : `¿Cerrar la reserva pendiente ${ncf}? El POS comprobará si dejó algún efecto y conservará su historial.`);
+            const confirmed = await clicConfirm(markerOnly
+               ? `Confirma que nadie pagó el intento ${ncf}, ni en efectivo ni por otro medio. Si hubo un pago o tienes dudas, conserva el intento para conciliarlo.`
+               : paidPossible
+                  ? `Confirma que no se recibió efectivo para el intento ${ncf}. Si el cobro ocurrió, conserva el intento para recuperar el mismo pago.`
+                  : `¿Cerrar la reserva pendiente ${ncf}? El POS comprobará si dejó algún efecto y conservará su historial.`);
             if (!confirmed) return;
-            await fiscalWorkflowV2Client.retirePendingAllocation(local, operator?.actorId);
+            const approval = markerOnly && operator
+               ? { userId: operator.userId, pin: operator.pin, confirmedNoPayment: true as const }
+               : operator?.actorId;
+            await fiscalWorkflowV2Client.retirePendingAllocation(local, approval);
             setNote(`Se cerró el intento. El e‑NCF ${ncf} queda disponible si la reserva fiscal sigue vigente.`);
             setSnapshot(await readSnapshot());
             return;
@@ -132,8 +145,8 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
          setSnapshot(await readSnapshot());
       } catch (error) {
          const code = error instanceof Error ? error.message : String(error);
-         setNote(code === 'OFFLINE_FISCAL_ABANDON_NOT_SAFE'
-            ? 'El POS conservó el intento porque no pudo comprobar que se puede cerrar. Revisa el cobro guardado en esta caja.'
+         setNote(/^(OFFLINE_FISCAL_ABANDON_NOT_SAFE|FISCAL_WORKFLOW_RETIREMENT_RECONCILIATION_REQUIRED)$/.test(code)
+            ? 'El POS conservó el intento porque no pudo comprobar que está sin pago. Si se recibió dinero, recupera esa misma venta sin volver a cobrar.'
             : code);
       } finally { setBusy(null); }
    };
@@ -186,7 +199,8 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
    const releaseAbsolute = async (candidate: AbsoluteFiscalRecoveryCandidate) => {
       setBusy('absolute-recovery');
       try {
-         const offlineAttestation = candidate.checkoutId === ABSOLUTE_FISCAL_OFFLINE_CHECKOUT_ID;
+         const incident28260de7 = isAbsoluteFiscalIncident28260de7(candidate.checkoutId);
+         const offlineAttestation = incident28260de7 || candidate.checkoutId === ABSOLUTE_FISCAL_OFFLINE_CHECKOUT_ID;
          const verification = offlineAttestation
             ? 'Confirma que la venta quedó sin cobrar y que la transacción y su e-NCF no figuran en el ERP. El POS comprobará si este intento dejó una venta, un pago o un envío local.'
             : 'Verifica que la venta quedó sin cobrar y que la transacción y su e-NCF no figuran en el ERP ni en MSeller.';
@@ -197,9 +211,9 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
             ? 'Introduce la confirmación firmada de la consulta al ERP y de que la venta quedó sin cobrar.'
             : 'Introduce la confirmación firmada de la consulta al ERP y a MSeller.', { required: true });
          if (confirmation === null) return;
-         const tokenFormat = offlineAttestation ? /^offline\.\d{13}\.[a-f0-9]{128}$/ : /^\d{13}\.[a-f0-9]{128}$/;
+         const tokenFormat = incident28260de7 ? absoluteFiscalOffline28260de7TokenPattern : offlineAttestation ? /^offline\.\d{13}\.[a-f0-9]{128}$/ : /^\d{13}\.[a-f0-9]{128}$/;
          if (!tokenFormat.test(confirmation.trim())) { setNote('El formato de la confirmación firmada no es válido.'); return; }
-         const operator = await requestSupervisor('ABSOLUTE');
+         const operator = await requestSupervisor(incident28260de7 ? 'ALLOCATION' : 'ABSOLUTE');
          if (!operator) return;
          const confirmed = await clicConfirm('¿Liberar el intento verificado de Absolute? Se conservarán el intento y la evidencia de la autorización.');
          if (!confirmed) return;
@@ -293,6 +307,7 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
                      <dt>Autorización fiscal</dt><dd>{absoluteIdentity.authorizationId}</dd>
                      <dt>Asignación fiscal</dt><dd>{absoluteIdentity.allocationId}</dd>
                      <dt>Huella del intento</dt><dd>{absoluteIdentity.snapshotHash}</dd>
+                     {absoluteIdentity.deviceId && <><dt>Dispositivo</dt><dd>{absoluteIdentity.deviceId}</dd></>}
                   </dl>}
                   {absoluteIdentity && <button onClick={() => { void releaseAbsolute(absoluteIdentity); }} disabled={busy !== null} className="rounded-lg bg-rose-700 px-4 py-2 font-bold text-white disabled:opacity-40">Liberar el intento de Absolute tras la conciliación</button>}
                </section>
