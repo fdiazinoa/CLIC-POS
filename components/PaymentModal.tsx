@@ -132,6 +132,19 @@ type ResolvedPaymentMethod = {
    integration?: PaymentIntegrationDefinition;
 };
 
+type PendingPaymentAddition = {
+   context: string;
+   inputAmount: string;
+   previousPayments: PaymentEntry[];
+   finalizeRequested: boolean;
+};
+
+type PaymentAdditionState =
+   | { operation: PendingPaymentAddition; phase: 'VALIDATING' }
+   | { operation: PendingPaymentAddition; phase: 'STAGED' | 'APPENDING'; payment: PaymentEntry; formattedInput: string };
+
+const PAYMENT_ADDITION_CONTEXT_CHANGED = 'Cambió la venta o el pago mientras se validaba. Revisa los datos antes de finalizar.';
+
 const normalizeRuntimePaymentMethodDefinition = (
    method: PaymentMethodDefinition,
    integrations: PaymentIntegrationDefinition[]
@@ -1041,9 +1054,26 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
       setResumeAfterCardFix(true);
    };
 
+   const [paymentAddition, setPaymentAddition] = useState<PaymentAdditionState | null>(null);
+   const isAddingPayment = paymentAddition !== null;
+   const pendingPaymentAdditionRef = useRef<PendingPaymentAddition | null>(null);
+   const paymentAdditionContext = () => JSON.stringify({
+      items, total, taxAmount, voluntaryTip, customerId: customer?.id, userId: currentUser?.id,
+      currency: selectedCurrency.code, currencyRate: selectedCurrency.rate, baseCurrency: baseCurrency.code,
+      methodKey: activePaymentMethod?.key, methodType: activeRuntimeMethod,
+      integrationId: activePaymentMethod?.integration?.id, integrationMode: activePaymentMethod?.definition?.integrationMode,
+      rounding: activeForeignCurrencyRounding, paymentOperationId, paymentIdNamespace,
+   });
+   const committedPaymentAdditionRef = useRef<{
+      context: () => string;
+      inputAmount: string;
+      payments: PaymentEntry[];
+   } | null>(null);
+
    const handleAddPayment = async (amountOverride?: number) => {
       if (retainedOfflineCash) return;
       const rawAmount = amountOverride !== undefined ? amountOverride : parseFloat(inputAmount);
+      if (pendingPaymentAdditionRef.current || finalizationSubmissionRef.current || isFinalizing || isProcessingGateway || isSuccessScreen) return;
       const valInSelectedCurrency = roundPaymentAmountByMethod(
          rawAmount,
          activeForeignCurrencyRounding,
@@ -1077,17 +1107,29 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
          }
       }
 
+      const addition: PendingPaymentAddition = {
+         context: paymentAdditionContext(), inputAmount, previousPayments: payments, finalizeRequested: false,
+      };
+      pendingPaymentAdditionRef.current = addition;
+      setPaymentAddition({ operation: addition, phase: 'VALIDATING' });
       try {
          setFinalizeError(null);
          if (validatePaymentAuthority) await validatePaymentAuthority(voluntaryTip);
-         const newPayment = buildPaymentEntry(activePaymentMethod, valInSelectedCurrency);
-         setPayments((prev) => [...prev, newPayment]);
-         setInputAmount(
-            formatRoundedInput(valInSelectedCurrency, activeForeignCurrencyRounding, selectedCurrency.code, baseCurrency.code)
+         if (pendingPaymentAdditionRef.current !== addition) return;
+         const committed = committedPaymentAdditionRef.current;
+         if (!committed || committed.context() !== addition.context || committed.inputAmount !== addition.inputAmount
+            || committed.payments !== addition.previousPayments) {
+            throw new Error(PAYMENT_ADDITION_CONTEXT_CHANGED);
+         }
+         const addedPayment = buildPaymentEntry(activePaymentMethod, valInSelectedCurrency);
+         const formattedInput = formatRoundedInput(
+            valInSelectedCurrency, activeForeignCurrencyRounding, selectedCurrency.code, baseCurrency.code,
          );
-         setShouldClearInput(true);
-         setFinalizeError(null);
+         setPaymentAddition({ operation: addition, phase: 'STAGED', payment: addedPayment, formattedInput });
       } catch (error) {
+         if (pendingPaymentAdditionRef.current !== addition) return;
+         pendingPaymentAdditionRef.current = null;
+         setPaymentAddition(null);
          setFinalizeError(error instanceof Error ? error.message : 'No se pudo agregar el pago.');
       }
    };
@@ -1486,7 +1528,51 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
    };
 
    const resumeFinalizeRef = useRef<(() => void) | null>(null);
-   resumeFinalizeRef.current = () => { void handleFinalize(); };
+   const requestPaymentFinalization = () => {
+      const pending = pendingPaymentAdditionRef.current;
+      if (pending) {
+         pending.finalizeRequested = true;
+         return;
+      }
+      void handleFinalize();
+   };
+
+   useLayoutEffect(() => () => { pendingPaymentAdditionRef.current = null; }, []);
+   useLayoutEffect(() => {
+      committedPaymentAdditionRef.current = { context: paymentAdditionContext, inputAmount, payments };
+      if (!paymentAddition || paymentAddition.phase === 'VALIDATING' || paymentAddition.operation !== pendingPaymentAdditionRef.current) return;
+      const { operation: addition, phase, payment, formattedInput } = paymentAddition;
+      const contextMatches = paymentAdditionContext() === addition.context;
+
+      // Recheck committed state before publishing the tender or touching the keypad amount.
+      if (phase === 'STAGED' && contextMatches && inputAmount === addition.inputAmount && payments === addition.previousPayments) {
+         setPayments(current => [...current, payment]);
+         setInputAmount(formattedInput);
+         setShouldClearInput(true);
+         setPaymentAddition({ ...paymentAddition, phase: 'APPENDING' });
+         return;
+      }
+
+      // Reconcile the staged append before it can be used by a later confirmation.
+      pendingPaymentAdditionRef.current = null;
+      setPaymentAddition(null);
+      const expectedAppend = phase === 'APPENDING' && payments.length === addition.previousPayments.length + 1
+         && payments[addition.previousPayments.length] === payment
+         && addition.previousPayments.every((previous, index) => previous === payments[index]);
+      if (!expectedAppend || !contextMatches || inputAmount !== formattedInput) {
+         if (phase === 'APPENDING') setPayments(current => current.filter(entry => entry !== payment));
+         setFinalizeError(PAYMENT_ADDITION_CONTEXT_CHANGED);
+         return;
+      }
+      if (!addition.finalizeRequested) return;
+      if (remaining > 0.01) {
+         setFinalizeError('Falta completar el importe pendiente antes de finalizar.');
+         return;
+      }
+      void handleFinalize();
+   });
+
+   resumeFinalizeRef.current = requestPaymentFinalization;
    useEffect(() => {
       if (!resumeAfterCardFix) return;
       setResumeAfterCardFix(false);
@@ -1977,11 +2063,12 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
                   </div>
                   {retainedOfflineCash&&<p role="status" className="mb-2 text-xs font-semibold text-amber-800">Pago pendiente de conciliación. Recupera la venta solo si ya recibiste ese pago. Si quedó sin cobrar, libera el intento desde Diagnóstico fiscal.</p>}
                   {retainedPaymentIntent?.phase==='EFFECT_POSSIBLE'&&<p role="status" className="mb-2 text-xs font-semibold text-amber-800">Intento anterior de efectivo pendiente. No cobre otra vez; confirme la venta sólo si ya recibió ese efectivo.</p>}
+                  {isAddingPayment && <p role="status" className="sr-only">Validando pago…</p>}
                   </div>
                   <button
-                     onClick={handleFinalize}
-                     disabled={(!canFinalize && !paymentOperationId && !retainedOfflineCash) || isFinalizing || isProcessingGateway || Boolean(cardOutcome)}
-                     className={`payment-finalize-button w-full py-3 rounded-xl md:rounded-2xl font-black text-sm md:text-base text-white transition-all shadow-lg ${(!canFinalize && !paymentOperationId && !retainedOfflineCash) || isFinalizing || isProcessingGateway ? 'bg-gray-200 text-gray-400 cursor-not-allowed' : `${isRefund ? 'bg-rose-600 hover:bg-rose-700' : `${themeBgClass} hover:brightness-110`}`}`}
+                     onClick={requestPaymentFinalization}
+                     disabled={(!canFinalize && !paymentOperationId && !retainedOfflineCash && !isAddingPayment) || isFinalizing || isProcessingGateway || Boolean(cardOutcome)}
+                     className={`payment-finalize-button w-full py-3 rounded-xl md:rounded-2xl font-black text-sm md:text-base text-white transition-all shadow-lg ${(!canFinalize && !paymentOperationId && !retainedOfflineCash && !isAddingPayment) || isFinalizing || isProcessingGateway ? 'bg-gray-200 text-gray-400 cursor-not-allowed' : `${isRefund ? 'bg-rose-600 hover:bg-rose-700' : `${themeBgClass} hover:brightness-110`}`}`}
                   >
                      {cardOutcome
                         ? 'CONFIRMA EL COBRO'
@@ -1991,7 +2078,7 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
                         ? 'PROCESANDO...'
                         : retainedOfflineCash
                            ? 'RECUPERAR VENTA'
-                        : !canFinalize
+                        : !canFinalize && !isAddingPayment
                            ? 'PAGO INCOMPLETO'
                            : isRefund
                               ? 'PROCESAR DEVOLUCIÓN'
@@ -2048,7 +2135,7 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
                            <button
                               key={d}
                               onClick={() => handleAddPayment(d)}
-                              disabled={isProcessingGateway || isFinalizing}
+                              disabled={isAddingPayment || isProcessingGateway || isFinalizing}
                               className="py-1.5 md:py-2 bg-white border border-gray-200 rounded-lg md:rounded-xl text-[10px] md:text-xs font-black text-gray-600 hover:border-blue-500 hover:text-blue-600 transition-all shadow-sm"
                            >
                               {selectedCurrency.symbol}{d}
@@ -2078,12 +2165,12 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
 
                   <button
                      onClick={() => handleAddPayment()}
-                     disabled={!activePaymentMethod || (!isOnline && !isMaster && activeRequiresOnline) || isProcessingGateway || isFinalizing}
-                     className={`row-span-2 min-h-[104px] rounded-2xl md:rounded-[2rem] font-black shadow-xl flex flex-col items-center justify-center gap-1 md:gap-2 ${!activePaymentMethod || (!isOnline && !isMaster && activeRequiresOnline) || isProcessingGateway || isFinalizing ? 'bg-gray-200 text-gray-400 cursor-not-allowed' : `${themeBgClass} text-white active:scale-95 hover:brightness-110`}`}
+                     disabled={!activePaymentMethod || (!isOnline && !isMaster && activeRequiresOnline) || isAddingPayment || isProcessingGateway || isFinalizing}
+                     className={`row-span-2 min-h-[104px] rounded-2xl md:rounded-[2rem] font-black shadow-xl flex flex-col items-center justify-center gap-1 md:gap-2 ${!activePaymentMethod || (!isOnline && !isMaster && activeRequiresOnline) || isAddingPayment || isProcessingGateway || isFinalizing ? 'bg-gray-200 text-gray-400 cursor-not-allowed' : `${themeBgClass} text-white active:scale-95 hover:brightness-110`}`}
                   >
                      <Plus size={28} className="md:w-8 md:h-8" />
                      <span className="text-[10px] tracking-widest uppercase">
-                        {isProcessingGateway ? 'Procesando' : 'Agregar'}
+                        {isAddingPayment ? 'Validando' : isProcessingGateway ? 'Procesando' : 'Agregar'}
                      </span>
                   </button>
 
