@@ -33,7 +33,7 @@ export function recoverableOfflineCash(
 /** A checkout marker identifies an attempt. Only its native writer can decide if it has effects. */
 export function offlineMarkerOnlyPaymentId(checkout: FiscalWorkflowCheckoutV2): string | undefined {
    if (checkout.phase !== 'EFFECT_POSSIBLE' || !checkout.allocation || checkout.permit !== null
-      || checkout.manualCashPayment !== undefined || checkout.fiscalSaleContext || !Array.isArray(checkout.paymentIds)
+      || checkout.manualCashPayment !== undefined || checkout.localConfirmedPayments !== undefined || checkout.fiscalSaleContext || !Array.isArray(checkout.paymentIds)
       || !['E31', 'E32'].includes(checkout.allocation.ncfType) || checkout.paymentIds.length !== 1) return undefined;
    const [id] = checkout.paymentIds;
    return typeof id === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}:payment:0$/.test(id) ? id : undefined;
