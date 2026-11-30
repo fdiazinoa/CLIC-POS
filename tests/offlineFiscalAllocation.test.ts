@@ -402,6 +402,22 @@ test('a payment marker arriving after the PREPARED read defeats automatic retire
  assert.equal(f.count('pos_offline_allocation_retirements_v1'), 0);
 });
 
+test('automatic recovery after a lost reply is scoped to local cash tenders', () => {
+ const source = readFileSync(new URL('../components/POSInterface.tsx', import.meta.url), 'utf8');
+ const start = source.indexOf('         const interruptedOrdinaryCheckout =');
+ const end = source.indexOf('         try {', start);
+ assert.ok(start > 0 && end > start);
+ const evaluate = new Function('payments', 'fiscalCheckoutRef', 'allocationType', 'canReconcileOrdinaryOfflineFiscalSale',
+  source.slice(start, end) + 'return interruptedOrdinaryCheckout;');
+ const fiscalCheckoutRef = { current: { checkoutId: 'exact-checkout' } };
+ const cash = { method: 'CASH' };
+ for (const payments of [[], [{ method: 'CREDIT' }], [cash, { method: 'CREDIT' }],
+  [{ method: 'CARD' }], [{ ...cash, gatewayProvider: 'fixture' }], [{ ...cash, paymentIntentId: 'fixture' }]]) {
+  assert.equal(evaluate(payments, fiscalCheckoutRef, 'E32', () => true), null);
+ }
+ assert.equal(evaluate([cash, cash], fiscalCheckoutRef, 'E32', () => true), fiscalCheckoutRef.current);
+});
+
 test('a lost write response recovers the original direct receipt and leaves a single outbox event', async t => {
  const f = await fixture(), client = f.client(), cartIdentity = identity('lost response');
  t.after(() => f.sql.close());

@@ -6540,6 +6540,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
 
          const allocationType = fiscalCheckoutRef.current?.allocation?.ncfType;
          const interruptedOrdinaryCheckout = canReconcileOrdinaryOfflineFiscalSale() && (allocationType === 'E31' || allocationType === 'E32')
+            && payments.length > 0 && payments.every(payment => payment.method === 'CASH' && !payment.gatewayProvider && !payment.paymentIntentId)
             ? fiscalCheckoutRef.current : null;
          try {
             // If it's a mixed transaction, use the split endpoint
