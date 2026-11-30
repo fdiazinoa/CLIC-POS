@@ -133,8 +133,11 @@ type PendingPaymentAddition = {
    inputAmount: string;
    previousPayments: PaymentEntry[];
    finalizeRequested: boolean;
-   addedPayment?: PaymentEntry;
 };
+
+type PaymentAdditionState =
+   | { operation: PendingPaymentAddition; phase: 'VALIDATING' }
+   | { operation: PendingPaymentAddition; phase: 'STAGED' | 'APPENDING'; payment: PaymentEntry; formattedInput: string };
 
 const PAYMENT_ADDITION_CONTEXT_CHANGED = 'Cambió la venta o el pago mientras se validaba. Revisa los datos antes de finalizar.';
 
@@ -1047,7 +1050,8 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
       setResumeAfterCardFix(true);
    };
 
-   const [isAddingPayment, setIsAddingPayment] = useState(false);
+   const [paymentAddition, setPaymentAddition] = useState<PaymentAdditionState | null>(null);
+   const isAddingPayment = paymentAddition !== null;
    const pendingPaymentAdditionRef = useRef<PendingPaymentAddition | null>(null);
    const paymentAdditionContext = () => JSON.stringify({
       items, total, taxAmount, voluntaryTip, customerId: customer?.id, userId: currentUser?.id,
@@ -1102,7 +1106,7 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
          context: paymentAdditionContext(), inputAmount, previousPayments: payments, finalizeRequested: false,
       };
       pendingPaymentAdditionRef.current = addition;
-      setIsAddingPayment(true);
+      setPaymentAddition({ operation: addition, phase: 'VALIDATING' });
       try {
          setFinalizeError(null);
          if (validatePaymentAuthority) await validatePaymentAuthority(voluntaryTip);
@@ -1113,17 +1117,14 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
             throw new Error(PAYMENT_ADDITION_CONTEXT_CHANGED);
          }
          const addedPayment = buildPaymentEntry(activePaymentMethod, valInSelectedCurrency);
-         addition.inputAmount = formatRoundedInput(
+         const formattedInput = formatRoundedInput(
             valInSelectedCurrency, activeForeignCurrencyRounding, selectedCurrency.code, baseCurrency.code,
          );
-         addition.addedPayment = addedPayment;
-         setPayments((prev) => [...prev, addedPayment]);
-         setInputAmount(addition.inputAmount);
-         setShouldClearInput(true);
+         setPaymentAddition({ operation: addition, phase: 'STAGED', payment: addedPayment, formattedInput });
       } catch (error) {
          if (pendingPaymentAdditionRef.current !== addition) return;
          pendingPaymentAdditionRef.current = null;
-         setIsAddingPayment(false);
+         setPaymentAddition(null);
          setFinalizeError(error instanceof Error ? error.message : 'No se pudo agregar el pago.');
       }
    };
@@ -1478,19 +1479,31 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
    useLayoutEffect(() => () => { pendingPaymentAdditionRef.current = null; }, []);
    useLayoutEffect(() => {
       committedPaymentAdditionRef.current = { context: paymentAdditionContext, inputAmount, payments };
-      const addition = pendingPaymentAdditionRef.current;
-      if (!addition?.addedPayment || !payments.includes(addition.addedPayment)) return;
+      if (!paymentAddition || paymentAddition.phase === 'VALIDATING' || paymentAddition.operation !== pendingPaymentAdditionRef.current) return;
+      const { operation: addition, phase, payment, formattedInput } = paymentAddition;
+      const contextMatches = paymentAdditionContext() === addition.context;
 
-      // Run only after the payment has committed so Finalizar reads this render's payment list.
+      // Recheck committed state before publishing the tender or touching the keypad amount.
+      if (phase === 'STAGED' && contextMatches && inputAmount === addition.inputAmount && payments === addition.previousPayments) {
+         setPayments(current => [...current, payment]);
+         setInputAmount(formattedInput);
+         setShouldClearInput(true);
+         setPaymentAddition({ ...paymentAddition, phase: 'APPENDING' });
+         return;
+      }
+
+      // Reconcile the staged append before it can be used by a later confirmation.
       pendingPaymentAdditionRef.current = null;
-      setIsAddingPayment(false);
-      if (!addition.finalizeRequested) return;
-      const previousPaymentsMatch = payments.length === addition.previousPayments.length + 1
-         && addition.previousPayments.every((payment, index) => payment === payments[index]);
-      if (!previousPaymentsMatch || paymentAdditionContext() !== addition.context || inputAmount !== addition.inputAmount) {
+      setPaymentAddition(null);
+      const expectedAppend = phase === 'APPENDING' && payments.length === addition.previousPayments.length + 1
+         && payments[addition.previousPayments.length] === payment
+         && addition.previousPayments.every((previous, index) => previous === payments[index]);
+      if (!expectedAppend || !contextMatches || inputAmount !== formattedInput) {
+         if (phase === 'APPENDING') setPayments(current => current.filter(entry => entry !== payment));
          setFinalizeError(PAYMENT_ADDITION_CONTEXT_CHANGED);
          return;
       }
+      if (!addition.finalizeRequested) return;
       if (remaining > 0.01) {
          setFinalizeError('Falta completar el importe pendiente antes de finalizar.');
          return;

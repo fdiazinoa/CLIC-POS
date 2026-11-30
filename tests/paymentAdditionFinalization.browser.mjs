@@ -79,6 +79,8 @@ try {
    const add = page.getByRole('button', { name: 'Agregar', exact: true });
    const finalize = page.getByRole('button', { name: /^Finalizar venta$/i });
    const status = page.getByRole('status').filter({ hasText: 'Validando pago' });
+   const paymentRows = page.getByRole('button', { name: 'Eliminar forma de pago' });
+   const denomination = page.locator('.payment-denominations').getByRole('button', { name: 'RD$100', exact: true });
    const start = async () => {
       await add.click();
       await status.waitFor();
@@ -148,8 +150,42 @@ try {
       assert.deepEqual(await counters(), { fenceCalls: [], confirmCalls: [] });
    }
 
+   // React may commit an edit after the authority promise resolves and before the tender append.
+   // Preserve earlier tenders with or without a queued confirmation.
+   for (const queued of [true, false]) {
+      await reset();
+      await denomination.click();
+      await status.waitFor();
+      await page.evaluate(() => window.fixture.approve());
+      await status.waitFor({ state: 'hidden' });
+      await start();
+      if (queued) await finalize.click();
+      await page.evaluate(queued => {
+         window.fixture.approve();
+         if (queued) window.fixture.changeCustomer();
+         else window.fixture.changeCart();
+      }, queued);
+      await review('Cambió la venta o el pago mientras se validaba. Revisa los datos antes de finalizar.');
+      assert.equal(await paymentRows.count(), 1);
+      assert.deepEqual(await counters(), { fenceCalls: [], confirmCalls: [] });
+      await finalize.click();
+      await waitForConfirmation();
+      await assertCash([100, 400], 1);
+   }
+
    await reset();
-   const denomination = page.locator('.payment-denominations').getByRole('button', { name: 'RD$100', exact: true });
+   await start();
+   await finalize.click();
+   await page.getByRole('button', { name: '1', exact: true }).evaluate(button => {
+      window.fixture.approve();
+      button.click();
+   });
+   await review('Cambió la venta o el pago mientras se validaba. Revisa los datos antes de finalizar.');
+   assert.equal(await page.getByPlaceholder('0.00').inputValue(), '1');
+   assert.equal(await paymentRows.count(), 0);
+   assert.deepEqual(await counters(), { fenceCalls: [], confirmCalls: [] });
+
+   await reset();
    await denomination.click();
    await finalize.click();
    await page.evaluate(() => window.fixture.approve());
@@ -187,7 +223,7 @@ try {
    await waitForConfirmation();
    await assertCash([500], 0);
    assert.deepEqual(errors, []);
-   console.log('PASS: real React modal, 10 scenarios, synthetic authority and confirmation');
+   console.log('PASS: real React modal, 13 scenarios, synthetic authority and confirmation');
 } finally {
    await browser.close();
 }
