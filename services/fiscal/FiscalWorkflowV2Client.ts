@@ -293,12 +293,18 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
  },
  /** A stale UI/localStorage namespace can survive process death after native retirement commits. */
  async reconcileRetiredOfflinePaymentNamespace(cartIdentity:string,namespace:string):Promise<string>{
-  if(!await store()?.isRetiredOfflineMarkerPayment?.(`${namespace}:payment:0`))return namespace;
+  const native=store();
+  if(!await native?.isRetiredOfflineMarkerPayment?.(`${namespace}:payment:0`))return namespace;
   forgetStableCheckoutAttemptIdIfMatches(cartIdentity,namespace);
   const next=stableCheckoutAttemptId(cartIdentity,createUuid);
-  if(next!==namespace)return next;
-  // localStorage may be read-only after a restart; the new in-memory namespace still cannot replay the retired one.
-  return createUuid();
+  if(next!==namespace){
+   if(!await native.isRetiredOfflineMarkerPayment(`${next}:payment:0`))return next;
+   forgetStableCheckoutAttemptIdIfMatches(cartIdentity,next);
+  }
+  // The cache can be read-only or have changed during the check. Never return another unchecked cache entry.
+  const fresh=createUuid();
+  stableCheckoutAttemptId(cartIdentity,()=>fresh);
+  return fresh;
  },
  /** Allocation retirement uses the native proof from the exact local checkout and no remote API. */
  async retirePendingAllocation(expected:FiscalWorkflowCheckoutV2,approval?:OfflineAllocationRetirementApproval){

@@ -533,6 +533,25 @@ test('restart reconciles stale same-cart marker namespace after native commit be
  assert.equal(stableCheckoutAttemptId('other-cart',()=>uuid(340)),uuid(339));
 });
 
+test('restart validates a different cached namespace before replacing a retired in-memory namespace',async t=>{
+ const f=await markerFixture(t);
+ const cart=f.checkout.cartIdentity;
+ const first=uuid(335),second=uuid(344);
+ await f.store.retireOfflineAllocation(f.checkout,markerApproval);
+ assert.equal(stableCheckoutAttemptId(cart,()=>second),second);
+ assert.equal(await f.client.reconcileRetiredOfflinePaymentNamespace(cart,first),second);
+ assert.equal(stableCheckoutAttemptId(cart,()=>uuid(345)),second);
+
+ const next=await f.client.reserveOfflineCheckout(cart,uuid(346));
+ await f.client.recordPayment(next,`${second}:payment:0`);
+ await f.store.retireOfflineAllocation(next,markerApproval);
+ const repaired=await f.client.reconcileRetiredOfflinePaymentNamespace(cart,first);
+ assert.notEqual(repaired,first);
+ assert.notEqual(repaired,second);
+ assert.equal(await f.store.isRetiredOfflineMarkerPayment(`${repaired}:payment:0`),false);
+ assert.equal(stableCheckoutAttemptId(cart,()=>uuid(345)),repaired);
+});
+
 test('marker-only confirmation requires an active local ERP supervisor and exact fiscal authorization',async t=>{
  const f=await markerFixture(t);
  const retire=(approval:any)=>f.client.retirePendingAllocation(f.checkout,approval);
