@@ -14724,6 +14724,7 @@ const AppContent: React.FC = () => {
             }}
             onOpenAgenda={() => setCurrentView('AGENDA')}
             onTransactionComplete={handleTransactionComplete}
+            onRecoveredFiscalTransaction={publishFiscalTransaction}
             activeTable={activeTable}
             accountItemActionRequest={currentView === 'POS' ? accountItemActionRequest : null}
             onAccountItemActionHandled={(requestId) => {

@@ -22,6 +22,7 @@ import {planFinancialNumbers} from '../services/db/FinancialNumberReservation';
 import {tableFiscalSourceDigest} from '../services/fiscal/OfflineFiscalLease';
 import {createFiscalWorkflowV2Client} from '../services/fiscal/FiscalWorkflowV2Client';
 import {assertFiscalWorkflowCheckoutReplay,readFiscalWorkflowLocalScope} from '../services/fiscal/FiscalWorkflowCheckoutReplay';
+import {recoverCommittedOrdinaryFiscalAttempt,retirePreparedOrdinaryFiscalAttempt} from '../services/fiscal/OrdinaryOfflineFiscalReconciliation';
 import {allocationRetirementTable,OFFLINE_ALLOCATION_MARKER_RELATED_WRITER_SCHEMA,OFFLINE_ALLOCATION_RETIREMENT_WRITER_SCHEMA} from '../services/db/OfflineFiscalAllocationRetirementStore';
 import {ABSOLUTE_FISCAL_RECOVERY_RELATED_WRITER_SCHEMA,ABSOLUTE_FISCAL_RECOVERY_WRITER_SCHEMA} from '../services/db/AbsoluteFiscalRecoveryStore';
 import {TRACKING_ALLOCATION_SCHEMA} from '../services/db/TrackingAllocationStore';
@@ -367,6 +368,65 @@ test('PREPARED allocation can retire locally with a durable audit, never consumi
   assert.equal(next.allocation?.ncf,first.allocation?.ncf);
   assert.equal(f.count('sync_outbox_v2'),0);
  }finally{f.sql.close();}
+});
+
+test('interrupted direct checkout closes its exact PREPARED allocation and leaves its e-NCF for the next attempt', async t => {
+ const f = await fixture(), client = f.client(), cartIdentity = identity('interrupted');
+ t.after(() => f.sql.close());
+ const checkout = await client.reserveOfflineCheckout(cartIdentity, uuid(301));
+ const attempt = { checkout, scope, cartIdentity };
+ const retire = (candidate: typeof checkout) => client.retirePendingAllocation(candidate);
+ assert.equal(await retirePreparedOrdinaryFiscalAttempt({ ...attempt, cartIdentity: identity('different') }, client.localCheckoutForReceipt, retire), false);
+ assert.equal(await retirePreparedOrdinaryFiscalAttempt(attempt, client.localCheckoutForReceipt, retire), true);
+ assert.equal(await f.store.currentCheckout(checkout.scopeKey), null);
+ assert.equal(f.count('pos_offline_allocation_retirements_v1'), 1);
+ const next = await client.reserveOfflineCheckout(cartIdentity, uuid(302));
+ assert.notEqual(next.checkoutId, checkout.checkoutId);
+ assert.equal(next.allocation?.ncf, checkout.allocation?.ncf);
+ assert.equal(f.count('sync_outbox_v2'), 0);
+});
+
+test('a payment marker arriving after the PREPARED read defeats automatic retirement', async t => {
+ const f = await fixture(), client = f.client(), cartIdentity = identity('late marker');
+ t.after(() => f.sql.close());
+ const checkout = await client.reserveOfflineCheckout(cartIdentity, uuid(303));
+ const attempt = { checkout: structuredClone(checkout), scope, cartIdentity };
+ await assert.rejects(retirePreparedOrdinaryFiscalAttempt(attempt, async (readScope, checkoutId) => {
+  const prepared = await client.localCheckoutForReceipt(readScope, checkoutId);
+  await client.recordPayment(checkout, 'payment-' + checkout.checkoutId);
+  return prepared;
+ }, candidate => client.retirePendingAllocation(candidate)), /OFFLINE_FISCAL_ABANDON_NOT_SAFE/);
+ const durable = await f.store.currentCheckout(checkout.scopeKey);
+ assert.equal(durable?.phase, 'EFFECT_POSSIBLE');
+ assert.equal(await retirePreparedOrdinaryFiscalAttempt(attempt, client.localCheckoutForReceipt, candidate => client.retirePendingAllocation(candidate)), false);
+ assert.equal(f.count('pos_offline_allocation_retirements_v1'), 0);
+});
+
+test('a lost write response recovers the original direct receipt and leaves a single outbox event', async t => {
+ const f = await fixture(), client = f.client(), cartIdentity = identity('lost response');
+ t.after(() => f.sql.close());
+ const checkout = await client.reserveOfflineCheckout(cartIdentity, uuid(304));
+ const paymentId = 'payment-' + checkout.checkoutId;
+ await client.recordPayment(checkout, paymentId);
+ const attempt = { checkout, scope, cartIdentity };
+ const readReceipt = async (id: string) => f.adapter.getDocument('transactionHistory', id) as Promise<import('../types').Transaction | null>;
+ assert.equal(await recoverCommittedOrdinaryFiscalAttempt(attempt, [paymentId], client.localCheckoutForReceipt, readReceipt), null);
+ const commit = await input(f, checkout);
+ f.setFault('COMMIT_ACK_LOST');
+ await assert.rejects(f.adapter.commitFinancialTransaction(commit as any), /NATIVE_FINANCIAL_COMMIT_UNCERTAIN/);
+ f.setFault('');
+ assert.equal(await recoverCommittedOrdinaryFiscalAttempt({ ...attempt, checkout: { ...checkout, operationId: uuid(305) } },
+  [paymentId], client.localCheckoutForReceipt, readReceipt), null);
+ await assert.rejects(recoverCommittedOrdinaryFiscalAttempt(attempt, ['another-payment'], client.localCheckoutForReceipt, readReceipt), /RECONCILIATION/);
+ const recovered = await recoverCommittedOrdinaryFiscalAttempt(attempt, [paymentId], client.localCheckoutForReceipt, readReceipt);
+ assert.equal(recovered?.transaction.id, checkout.transactionId);
+ assert.equal(recovered?.transaction.ncf, checkout.allocation?.ncf);
+ assert.deepEqual(recovered?.transaction.payments.map(payment => payment.id), [paymentId]);
+ assert.ok(recovered);
+ await client.acknowledge(recovered.checkout);
+ assert.equal((await f.store.currentCheckout(checkout.scopeKey))?.phase, 'ACKNOWLEDGED');
+ assert.equal(f.count('sync_outbox_v2'), 1);
+ assert.equal((await client.reserveOfflineCheckout(identity('next sale'), uuid(306))).allocation?.sequence, checkout.allocation!.sequence + 1);
 });
 
 test('local PREPARED retirement also abandons native dispatch and tracking preparations atomically', async () => {
