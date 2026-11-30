@@ -18,7 +18,7 @@ import {
 import { normalizeDocumentSeries } from '../utils/terminalConfigSnapshot';
 import { withCustomerNumberSnapshot } from './sync/customerIdentityContract';
 import { isV3FinancialDocument, persistV3FinancialBatch, validateV3FrozenFiscalAmounts } from './sync/LargeMasterSyncV3FinancialCommit';
-import { getLargeMasterSyncV3OperationalSession } from './sync/LargeMasterSyncV3OperationalSession';
+import { getLargeMasterSyncV3FinancialSession } from './sync/LargeMasterSyncV3FinancialSession';
 import { validateV3FrozenLineFiscalAmounts } from './sync/LargeMasterSyncV3LineSource';
 
 const EPSILON = 0.01;
@@ -440,7 +440,7 @@ class TransactionService {
             const config = await db.getDocument('config', 'current') as BusinessConfig | null;
             if (!config) throw new Error('SYNC_V3_CONFIG_REQUIRED');
             recordCheckoutDiagnostic('CHECKOUT_COMMIT_CREATE_CONFIG_READ');
-            const session = await getLargeMasterSyncV3OperationalSession();
+            const session = await getLargeMasterSyncV3FinancialSession();
             recordCheckoutDiagnostic('CHECKOUT_COMMIT_CREATE_SESSION_DONE');
             const stamp = data.items![0].v3SaleAuthority!;
             const projected = await session.projectConfig(config);
@@ -863,7 +863,7 @@ class TransactionService {
                 throw new Error('SYNC_V3_ATOMIC_COMMIT_REQUIRED');
             }
             // Check both fiscal sources before allocating either document sequence.
-            const session = await getLargeMasterSyncV3OperationalSession();
+            const session = await getLargeMasterSyncV3FinancialSession();
             const projected = await session.projectConfig(options.v3FinancialContext.config);
             for (const source of [data.saleTransaction, data.refundTransaction]) {
               const stamp = source.items![0].v3SaleAuthority!;

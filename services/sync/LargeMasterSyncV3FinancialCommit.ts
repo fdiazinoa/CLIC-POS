@@ -22,7 +22,8 @@ import { db } from '../../utils/db';
 import { durableOutboxRepository } from './DurableOutboxRepository';
 import { isSyncFeatureEnabled } from './SyncFeatureFlags';
 import { buildSalePostedPayload, buildPaymentPostedPayload } from './SalePostedContract';
-import { getLargeMasterSyncV3OperationalSession, getLargeMasterSyncV3RetainedSession, v3InventoryBaselineKey } from './LargeMasterSyncV3OperationalSession';
+import { getLargeMasterSyncV3RetainedSession, v3InventoryBaselineKey } from './LargeMasterSyncV3OperationalSession';
+import { getLargeMasterSyncV3FinancialSession } from './LargeMasterSyncV3FinancialSession';
 import { LargeMasterSyncV3Error } from './LargeMasterSyncV3Types';
 import { buildV3RefundOriginalMutations } from './LargeMasterSyncV3RefundAuthority';
 import { validateV3FrozenLineFiscalAmounts } from './LargeMasterSyncV3LineSource';
@@ -169,7 +170,7 @@ export const persistV3FinancialBatch = (entries: FinancialEntry[], config: Busin
     // A pure reversal batch posts against the documents it reverses, so it must never negotiate a
     // master; any batch that also contains a sale keeps the live-catalog authority.
     const reversalOnly = entries.every(entry => entry.options?.refund === true);
-    const session = await (reversalOnly ? getLargeMasterSyncV3RetainedSession() : getLargeMasterSyncV3OperationalSession());
+    const session = await (reversalOnly ? getLargeMasterSyncV3RetainedSession() : getLargeMasterSyncV3FinancialSession());
     await session.assertCurrent();
     const existing = await Promise.all(entries.map(entry => db.getDocument('transactions', entry.transaction.id) as Promise<Transaction | null>));
     if (existing.some(Boolean)) {
@@ -447,7 +448,7 @@ export const persistV3FinancialTransaction = async (transaction: Transaction, co
 export async function readV3CompletedReservation(input: {
   reservationId: string; claimId: string; expectedSource?: Reservation; lines?: CartItem[]; customerId?: string; candidate?: Transaction;
 }): Promise<Transaction | null> {
-  const session = await getLargeMasterSyncV3OperationalSession(); await session.assertCurrent();
+  const session = await getLargeMasterSyncV3FinancialSession(); await session.assertCurrent();
   if (input.claimId !== reservationClaimId(input.reservationId)) throw new LargeMasterSyncV3Error('SYNC_V3_RESERVATION_SCOPE_CHANGED');
   const id = reservationInvoiceId(input.reservationId);
   const transaction = await db.getDocument('transactions',id) as Transaction | null;

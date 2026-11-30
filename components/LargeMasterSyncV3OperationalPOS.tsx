@@ -15,7 +15,8 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import POSInterface, { type POSInterfaceProps, type V3OperationalPOSBoundary } from './POSInterface';
 import { planV3CartReanchor } from '../services/sync/LargeMasterSyncV3CartReanchor';
 import type { BusinessConfig, Product } from '../types';
-import { acquireLargeMasterSyncV3ConfigContext, getLargeMasterSyncV3OperationalSession, isRecoverableV3SessionRead, type LargeMasterSyncV3OperationalSession } from '../services/sync/LargeMasterSyncV3OperationalSession';
+import { acquireLargeMasterSyncV3ConfigContext, isRecoverableV3SessionRead, type LargeMasterSyncV3OperationalSession } from '../services/sync/LargeMasterSyncV3OperationalSession';
+import { getLargeMasterSyncV3FinancialSession } from '../services/sync/LargeMasterSyncV3FinancialSession';
 import type { LargeMasterSyncV3OperationalCatalog, V3ArticleDiagnostic } from '../services/sync/LargeMasterSyncV3OperationalCatalog';
 import { reconcileV3TariffSelection, v3TariffContextKey, isV3TariffContextCurrent,
   type V3TariffSelection } from '../services/sync/LargeMasterSyncV3TariffSelection';
@@ -337,7 +338,7 @@ const LargeMasterSyncV3OperationalPOS: React.FC<POSInterfaceProps & { settingsSu
       } catch (error) {
         if (!isRecoverableV3SessionRead(error)) throw error;
         assertPaymentContext();
-        const current = await getLargeMasterSyncV3OperationalSession();
+        const current = await getLargeMasterSyncV3FinancialSession();
         assertPaymentContext();
         if (current === session || current.binding !== session.binding) throw error;
         const config = await current.projectConfig(latestProps.current.config);

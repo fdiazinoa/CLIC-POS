@@ -24,7 +24,7 @@ async function validateConstructorInput(data:any){
  // Execute the actual constructor through its financial validation boundary. Cached DB/session
  // acquisition is synthetic; both fiscal validators and the caller calculation remain actual source.
  let validations=0;
- const context=createContext({data,options:{deferDurablePersistence:true},recordCheckoutDiagnostic:()=>{},assertFormatsPostingClosed:()=>{},isV3FinancialDocument,validateV3FrozenFiscalAmounts,validateV3FrozenLineFiscalAmounts,db:{assertFiscalTransactionAuthority:async()=>{},getDocument:async()=>config},getLargeMasterSyncV3OperationalSession:async()=>({projectConfig:async()=>config,validate:async()=>{validations++;return undefined;}})});
+ const context=createContext({data,options:{deferDurablePersistence:true},recordCheckoutDiagnostic:()=>{},assertFormatsPostingClosed:()=>{},isV3FinancialDocument,validateV3FrozenFiscalAmounts,validateV3FrozenLineFiscalAmounts,db:{assertFiscalTransactionAuthority:async()=>{},getDocument:async()=>config},getLargeMasterSyncV3FinancialSession:async()=>({projectConfig:async()=>config,validate:async()=>{validations++;return undefined;}})});
  new Script(ts.transpileModule('globalThis.invoke=async()=>{'+prefix+'return data;};',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText).runInContext(context);await (context.invoke as ()=>Promise<any>)();assert.equal(validations,1);
 }
 test('actual Android rejected constructor input contains double-counted legal tip',async()=>{

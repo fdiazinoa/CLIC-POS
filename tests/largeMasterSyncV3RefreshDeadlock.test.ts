@@ -91,15 +91,21 @@ test('committed response lost retains complete catalog receipt/owner on reopen a
  }finally{if(f.db.open)f.db.close();rmSync(dir,{recursive:true,force:true});}
 });
 
-let sessionBundle:Promise<any>|undefined;
-async function sessionModule(f:Awaited<ReturnType<typeof fixture>>){
+let sessionBundle:Promise<string>|undefined;
+async function sessionModule(f:Awaited<ReturnType<typeof fixture>>, isolated=''){
  const g=globalThis as any;g.__refresh={adapter:f.adapter,identity:{tenantId:id(1),terminalId:id(4),deviceId:id(50),erpSyncBaseUrl:'https://erp.invalid',syncToken:'synthetic'},origin:'https://erp.invalid',guard:'synthetic-guard'};Object.assign(f.adapter,{connect:async()=>{}});
  g.__refresh.refresh=async(store:any,_url:any,binding:any,_observe:any,_deps:any,assertIdentity:any)=>{
   await assertIdentity();const transition={...await f.transition(),binding,assertIdentity};await store.prepareCatalogOnly(manifest,transition);f.stage(33,g.__refresh.patch || {});g.__refresh.afterStage?.();await store.activateCatalogOnly(newId,transition);
   return {runtime:await LargeMasterSyncV3Runtime.open(store),inventoryVersion:4,inventoryCursor:'inventory-cursor',inventorySyncId:oldId,inventorySyncVersion:32};
  };
- sessionBundle ||= build({entryPoints:[new URL('../services/sync/LargeMasterSyncV3OperationalSession.ts',import.meta.url).pathname],bundle:true,write:false,platform:'node',format:'esm',define:{'import.meta.env':'{}'},plugins:[{name:'native-refresh-environment',setup(b){b.onResolve({filter:/^(\.\.\/db|\.\.\/\.\.\/utils\/db|\.\/LargeMasterSyncV3(?:Platform|Authority|Candidate|BoundTransport|DownloadOrigin)|\.\/OperationalTerminalConfig)$/},a=>({path:a.path,namespace:'refresh'}));b.onLoad({filter:/.*/,namespace:'refresh'},a=>({loader:'js',contents:a.path==='../db'?'export const dbAdapter=new Proxy({}, {get:(_t,k)=>{const a=globalThis.__refresh.adapter;return typeof a[k]==="function"?a[k].bind(a):a[k];}});':a.path==='../../utils/db'?'export const db={get:()=>globalThis.__refresh.adapter.getCollection("config"),getDocument:(...a)=>globalThis.__refresh.adapter.getDocument(...a)};':a.path.endsWith('Platform')?'export const assertLargeMasterSyncV3NativeAndroid=()=>{};':a.path.endsWith('Authority')?'export const LARGE_MASTER_SYNC_V3_CANDIDATE_ENABLED=true;':a.path.endsWith('Candidate')?'export const isLargeMasterSyncV3Stale=async()=>false;export const prepareLargeMasterSyncV3CatalogOnly=(...a)=>globalThis.__refresh.refresh(...a);export const prepareLargeMasterSyncV3Candidate=()=>{throw Error("unexpected fresh download")};export const prepareLargeMasterSyncV3UnusedBaseline=()=>{throw Error("unexpected baseline replacement")};':a.path.endsWith('BoundTransport')?'export const readLargeMasterSyncV3BoundIdentity=()=>globalThis.__refresh.identity;export const validatedLargeMasterSyncV3ErpSyncBase=value=>value;':a.path.endsWith('DownloadOrigin')?'export const largeMasterSyncV3DownloadOrigin=()=>globalThis.__refresh.origin;':'export const readOperationalTerminalBinding=()=>globalThis.__refresh.readGuard?.()??globalThis.__refresh.guard;export const readOperationalCatalogBindingProof=()=>undefined;'}));}}]}).then(r=>import('data:text/javascript;base64,'+Buffer.from(r.outputFiles[0].text).toString('base64')));
- return sessionBundle;
+ sessionBundle ||= build({stdin:{contents:`
+  export * from './services/sync/LargeMasterSyncV3OperationalSession';
+  export {getLargeMasterSyncV3FinancialSession} from './services/sync/LargeMasterSyncV3FinancialSession';
+  export {persistV3FinancialTransaction} from './services/sync/LargeMasterSyncV3FinancialCommit';
+  export {runWithLargeMasterSyncV3CriticalOperation,waitForLargeMasterSyncV3OperationalWindow} from './services/sync/LargeMasterSyncV3OperationGate';
+  export {setPosSaleActivity} from './utils/posSaleActivity';
+ `,resolveDir:new URL('../',import.meta.url).pathname,loader:'ts'},bundle:true,write:false,platform:'node',format:'esm',define:{'import.meta.env':'{}'},plugins:[{name:'native-refresh-environment',setup(b){b.onResolve({filter:/^(\.\.\/(?:db|CheckoutDiagnostics)|\.\/(?:DurableOutboxRepository|SyncFeatureFlags)|\.\.\/\.\.\/utils\/db|\.\/LargeMasterSyncV3(?:Platform|Authority|Candidate|BoundTransport|DownloadOrigin)|\.\/OperationalTerminalConfig)$/},a=>({path:a.path,namespace:'refresh'}));b.onLoad({filter:/.*/,namespace:'refresh'},a=>({loader:'js',contents:a.path==='../CheckoutDiagnostics'?'export const recordCheckoutDiagnostic=()=>{};':a.path==='./DurableOutboxRepository'?'export const durableOutboxRepository={commitFinancialTransaction:i=>globalThis.__refresh.adapter.commitFinancialTransaction(i)};':a.path==='./SyncFeatureFlags'?'export const isSyncFeatureEnabled=()=>true;':a.path==='../db'?'export const dbAdapter=new Proxy({}, {get:(_t,k)=>{const a=globalThis.__refresh.adapter;return typeof a[k]==="function"?a[k].bind(a):a[k];}});':a.path==='../../utils/db'?'export const db={get:n=>globalThis.__refresh.adapter.getCollection(n),getDocument:(...a)=>globalThis.__refresh.adapter.getDocument(...a),assertFiscalTransactionAuthority:async()=>{}};':a.path.endsWith('Platform')?'export const assertLargeMasterSyncV3NativeAndroid=()=>{};':a.path.endsWith('Authority')?'export const LARGE_MASTER_SYNC_V3_CANDIDATE_ENABLED=true;export const assertLegacyMasterPullAllowed=()=>{throw Error("Unexpected legacy pull")};export const isLargeMasterSyncV3ReplacedCollection=()=>false;export const usesLargeMasterSyncV3Authority=()=>true;':a.path.endsWith('Candidate')?'export const isLargeMasterSyncV3Stale=async()=>false;export const prepareLargeMasterSyncV3CatalogOnly=(...a)=>globalThis.__refresh.refresh(...a);export const prepareLargeMasterSyncV3Candidate=()=>{throw Error("unexpected fresh download")};export const prepareLargeMasterSyncV3UnusedBaseline=()=>{throw Error("unexpected baseline replacement")};':a.path.endsWith('BoundTransport')?'export const readLargeMasterSyncV3BoundIdentity=()=>globalThis.__refresh.identity;export const validatedLargeMasterSyncV3ErpSyncBase=value=>value;':a.path.endsWith('DownloadOrigin')?'export const largeMasterSyncV3DownloadOrigin=()=>globalThis.__refresh.origin;export const assertLargeMasterSyncV3ConfigPayload=()=>{throw Error("Unexpected config download")};':'export const readOperationalTerminalBinding=()=>globalThis.__refresh.readGuard?.()??globalThis.__refresh.guard;export const readOperationalCatalogBindingProof=()=>undefined;export const TERMINAL_SESSION_RENEWED_EVENT="terminalSessionRenewed";export const assertOperationalTerminalConfig=()=>{throw Error("Unexpected config mutation")};'}));}}]}).then(r=>'data:text/javascript;base64,'+Buffer.from(r.outputFiles[0].text).toString('base64'));
+ return import((await sessionBundle)+'#'+isolated);
 }
 
 test('actual Session callback plus singleflight coordinator refresh/ordinary consumer settle and project committed catalog',async()=>{
@@ -109,6 +115,77 @@ test('actual Session callback plus singleflight coordinator refresh/ordinary con
  }finally{f.db.close();delete (globalThis as any).__refresh;}
 });
 
+
+for(const hold of ['PAYMENT','CART'] as const)test(`financial work settles while the real coordinator refresh waits for ${hold}`,async()=>{
+ const f=await fixture();
+ const g=globalThis as any;
+ const previousWindow=g.window;
+ let refreshing:Promise<any>|undefined;
+ let ordinary:Promise<any>|undefined;
+ try{
+  const {getLargeMasterSyncV3OperationalSession:get,getLargeMasterSyncV3FinancialSession:getFinancial,
+   runWithLargeMasterSyncV3CriticalOperation:withOperation,waitForLargeMasterSyncV3OperationalWindow:waitForWindow,
+   setPosSaleActivity:setCart,persistV3FinancialTransaction:persist}=await sessionModule(f,hold);
+  g.window=new EventTarget();
+  const env=g.__refresh;
+  const refresh=env.refresh;
+  let enterRefresh!:()=>void;
+  const entered=new Promise<void>(resolve=>{enterRefresh=resolve;});
+  env.refresh=async(...args:any[])=>{
+   enterRefresh();
+   await waitForWindow();
+   return refresh(...args);
+  };
+
+  let ordinaryDone=false;
+  let verified:any;
+  const financialWork=async()=>{
+   refreshing=get(true);
+   await bounded(entered);
+   ordinary=get().then((session:any)=>{ordinaryDone=true;return session;});
+   verified=await bounded(getFinancial());
+   assert.equal(verified.ready.runtime.version.syncVersion,32);
+   await verified.assertCurrent();
+   const item=await verified.withStock((await (await verified.catalog(tariff,warehouse)).get(product)).product,warehouse);
+   const numbering=await f.adapter.reserveFinancialNumbers({seriesId:id(9),documentType:'TICKET',global:true});
+   const invoice={
+    id:id(900),documentType:'TICKET',displayId:numbering.displayId,date:'2026-10-15T00:00:00Z',terminalId:id(4),
+    status:'COMPLETED',total:45,netAmount:45,taxAmount:0,userId:id(25),userName:'Synthetic',
+    items:[{...item,cartId:'refresh-payment-line',quantity:1,netAmount:45,taxAmount:0,totalAmount:45}],
+    payments:[{id:id(901),method:'CASH',amount:45,timestamp:'2026-10-15T00:00:00Z'}],
+   };
+   assert.equal((await bounded(persist(invoice,f.config,warehouse))).created,true);
+   assert.equal((await bounded(persist(invoice,f.config,warehouse))).created,false);
+   assert.equal(f.documents('transactions').length,1);
+   assert.equal(f.documents('transactions')[0].payments.length,1);
+   assert.deepEqual(f.db.prepare('SELECT event_type FROM sync_outbox_v2 ORDER BY local_sequence').pluck().all(),['SALE_POSTED','PAYMENT_POSTED']);
+   assert.equal(ordinaryDone,false);
+
+   env.identity={...env.identity,deviceId:id(999)};
+   try{
+    await assert.rejects(bounded(getFinancial()),/SYNC_V3_BINDING_CHANGED/);
+   }finally{env.identity={...env.identity,deviceId:id(50)};}
+  };
+  if(hold==='PAYMENT')await withOperation('PAYMENT',financialWork);
+  else{
+   setCart({active:true,cartCount:1});
+   try{await financialWork();}
+   finally{setCart({active:false});}
+  }
+
+  const [updated,ordinaryResult]=await bounded(Promise.all([refreshing!,ordinary!]));
+  assert.equal(updated,ordinaryResult);
+  assert.equal(updated.ready.runtime.version.syncVersion,33);
+  assert.equal(await bounded(getFinancial()),updated);
+  await assert.rejects(verified.assertCurrent(),/SYNC_V3_RUNTIME_VERSION_CHANGED/);
+ }finally{
+  await bounded(Promise.allSettled([refreshing,ordinary])).catch(()=>{});
+  f.db.close();
+  delete g.__refresh;
+  if(previousWindow===undefined)delete g.window;
+  else g.window=previousWindow;
+ }
+});
 
 for(const track of [false,true])for(const negative of [false,true])for(const opening of [0,-1])test(`full synthetic invoice committed catalog policy track${track}/negative${negative}, opening${opening}`,async()=>{
  await invoiceCase(track,negative,opening,false);
