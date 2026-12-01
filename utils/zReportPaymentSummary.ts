@@ -58,7 +58,16 @@ export const resolveZReportPaymentMethodName = (
 export const buildZReportPaymentMethodSummary = (
   transactions: Transaction[],
   config?: BusinessConfig,
+  { resolveLegacyCard = true } = {},
 ): ZReportPaymentMethodLine[] => {
+  const methods = config?.paymentMethods || [];
+  const enabledCardMethods = methods.filter(method => method.type === 'CARD' && method.isEnabled !== false);
+  // An exact configured ID takes precedence over the built-in legacy ID.
+  const legacyCardTarget = resolveLegacyCard
+    && enabledCardMethods.length === 1
+    && !methods.some(method => normalize(method.id).toLowerCase() === 'card')
+    ? enabledCardMethods[0]
+    : undefined;
   const buckets = new Map<string, ZReportPaymentMethodLine>();
 
   for (const transaction of transactions || []) {
@@ -68,8 +77,11 @@ export const buildZReportPaymentMethodSummary = (
       if (!payment) continue;
       const configured = resolveConfiguredMethod(payment, config);
       const methodType = resolvePaymentMethodTypeForRuntime(payment.method, payment.methodLabel, payment.methodId);
-      const methodId = normalize(payment.methodId || configured?.id) || undefined;
-      const name = resolveZReportPaymentMethodName(payment, config);
+      const legacyCard = methodType === 'CARD' && normalize(payment.methodId).toLowerCase() === 'card'
+        ? legacyCardTarget
+        : undefined;
+      const methodId = normalize(legacyCard?.id || payment.methodId || configured?.id) || undefined;
+      const name = legacyCard?.name || resolveZReportPaymentMethodName(payment, config);
       const isPending = paymentEntryIsCxCCredit(payment);
       const baseAmount = isPending ? Number(payment.amount || 0) : getPaymentAppliedBaseAmount(payment);
       const amount = isRefund ? -Math.abs(baseAmount) : baseAmount;

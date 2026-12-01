@@ -95,7 +95,7 @@ const buildPosReport = (
   } else if (kind === 'PAYMENTS') {
     const buckets = new Map<string, { name: string; currency: string; appliedCurrency: string; amount: number }>();
     for (const tx of source.transactions) for (const payment of tx.payments || []) {
-      const summary = buildZReportPaymentMethodSummary([{ ...tx, payments: [payment] }], config)[0];
+      const summary = buildZReportPaymentMethodSummary([{ ...tx, payments: [payment] }], config, { resolveLegacyCard: false })[0];
       if (!summary) continue;
       const currency = payment.currencyCode || payment.currency_code || base;
       const appliedCurrency = tx.currency || base;
