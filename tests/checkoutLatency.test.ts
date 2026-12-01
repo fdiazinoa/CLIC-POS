@@ -23,9 +23,10 @@ test('el éxito del cobro se publica antes de abrir cajón, imprimir o enviar co
 test('el temporizador lento termina cuando SQLite confirma la venta', () => {
   const source = readSource('components/PaymentModal.tsx');
   const confirmationIndex = source.indexOf('const txn = await onConfirm');
-  const clearIndex = source.indexOf('window.clearTimeout(slowProcessTimer);', confirmationIndex);
+  const clearIndex = source.indexOf('clearSlowProcessTimer();', confirmationIndex);
   const drawerIndex = source.indexOf('await openCashDrawerForTransaction', confirmationIndex);
 
+  assert.match(source, /const clearSlowProcessTimer = \(\) => \{\s*if \(slowProcessTimer\) window\.clearTimeout\(slowProcessTimer\);/);
   assert.ok(clearIndex > confirmationIndex);
   assert.ok(drawerIndex > clearIndex);
 });
