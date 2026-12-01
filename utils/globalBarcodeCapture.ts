@@ -1,3 +1,4 @@
+import { isEnterKey } from './posSearchEnter';
 import { tableLatencyQaMark } from '../diagnostics/tableLatencyQa';
 
 export interface BarcodeCaptureOptions {
@@ -190,7 +191,7 @@ export function attachGlobalBarcodeCapture(win: Window, options: BarcodeCaptureO
                 resetModalBurst();
                 return;
             }
-            if (event.key === 'Enter' || event.key === 'NumpadEnter' || event.key === 'Tab') {
+            if (isEnterKey(event) || event.key === 'Tab') {
                 const scannerTerminator = modalTarget === el && modalBurst >= 6 &&
                     Date.now() - modalLastAt <= prefixTimeout;
                 resetModalBurst();
@@ -212,10 +213,7 @@ export function attachGlobalBarcodeCapture(win: Window, options: BarcodeCaptureO
         resetModalBurst();
         if (!eligible(el) || event.isComposing || event.ctrlKey || event.altKey || event.metaKey) { cancel(); return; }
         if (event.repeat) return;
-        // Android readers can deliver Unidentified before each valid insertText
-        // event. It carries no character: let onInput continue the same burst.
-        if (event.key === 'Unidentified' && el?.dataset?.barcodeScannerTarget === 'true') return;
-        if (event.key === 'Enter' || event.key === 'Tab') {
+        if (isEnterKey(event) || event.key === 'Tab') {
             if (target === el && (atomic || (burst >= 3 && burst === code.length))) {
                 if (emit()) consume(event);
             } else if (completed?.target === el && Date.now() - completed.at < 500 &&
@@ -226,6 +224,9 @@ export function attachGlobalBarcodeCapture(win: Window, options: BarcodeCaptureO
             } else reset();
             return;
         }
+        // Android readers can deliver Unidentified before each valid insertText
+        // event. It carries no character: let onInput continue the same burst.
+        if (event.key === 'Unidentified' && el?.dataset?.barcodeScannerTarget === 'true') return;
         if (event.key.length !== 1) { cancel(); return; }
         completed = undefined;
         const now = Date.now();
