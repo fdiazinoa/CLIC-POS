@@ -29,7 +29,8 @@ import {TRACKING_ALLOCATION_SCHEMA} from '../services/db/TrackingAllocationStore
 import {TRACKING_OPERATION_SCHEMA} from '../services/db/TrackingCheckoutOperation';
 import {absoluteFiscalConfirmationBytes,absoluteFiscalOfflineConfirmationBytes,absoluteFiscalOffline28260de7ConfirmationBytes} from '../services/fiscal/AbsoluteFiscalRecoveryConfirmation';
 import {ABSOLUTE_FISCAL_OFFLINE_CHECKOUT_ID,ABSOLUTE_FISCAL_OFFLINE_NCF} from '../services/fiscal/AbsoluteFiscalRecoveryIdentity';
-import {offlineFiscalAllocationRefillKey} from '../services/fiscal/FiscalWorkflowV2Types';
+import {fiscalWorkflowScopeKey,offlineFiscalAllocationRefillKey} from '../services/fiscal/FiscalWorkflowV2Types';
+import {recoverableLocalTenders,sameLocalTenderSnapshot} from '../services/fiscal/LocalOfflinePaymentEvidence';
 import {cartDigest} from '../services/fiscal/FiscalWorkflowRetirement';
 import {assertRetirementRecoveryPromotion} from '../services/db/FiscalWorkflowRetirementStore';
 import {encodeBase64,encodeOriginal,originalDigest} from '../services/recovery/OriginalCodec';
@@ -402,12 +403,12 @@ test('a payment marker arriving after the PREPARED read defeats automatic retire
  assert.equal(f.count('pos_offline_allocation_retirements_v1'), 0);
 });
 
-test('automatic recovery after a lost reply is scoped to local cash tenders', () => {
+test('automatic recovery after a lost reply is scoped to validated local tenders', () => {
  const source = readFileSync(new URL('../components/POSInterface.tsx', import.meta.url), 'utf8');
  const start = source.indexOf('         const interruptedOrdinaryCheckout =');
  const end = source.indexOf('         try {', start);
  assert.ok(start > 0 && end > start);
- const evaluate = new Function('payments', 'fiscalCheckoutRef', 'allocationType', 'canReconcileOrdinaryOfflineFiscalSale',
+ const evaluate = new Function('payments', 'fiscalCheckoutRef', 'allocationType', 'canReconcileOrdinaryOfflineFiscalSale', 'confirmLocalPayment',
   source.slice(start, end) + 'return interruptedOrdinaryCheckout;');
  const fiscalCheckoutRef = { current: { checkoutId: 'exact-checkout' } };
  const cash = { method: 'CASH' };
@@ -416,6 +417,10 @@ test('automatic recovery after a lost reply is scoped to local cash tenders', ()
   assert.equal(evaluate(payments, fiscalCheckoutRef, 'E32', () => true), null);
  }
  assert.equal(evaluate([cash, cash], fiscalCheckoutRef, 'E32', () => true), fiscalCheckoutRef.current);
+ const manual = { method: 'CARD' };
+ assert.equal(evaluate([manual], fiscalCheckoutRef, 'E32', () => true, async () => true), fiscalCheckoutRef.current);
+ const confirmed = { current: {...fiscalCheckoutRef.current, localConfirmedPayments: [manual]} };
+ assert.equal(evaluate([manual], confirmed, 'E32', () => true), confirmed.current);
 });
 
 test('a lost write response recovers the original direct receipt and leaves a single outbox event', async t => {
@@ -443,6 +448,92 @@ test('a lost write response recovers the original direct receipt and leaves a si
  assert.equal((await f.store.currentCheckout(checkout.scopeKey))?.phase, 'ACKNOWLEDGED');
  assert.equal(f.count('sync_outbox_v2'), 1);
  assert.equal((await client.reserveOfflineCheckout(identity('next sale'), uuid(306))).allocation?.sequence, checkout.allocation!.sequence + 1);
+});
+
+test('local cash and manual card survive a cut on either side of the same SQLite sale commit',async t=>{
+ const f=await fixture(),client=f.client(),cart=identity('local tenders');
+ t.after(()=>f.sql.close());
+ const checkout=await client.reserveOfflineCheckout(cart,uuid(410));
+ const timestamp=new Date().toISOString();
+ const payments=[
+  {id:uuid(411)+':payment:0',method:'CASH' as const,methodId:'CASH',amount:400,timestamp,currencyCode:'DOP',exchangeRate:1},
+  {id:uuid(411)+':payment:1',method:'CARD' as const,methodId:'CARD',amount:254.9,timestamp,currencyCode:'DOP',exchangeRate:1},
+ ];
+ const ncf=checkout.allocation!.ncf;
+ assert.equal(await client.localCheckoutForReceipt(scope,checkout.checkoutId).then(attempt=>attempt?.phase),'PREPARED');
+ await assert.rejects(client.recordLocalPayments(checkout,payments),/PAYMENT_INTENT_RECONCILIATION_REQUIRED/);
+ await client.prepareLocalPaymentConfirmation(checkout,payments);
+ await assert.rejects(client.retirePendingAllocation(checkout),/ABANDON_NOT_SAFE/);
+ await assert.rejects(f.client().reserveOfflineCheckout(identity('different cart'),uuid(415)),/CHECKOUT_RECONCILIATION_REQUIRED/);
+ const staged=await f.client().localCheckoutForReceipt(scope,checkout.checkoutId);
+ assert.ok(staged);
+ assert.ok(sameLocalTenderSnapshot(payments,recoverableLocalTenders(staged,checkout.scopeKey,cart)!));
+ f.setFault('UPDATE pos_fiscal_checkouts_v2 SET phase');
+ await assert.rejects(client.recordLocalPayments(checkout,payments),/SYNTHETIC_DISK_FAILURE/);
+ f.setFault('');
+ const prepared=await f.store.readCheckout(checkout.checkoutId);
+ assert.deepEqual(prepared?.paymentIds,[]);
+ assert.equal(prepared?.localConfirmedPayments,undefined);
+ assert.ok(sameLocalTenderSnapshot(payments,prepared?.localTenderDraft||[]));
+ assert.equal(f.sql.prepare('SELECT state FROM pos_fiscal_pending_numbers_v2 WHERE checkout_id=?').get(checkout.checkoutId)?.state,'PREPARED');
+
+ await client.recordLocalPayments(checkout,payments);
+ assert.equal(checkout.phase,'EFFECT_POSSIBLE');
+ assert.equal(checkout.allocation?.ncf,ncf);
+ assert.deepEqual(checkout.paymentIds,payments.map(payment=>payment.id));
+ assert.equal(new Set([checkout.offlineSaleDate,checkout.offlineEffectAt]).size,1);
+ await assert.rejects(client.retirePendingAllocation(checkout),/ABANDON_NOT_SAFE/);
+ await assert.rejects(client.recordPayment(checkout,payments[0].id),/PAYMENT_INTENT_RECONCILIATION_REQUIRED/);
+ const durable=await f.client().localCheckoutForReceipt(scope,checkout.checkoutId);
+ assert.ok(durable);
+ const restored=recoverableLocalTenders(durable,checkout.scopeKey,cart);
+ assert.ok(restored&&sameLocalTenderSnapshot(payments,restored));
+ const altered=[{...restored[0],amount:399},{...restored[1],amount:255.9}];
+ await assert.rejects(f.client().recordLocalPayments(durable,altered),/PAYMENT_INTENT_RECONCILIATION_REQUIRED/);
+ await f.client().recordLocalPayments(durable,restored);
+ const commitFor=async(tenders:typeof restored)=>{
+  const request=await input(f,durable);
+  request.outboxEvent.payload.transaction.payments=tenders;
+  return request;
+ };
+ await assert.rejects(f.adapter.commitFinancialTransaction(await commitFor(altered) as any),/PAYMENT_INTENT_RECONCILIATION_REQUIRED/);
+ f.setFault('transactionHistory');
+ await assert.rejects(f.adapter.commitFinancialTransaction(await commitFor(restored) as any),/SYNTHETIC_DISK_FAILURE/);
+ f.setFault('');
+ assert.equal(await f.adapter.getDocument('transactions',checkout.transactionId),null);
+ assert.equal(f.count('sync_outbox_v2'),0);
+ assert.equal((await f.store.readCheckout(checkout.checkoutId))?.allocation?.ncf,ncf);
+
+ f.setFault('COMMIT_ACK_LOST');
+ await assert.rejects(f.adapter.commitFinancialTransaction(await commitFor(restored) as any),/NATIVE_FINANCIAL_COMMIT_UNCERTAIN/);
+ f.setFault('');
+ const result=await recoverCommittedOrdinaryFiscalAttempt({checkout,scope,cartIdentity:cart},checkout.paymentIds,
+  f.client().localCheckoutForReceipt,async id=>f.adapter.getDocument('transactionHistory',id) as Promise<import('../types').Transaction|null>);
+ assert.ok(result);
+ assert.equal(result.transaction.id,checkout.transactionId);
+ assert.equal(result.transaction.ncf,ncf);
+ assert.ok(sameLocalTenderSnapshot(restored,result.transaction.payments));
+ assert.equal(f.count('sync_outbox_v2'),1);
+ assert.equal(f.sql.prepare("SELECT count(*) AS n FROM documents WHERE collection_name='transactions'").get()?.n,1);
+ await f.client().acknowledge(result.checkout);
+ const next=await f.client().reserveOfflineCheckout(identity('next local sale'),uuid(412));
+ assert.equal(next.allocation?.sequence,checkout.allocation!.sequence+1);
+});
+
+test('local tender confirmation rejects an integrated or externally marked tender without changing the number or checkout',async t=>{
+ const f=await fixture(),client=f.client(),cart=identity('denied tender');
+ t.after(()=>f.sql.close());
+ const checkout=await client.reserveOfflineCheckout(cart,uuid(416));
+ const timestamp=new Date().toISOString();
+ const local={id:uuid(417)+':payment:0',method:'CARD' as const,amount:654.9,timestamp,methodId:'integrated-card'};
+ f.config.paymentMethods=[{id:local.methodId,name:'Card',type:'CARD',integration:'AZUL',integrationMode:'INTEGRATED',isEnabled:true}];
+ f.sql.prepare("UPDATE documents SET data=? WHERE collection_name='config' AND doc_id='current'").run(JSON.stringify(f.config));
+ await assert.rejects(client.prepareLocalPaymentConfirmation(checkout,[local]),/PAYMENT_INTENT_RECONCILIATION_REQUIRED/);
+ await assert.rejects(client.prepareLocalPaymentConfirmation(checkout,[{...local,gatewayProvider:'AZUL'}]),/PAYMENT_INTENT_RECONCILIATION_REQUIRED/);
+ const durable=await f.store.readCheckout(checkout.checkoutId);
+ assert.equal(durable?.phase,'PREPARED');
+ assert.equal(durable?.allocation?.ncf,checkout.allocation?.ncf);
+ assert.deepEqual(durable?.paymentIds,[]);
 });
 
 test('local PREPARED retirement also abandons native dispatch and tracking preparations atomically', async () => {
@@ -531,6 +622,53 @@ async function markerFixture(t:TestContext) {
  await client.recordPayment(checkout,markerId);
  return {...f,client,checkout};
 }
+
+test('local confirmation is unavailable for a cart outside the staged release policy',async t=>{
+ const f=await fixture(),client=f.client();
+ t.after(()=>f.sql.close());
+ const cart=JSON.parse(identity('inventory presentation'));
+ cart.items[0].inventoryPresentation={id:'synthetic-presentation'};
+ const checkout=await client.reserveOfflineCheckout(JSON.stringify(cart),uuid(422));
+ const cash={id:uuid(423)+':payment:0',method:'CASH' as const,methodId:'CASH',amount:654.9,timestamp:new Date().toISOString()};
+ await assert.rejects(client.prepareLocalPaymentConfirmation(checkout,[cash]),/PAYMENT_INTENT_RECONCILIATION_REQUIRED/);
+ assert.equal((await f.store.readCheckout(checkout.checkoutId))?.localTenderDraft,undefined);
+ assert.equal((await f.store.readCheckout(checkout.checkoutId))?.phase,'PREPARED');
+});
+
+test('a staged local payment survives dismissal until native supervisor attests no receipt',async t=>{
+ const f=await fixture(),client=f.client(),cart=identity('staged-confirmation');
+ t.after(()=>f.sql.close());
+ f.put('users',markerOperator);f.put('roles',markerRole);
+ const checkout=await client.reserveOfflineCheckout(cart,uuid(419));
+ const payments=[{id:uuid(420)+':payment:1',method:'QR' as const,methodId:'QR',amount:654.9,timestamp:new Date().toISOString()}];
+ await client.prepareLocalPaymentConfirmation(checkout,payments);
+ await assert.rejects(client.retirePendingAllocation(checkout),/ABANDON_NOT_SAFE/);
+ await assert.rejects(client.declineLocalPaymentConfirmation(checkout,{...markerApproval,pin:'0000'}),/ABANDON_NOT_SAFE/);
+ assert.equal((await f.store.currentCheckout(checkout.scopeKey))?.checkoutId,checkout.checkoutId);
+ await client.declineLocalPaymentConfirmation(checkout,markerApproval);
+ assert.equal(await f.store.currentCheckout(checkout.scopeKey),null);
+ assert.equal(f.sql.prepare(`SELECT reason FROM ${allocationRetirementTable} WHERE checkout_id=?`).get(checkout.checkoutId)?.reason,'SUPERVISOR_CONFIRMED_UNPAID');
+ const next=await client.reserveOfflineCheckout(cart,uuid(421));
+ assert.equal(next.allocation?.ncf,checkout.allocation?.ncf);
+ await assert.rejects(client.prepareLocalPaymentConfirmation(next,payments),/OFFLINE_FISCAL_ABANDONED/);
+});
+
+test('staged decline accepts an unchanged historical fiscal binding after native proof',async t=>{
+ const f=await fixture({download:false}),client=f.client(),cart=identity('historical binding staged confirmation');
+ t.after(()=>f.sql.close());
+ f.put('users',markerOperator);f.put('roles',markerRole);
+ const binding='b'.repeat(64);
+ assert.notEqual(binding,f.local.bindingHash);
+ f.sql.prepare(`INSERT INTO pos_offline_fiscal_allocations_v2
+  (authorization_id,scope_key,authority_json,binding_hash,server_offset_ms,max_local_ms,revoked)
+  VALUES(?,?,?,?,0,0,0)`).run(f.grant.authorizationId,fiscalWorkflowScopeKey(scope),JSON.stringify(f.grant),binding);
+ const checkout=await client.reserveOfflineCheckout(cart,uuid(425));
+ const payment={id:uuid(426)+':payment:0',method:'CASH' as const,methodId:'CASH',amount:654.9,timestamp:new Date().toISOString()};
+ await client.prepareLocalPaymentConfirmation(checkout,[payment]);
+ await client.declineLocalPaymentConfirmation(checkout,markerApproval);
+ assert.equal(await f.store.currentCheckout(checkout.scopeKey),null);
+ assert.equal((await client.reserveOfflineCheckout(cart,uuid(427))).allocation?.ncf,checkout.allocation?.ncf);
+});
 
 test('marker-only Finalizar timeout is closed locally with exact authorized operator and same free number',async t=>{
  const f=await markerFixture(t);
