@@ -107,6 +107,7 @@ import { validateTerminalDocument } from '../utils/validation';
 import { isSessionExpired } from '../utils/session';
 import { FiscalRangeDGII } from '../types';
 import { parseScaleBarcode } from '../utils/barcodeParser';
+import { createPosSearchEnterHandler } from '../utils/posSearchEnter';
 import { attachSalesScannerFocus } from '../utils/globalBarcodeCapture';
 import { transactionService } from '../services/transactionService';
 import { resolveTerminalDocumentSeriesId, validateTerminalSeries } from '../utils/seriesValidation';
@@ -4511,31 +4512,24 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       return context ? scanQueue.current.run(() => mounted() && addContext.current === context, resolveAndAdd) : resolveAndAdd();
    }, [v3Operational, findProductByAnyCode, addToCart, isReturnMode, handleProductClick, addSelectedFormat,presentationMasters,products,activeTariffId,addSelectedPresentation]);
 
-   const handleSearchKeyDown = useCallback(async (e: React.KeyboardEvent<HTMLInputElement>) => {
-      try {
-      if (e.key === 'Enter') {
-         const rawValue = e.currentTarget.value || searchTerm || '';
-         if (routeScannedCoupon(rawValue)) return;
+   const submitSearchOnEnter = useMemo(createPosSearchEnterHandler, []);
+   const handleSearchKeyDown = useCallback((event: React.KeyboardEvent<HTMLInputElement>) => {
+      void submitSearchOnEnter(event, async (rawValue) => {
+         try {
+            if (routeScannedCoupon(rawValue)) return;
 
-         const { match, added, pending } = await resolveSubmittedCode(rawValue);
-         if (match) {
-            if (v3Operational && !added && !pending) return;
-            setSearchTerm('');
-            if (added) announceSaleScan('added', `Producto agregado: ${match.product.name}`);
-            // Ensure focus stays on search bar
-            searchInputRef.current?.focus();
-         } else {
-            if (submitProductTextSearchRef.current?.(rawValue, searchInputRef)) {
-               return;
-            }
-
-            if (rawValue.trim()) {
+            const { match, added, pending } = await resolveSubmittedCode(rawValue);
+            if (match) {
+               if (v3Operational && !added && !pending) return;
+               setSearchTerm('');
+               if (added) announceSaleScan('added', `Producto agregado: ${match.product.name}`);
+               searchInputRef.current?.focus();
+            } else if (!submitProductTextSearchRef.current?.(rawValue, searchInputRef)) {
                announceSaleScan('not-found', 'Código no encontrado');
             }
-         }
-      }
-      } catch (error: any) { setErrorToast(describeV3Error(error)); }
-   }, [searchTerm, routeScannedCoupon, resolveSubmittedCode, v3Operational, announceSaleScan]);
+         } catch (error: any) { setErrorToast(describeV3Error(error)); }
+      });
+   }, [submitSearchOnEnter, routeScannedCoupon, resolveSubmittedCode, v3Operational, announceSaleScan]);
 
    // --- BARCODE SCANNER LOGIC ---
    const performBarcode = useCallback(async (
@@ -9851,11 +9845,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                            placeholder="Escanear o buscar..."
                            value={searchTerm}
                            onChange={(e) => handleCatalogSearchInput(e.target.value)}
-                           onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
-                                 handleRetailSearchSubmit(e.currentTarget.value);
-                              }
-                           }}
+                           onKeyDown={(event) => void submitSearchOnEnter(event, handleRetailSearchSubmit)}
                            className="w-full pl-12 pr-12 py-2.5 bg-gray-100 rounded-xl border-none outline-none focus:bg-white focus:ring-2 focus:ring-purple-500 text-sm font-bold transition-all"
                         />
                         <button

@@ -49,7 +49,7 @@ function harness(t: TestContext) {
         block: (value = true) => { blocked = value; }, modal: (value = true) => { tableModal = value; } };
 }
 
-for (const suffix of ['Enter', 'Tab', 'idle']) {
+for (const suffix of ['Enter', 'NumpadEnter', 'Tab', 'idle']) {
     for (const focused of [false, true]) {
         test(`HID ${suffix}, search focused=${focused}: emits once`, t => {
             const h = harness(t);
@@ -359,7 +359,7 @@ test('blur abandons a partial quiet scan without erasing a manual search', t => 
     assert.deepEqual(h.scans, []);
 });
 
-for (const suffix of ['Enter', 'Tab', 'idle']) {
+for (const suffix of ['Enter', 'NumpadEnter', 'Tab', 'idle']) {
     test(`Android Unidentified key followed by IME character, ${suffix}: emits once per physical scan`, t => {
         const h = harness(t);
         for (let scan = 0; scan < 2; scan++) {
@@ -376,3 +376,14 @@ for (const suffix of ['Enter', 'Tab', 'idle']) {
         assert.deepEqual(h.scans, ['987654321', '987654321']);
     });
 }
+
+test('Android numeric Enter with an Unidentified key still consumes a scan suffix', t => {
+    const h = harness(t);
+    h.burst('42424', h.search);
+    const suffix = h.key('Unidentified', h.search, { code: 'NumpadEnter' });
+    assert.equal(suffix.prevented, true);
+    assert.equal(suffix.stopped, true);
+    assert.equal(h.search.value, '');
+    t.mock.timers.tick(300);
+    assert.deepEqual(h.scans, ['42424']);
+});
