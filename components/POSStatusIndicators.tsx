@@ -5,17 +5,18 @@ const PendingSyncDocumentsModal = lazy(()=>import('./PendingSyncDocumentsModal')
 // Presentation only: callers retain the existing fiscal and sync state sources.
 export function FiscalStatusBadge({ visible, allowed, status, compact = false, short = false, inline = false }: {
   visible: boolean; allowed: boolean; compact?: boolean; short?: boolean; inline?: boolean;
-  status: { type: string; hasNCF: boolean; isTerminalBlock?: boolean; isUsingPool?: boolean; verificationUnavailable?: boolean };
+  status: { type: string; hasNCF: boolean; isTerminalBlock?: boolean; isUsingPool?: boolean; verificationUnavailable?: boolean; reserveExhausted?: boolean };
 }) {
   if (!visible) return null;
-  const availability = status.verificationUnavailable ? 'Sin confirmar' : status.hasNCF
+  const unverified = status.verificationUnavailable && !status.reserveExhausted;
+  const availability = status.reserveExhausted ? 'Agotado' : unverified ? 'Sin confirmar' : status.hasNCF
     ? (status.isTerminalBlock ? 'Bloque Terminal' : (status.isUsingPool ? 'Reservado en Pool' : 'Lote Global Activo'))
-    : 'Agotado';
+    : 'Sin secuencia';
   const detail = `${status.type} ${availability}`;
-  const tone = status.verificationUnavailable ? 'bg-amber-50 text-amber-700 border-amber-100'
+  const tone = unverified ? 'bg-amber-50 text-amber-700 border-amber-100'
     : allowed ? 'bg-emerald-50 text-emerald-600 border-emerald-100' : 'bg-red-50 text-red-600 border-red-100';
   if (inline) {
-    return <details className={`handheld-fiscal ${status.verificationUnavailable ? 'text-amber-700' : allowed ? 'handheld-fiscal-ready' : 'handheld-fiscal-blocked'}`}>
+    return <details className={`handheld-fiscal ${unverified ? 'text-amber-700' : allowed ? 'handheld-fiscal-ready' : 'handheld-fiscal-blocked'}`}>
       <summary aria-label={`Estado fiscal: ${detail}`}><Landmark size={11} aria-hidden="true" />Fiscal · {status.type}{!status.hasNCF ? ` · ${availability}` : ''}</summary>
       <div role="status">{detail}</div>
     </details>;

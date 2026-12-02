@@ -13,6 +13,7 @@ import {createContext,Script} from 'node:vm';
 import ts from 'typescript';
 import {CapacitorSQLiteAdapter} from '../services/db/adapters/CapacitorSQLiteAdapter';
 import {consumeFiscalWorkflowBirth,FISCAL_WORKFLOW_V2_SCHEMA,NativeFiscalWorkflowV2Store} from '../services/db/FiscalWorkflowV2Store';
+import { getFiscalCheckoutReserveIssue } from '../utils/fiscal/fiscalHelpers';
 import {OFFLINE_FISCAL_ALLOCATION_WRITER_SCHEMA,allocationAvailability,allocationCommitPreconditions,readAllocationSelection} from '../services/db/OfflineFiscalAllocationStore';
 import {NATIVE_FISCAL_RECEIPTS_SCHEMA} from '../services/db/NativeFiscalReservation';
 import {DURABLE_OUTBOX_SCHEMA_SQL} from '../services/sync/DurableOutboxSchema';
@@ -1189,7 +1190,7 @@ test('A to A+B expansion then actual A withdrawal and return never revives origi
 
 test('actual COBRAR status caller admits real fully reserved buffer then disables fourth exhausted sale',async()=>{const f=await fixture();try{
  const source=readFileSync(new URL('../components/POSInterface.tsx',import.meta.url),'utf8'),start=source.indexOf('      const checkFiscalStatus = async (isCurrent: () => boolean) => {'),end=source.indexOf('      const refresh =',start);assert.ok(start>0&&end>start);
- let state:any,legacyCalls=0;const context=createContext({fiscalCheckScope:'test',usesDelegatedEcf:true,measureSettingsReturnQa:(_:string,work:()=>unknown)=>work(),requiredSaleFiscalType:'E32',isOrderTakerMode:false,isFiscalModeDisabled:false,v3Operational:{},fiscalCompliance:{mode:'ECF'},fiscalWorkflowV2Client:f.client(),terminalId:scope.terminalId,activeTerminalConfig:f.config.terminals[0].config,setStatus:()=>{},setFiscalStatus:(next:any)=>{state=next;},console:{error:()=>{}},db:{canRequestMoreNCF:async()=>{legacyCalls++;return false;},get:async()=>[]}});
+ let state:any,legacyCalls=0;const context=createContext({Error,getFiscalCheckoutReserveIssue,fiscalCheckScope:'test',usesDelegatedEcf:true,measureSettingsReturnQa:(_:string,work:()=>unknown)=>work(),requiredSaleFiscalType:'E32',isOrderTakerMode:false,isFiscalModeDisabled:false,v3Operational:{},fiscalCompliance:{mode:'ECF'},fiscalWorkflowV2Client:f.client(),terminalId:scope.terminalId,activeTerminalConfig:f.config.terminals[0].config,setStatus:()=>{},setFiscalStatus:(next:any)=>{state=next;},console:{error:()=>{}},db:{canRequestMoreNCF:async()=>{legacyCalls++;return false;},get:async()=>[]}});
  new Script(ts.transpileModule(source.slice(start,end)+'\nglobalThis.check=checkFiscalStatus;',{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText).runInContext(context);
  // This is the real assigned-buffer invariant: allocation pointer past end while owned buffer remains.
  assert.equal(f.allocation.nextNumber,4);assert.equal(f.allocation.reservedEnd,3);
@@ -1197,7 +1198,7 @@ test('actual COBRAR status caller admits real fully reserved buffer then disable
   await (context.check as (isCurrent:()=>boolean)=>Promise<void>)(()=>true);assert.equal(state.hasNCF,true);assert.equal(state.remaining,4-number);assert.equal(state.total,3);
   const c=await f.client().reserveOfflineCheckout(identity('ui-'+number),'operation-'+number);await f.client().recordPayment(c,'payment-'+c.checkoutId);await f.adapter.commitFinancialTransaction(await input(f,c) as any);await f.store.acknowledgeCheckout(c.checkoutId);
  }
- await (context.check as (isCurrent:()=>boolean)=>Promise<void>)(()=>true);assert.equal(state.hasNCF,false);assert.equal(state.remaining,0);assert.equal(legacyCalls,0);assert.equal(f.count('sync_outbox_v2'),3);await assert.rejects(f.client().reserveOfflineCheckout(identity('fourth'),'operation-fourth'),/EXHAUSTED/);
+ await (context.check as (isCurrent:()=>boolean)=>Promise<void>)(()=>true);assert.equal(state.hasNCF,false);assert.equal(state.remaining,0);assert.equal(state.reserveExhausted,true);assert.match(state.reserveIssue,/Se agotaron los comprobantes E32/);assert.equal(legacyCalls,0);assert.equal(f.count('sync_outbox_v2'),3);await assert.rejects(f.client().reserveOfflineCheckout(identity('fourth'),'operation-fourth'),/EXHAUSTED/);
  }finally{f.sql.close();}});
 
 test('checkout status respects native withdrawal/expiry and paid original kind before new authority',async()=>{
@@ -1460,6 +1461,8 @@ test('el marcador end+1 reanuda por encima de lo emitido sin reiniciar el bloque
 test('sin recibos locales el marcador end+1 falla cerrado en vez de reemitir el bloque',async()=>{
  const f=await fixture({buffer:false});try{
   f.sql.prepare("UPDATE documents SET data=json_set(data,'$.nextNumber',4) WHERE collection_name='fiscalAllocations'").run();
+  await assert.rejects(f.client().checkoutFiscalStatus('E32'), error =>
+   error instanceof Error && error.message === 'OFFLINE_FISCAL_RANGE_EXHAUSTED');
   await assert.rejects(f.client().reserveOfflineCheckout(identity('a'),'op-no-evidence'),/RANGE_EXHAUSTED/);
   assert.equal(f.count('pos_fiscal_pending_numbers_v2'),0);
  }finally{f.sql.close();}
