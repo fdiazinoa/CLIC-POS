@@ -1,3 +1,4 @@
+import { CustomerDuplicateError } from '../services/sync/customerDuplicatePolicy';
 import {FiscalBuyerDraftAction,hasFiscalWorkflowSourceMarker} from './FiscalBuyerDraftAction';
 
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
@@ -47,6 +48,7 @@ interface CustomerManagementProps {
    config: BusinessConfig;
    onAddCustomer: (customer: Customer) => Promise<void> | void;
    onUpdateCustomer: (customer: Customer) => void;
+   onEditCustomer?: (customer: Customer) => Promise<void>;
    onDeleteCustomer: (id: string) => void;
    onSelect?: (customer: Customer) => void; // Prop para modo selección
    onClose: () => void;
@@ -65,6 +67,7 @@ const CustomerManagement: React.FC<CustomerManagementProps> = ({
    config,
    onAddCustomer,
    onUpdateCustomer,
+   onEditCustomer,
    onDeleteCustomer,
    onSelect,
    onClose,
@@ -80,6 +83,8 @@ const CustomerManagement: React.FC<CustomerManagementProps> = ({
    const [searchTerm, setSearchTerm] = useState('');
    const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
    const [isEditModalOpen, setIsEditModalOpen] = useState(false);
+   const customerCreateId = useRef<string | null>(null);
+   const [duplicateConflict, setDuplicateConflict] = useState<CustomerDuplicateError | null>(null);
    const customerSaveInFlight = useRef(false);
    const [activeProfileTab, setActiveProfileTab] = useState<'HISTORY' | 'WALLET' | 'LOYALTY' | 'CREDIT' | 'AGENDA'>('HISTORY');
    const [editModalTab, setEditModalTab] = useState<'GENERAL' | 'ADDRESSES'>('GENERAL');
@@ -286,6 +291,16 @@ const CustomerManagement: React.FC<CustomerManagementProps> = ({
       return hasExplicitPending ? parseFloat(explicitPending.toFixed(2)) : 0;
    }, [allocationsByTransactionId, CREDIT_METHOD_MARKERS]);
 
+   const reusableCustomer = duplicateConflict?.customerIds.length === 1
+      ? collapseEmptyPosCustomerShadows(customers).find(customer => customer.id === duplicateConflict.customerIds[0])
+      : undefined;
+   const useExistingCustomer = (customer: Customer) => {
+      setSelectedCustomerId(customer.id);
+      setDuplicateConflict(null);
+      setIsEditModalOpen(false);
+      onSelect?.(customer);
+   };
+
    const filteredCustomers = useMemo(() => {
       // If we have a remote result and search term matches its RNC, include it or prioritize it?
       // Actually we'll handle remote result separately in the UI
@@ -395,6 +410,8 @@ const CustomerManagement: React.FC<CustomerManagementProps> = ({
          addresses: [],
          defaultNcfType: normalizeCustomerNcfType('B02')
       });
+      customerCreateId.current = null;
+      setDuplicateConflict(null);
       setEditModalTab('GENERAL');
       setIsEditModalOpen(true);
    };
@@ -404,9 +421,12 @@ const CustomerManagement: React.FC<CustomerManagementProps> = ({
       if (!selectedCustomer) return;
       setFormData({
          ...selectedCustomer,
+         taxId: selectedCustomer.taxId ?? selectedCustomer.rnc_cedula ?? selectedCustomer.tax_id,
          addresses: selectedCustomer.addresses || [],
          defaultNcfType: normalizeCustomerNcfType(selectedCustomer.defaultNcfType, selectedCustomer.requiresFiscalInvoice)
       });
+      customerCreateId.current = null;
+      setDuplicateConflict(null);
       setEditModalTab('GENERAL');
       setIsEditModalOpen(true);
    };
@@ -420,6 +440,8 @@ const CustomerManagement: React.FC<CustomerManagementProps> = ({
          addresses: customer.addresses || [],
          defaultNcfType: normalizeCustomerNcfType(customer.defaultNcfType, customer.requiresFiscalInvoice)
       } as Partial<Customer>);
+      customerCreateId.current = null;
+      setDuplicateConflict(null);
       setEditModalTab('GENERAL');
       setIsEditModalOpen(true);
    };
@@ -428,6 +450,7 @@ const CustomerManagement: React.FC<CustomerManagementProps> = ({
       e.preventDefault();
       if (!formData.name || customerSaveInFlight.current) return;
       customerSaveInFlight.current = true;
+      setDuplicateConflict(null);
 
       try {
          const customerPayload = {
@@ -437,22 +460,23 @@ const CustomerManagement: React.FC<CustomerManagementProps> = ({
          };
 
          if (formData.id && customers.some(customer => customer.id === formData.id)) {
-            await onUpdateCustomer({ ...customerPayload } as Customer);
+            await (onEditCustomer || onUpdateCustomer)({ ...customerPayload } as Customer);
          } else {
             const newCustomer: Customer = {
                ...customerPayload as Customer,
-               id: formData.id || createUuid(),
+               id: customerCreateId.current || createUuid(),
                createdAt: new Date().toISOString(),
                totalSpent: 0,
                lastVisit: new Date().toISOString()
             };
-            setFormData(previous => ({ ...previous, id: newCustomer.id }));
+            customerCreateId.current = newCustomer.id;
             await onAddCustomer(newCustomer);
             setSelectedCustomerId(newCustomer.id);
          }
          setIsEditModalOpen(false);
       } catch (error) {
-         alert(error instanceof Error ? error.message : 'No se pudo guardar el cliente.');
+         if (error instanceof CustomerDuplicateError) setDuplicateConflict(error);
+         else alert(error instanceof Error ? error.message : 'No se pudo guardar el cliente.');
       } finally {
          customerSaveInFlight.current = false;
       }
@@ -1694,6 +1718,17 @@ const CustomerManagement: React.FC<CustomerManagementProps> = ({
                      </div>
 
                      <div className="flex-1 overflow-y-auto p-6">
+                        {duplicateConflict && (
+                           <div role="alert" className="mb-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
+                              <p>{duplicateConflict.message}</p>
+                              {reusableCustomer && (
+                                 <button type="button" className="mt-2 font-bold underline"
+                                    onClick={() => useExistingCustomer(reusableCustomer)}>
+                                    Usar cliente existente · {reusableCustomer.name}
+                                 </button>
+                              )}
+                           </div>
+                        )}
                         {editModalTab === 'GENERAL' ? (
                            <form onSubmit={handleSubmit} className="space-y-6">
                               <div className="space-y-4">

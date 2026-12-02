@@ -23,6 +23,10 @@ const openHarness = async (path = ':memory:') => {
   const native = new Database(path);
   let failDocumentWrite = false;
   const bridge = {
+    beginTransaction: async () => { native.exec('BEGIN EXCLUSIVE'); },
+    commitTransaction: async () => { native.exec('COMMIT'); },
+    rollbackTransaction: async () => { native.exec('ROLLBACK'); },
+    isTransactionActive: async () => ({ result: native.inTransaction }),
     execute: async (sql: string) => { native.exec(sql); return {}; },
     query: async (sql: string, values: any[] = []) => ({ values: native.prepare(sql).all(...values) }),
     run: async (sql: string, values: any[] = []) => {
@@ -157,5 +161,34 @@ test('un rango de otra terminal o bloqueado nunca puede consumirse', async () =>
     await adapter.blockMasterNumberRange('range-customer', 'RANGE_BELONGS_TO_ANOTHER_TERMINAL');
     await adapter.upsertMasterNumberRanges([makeRange()]);
     await assert.rejects(create(adapter, 'blocked'), /La terminal agotó el rango asignado/);
+  } finally { native.close(); }
+});
+
+test('SQLite comprueba duplicados de alta y edición dentro de la transacción, antes de numerar o encolar', async () => {
+  const { adapter, native } = await openHarness();
+  try {
+    await adapter.upsertMasterNumberRanges([makeRange()]);
+    const scope = { policy: { rnc: true, cedula: true, phone: false }, companyId: 'A' };
+    const createCustomer = (id: string, taxId: string) => adapter.commitNumberedMasterCreation({
+      entityType: 'CUSTOMER', collectionName: 'customers', document: { id, name: id, taxId },
+      sourceTerminalId: terminalId, customerDuplicateScope: scope,
+    });
+    const results = await Promise.allSettled([createCustomer('a', '1-01-12345-6'), createCustomer('b', '101123456')]);
+    assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+    assert.match(results.find(result => result.status === 'rejected')?.reason?.message, /Ya existe un cliente/);
+    assert.equal((await adapter.getMasterNumberRanges())[0].nextNumber, 1001);
+    assert.equal((await adapter.getCollection('customerMutations')).length, 1);
+    const existing = (await adapter.getCollection<import('../types').Customer>('customers'))[0];
+    const other = { ...existing, id: 'distinct', taxId: '00112345678', name: 'Otro' };
+    await adapter.saveDocument('customers', other);
+    const now = new Date().toISOString();
+    const update = (customer: typeof other) => adapter.commitCustomerEdit({ customer, scope, mutation: {
+      id: 'edit', customerId: customer.id, customer, terminalId, operation: 'UPSERT',
+      createdAt: now, updatedAt: now, syncStatus: 'PENDING',
+    } });
+    await assert.rejects(update({ ...other, taxId: existing.taxId }), /Ya existe un cliente/);
+    assert.equal(await adapter.getDocument('customerMutations', 'edit'), null);
+    await update({ ...other, taxId: '001-1234567-8' });
+    assert.ok(await adapter.getDocument('customerMutations', 'edit'));
   } finally { native.close(); }
 });

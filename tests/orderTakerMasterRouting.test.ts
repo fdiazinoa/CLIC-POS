@@ -352,12 +352,11 @@ test('tentativa B parcial restaura ownership A y permite limpiar A obsoleta', as
 });
 
 test('timeouts de transporte customer/release comienzan después de resolver master', () => {
-  const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
-  const customer = app.slice(app.indexOf('const handleAddCustomer'), app.indexOf('const handleRepairLegacyReceivables'));
-  assert.ok(customer.indexOf("resolveValidatedOperationalApiUrl('/api/customers')") < customer.indexOf('dispatchLegacyLanMutation<any>'));
-  assert.match(customer, /url: customerEndpoint,[\s\S]*?timeoutMs: 5000/);
+  const customer = readFileSync(new URL('../services/sync/CustomerLanTransport.ts', import.meta.url), 'utf8');
+  assert.ok(customer.indexOf('await resolveValidatedOperationalApiUrl(') < customer.indexOf('dispatchLegacyLanMutation<any>'));
+  assert.match(customer, /url: endpoint,[\s\S]*?timeoutMs: 5000/);
   const pos = readFileSync(new URL('../components/POSInterface.tsx', import.meta.url), 'utf8');
-  const closeRelease = pos.slice(pos.indexOf("const releaseEndpoint = await resolveValidatedOperationalApiUrl('/api/mesas/liberar')"), pos.indexOf('await onExitToMap', pos.indexOf("const releaseEndpoint = await resolveValidatedOperationalApiUrl('/api/mesas/liberar')")));
+  const closeRelease = pos.slice(pos.indexOf("const releaseEndpoint = await resolveValidatedOperationalApiUrl('/api/mesas/liberar')"), pos.indexOf('const releaseData', pos.indexOf("const releaseEndpoint = await resolveValidatedOperationalApiUrl('/api/mesas/liberar')")));
   assert.ok(closeRelease.indexOf('resolveValidatedOperationalApiUrl') < closeRelease.indexOf('dispatchLegacyLanMutation<any>'));
   assert.match(closeRelease, /url: releaseEndpoint,[\s\S]*?timeoutMs: 4000/);
   const emptyRelease = pos.slice(pos.indexOf("try { releaseEndpoint = await resolveValidatedOperationalApiUrl('/api/mesas/liberar'); }"), pos.indexOf('const releaseData', pos.indexOf("try { releaseEndpoint = await resolveValidatedOperationalApiUrl('/api/mesas/liberar'); }")));

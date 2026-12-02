@@ -95,3 +95,19 @@ test('an unbound slave fails closed and diagnostics omit credentials even when p
   }
  }finally{f.db.close();}
 });
+
+test('projects a blocked customer code and related sale references without allowing automatic replay', async () => {
+ const f = fixture();
+ try {
+  f.insert('customerMutations', 'customer-event', {
+   terminalId: 'T', syncStatus: 'BLOCKED_FUNCTIONAL', syncBlockedReason: 'CUSTOMER_IDENTITY_CONFLICT',
+   customer: { customer_code: 'CLI-012', name: 'Privado' },
+   relatedPendingSales: [{ id: 'sale', reference: 'FAC-024' }],
+  });
+  const page = await readPendingSyncDocuments(f.adapter, { page: 1, search: 'CLI-012', status: 'BLOCKED' });
+  assert.equal(page.total, 1);
+  assert.match(page.rows[0].reason, /FAC-024.*CUSTOMER_IDENTITY_CONFLICT/);
+  assert.equal(canRetryPendingSyncQueue(page.rows[0]), false);
+  assert.doesNotMatch(JSON.stringify(page), /Privado/);
+ } finally { f.db.close(); }
+});

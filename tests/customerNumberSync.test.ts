@@ -89,3 +89,66 @@ test('range progress requires a successful ACK with the exact customer code', ()
         assert.throws(() => assertCustomerNumberAcknowledgement(response, customer), /CUSTOMER_CODE_ACK_MISMATCH/);
     }
 });
+
+test('customer transport retains rejected events on HTTP 422 and in HTTP 207, and only accepts a matching ACK', async () => {
+    const { ApiSyncAdapter } = await import('../services/sync/ApiSyncAdapter');
+    const { saveSyncProfile, resolveSyncTarget } = await import('../services/sync/SyncProfile');
+    const map = new Map<string, string>();
+    const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+        getItem: (key: string) => map.get(key) ?? null,
+        setItem: (key: string, value: string) => map.set(key, value),
+        removeItem: (key: string) => map.delete(key),
+    } });
+    try {
+        saveSyncProfile({
+            contractedProduct: 'POS_ERP', cloudChannel: 'ERP_ACTIVE', posRuntime: 'MASTER',
+            dataMaster: 'ERP', contractSource: 'ERP_REGISTER', erpReadyForSales: true,
+            erpBaseUrl: 'https://erp.invalid', erpTerminalId: '9ffc6771-7845-4976-afd3-20cebc3cc6e8',
+        } as Parameters<typeof saveSyncProfile>[0]);
+        assert.equal(resolveSyncTarget().kind, 'ERP_ACTIVE');
+        const adapter = new ApiSyncAdapter() as any;
+        adapter.authenticateOperationalTarget = async () => ({
+            baseUrl: 'https://erp.invalid/api/sync', token: 'test', terminalId: 'terminal-uuid', useLocalTarget: false,
+        });
+        adapter.buildOperationalPostBody = (_target: unknown, data: unknown) => data;
+        adapter.buildOperationalHeaders = () => ({});
+        adapter.getLocalDeviceHeaders = () => ({});
+        adapter.resolveCapacitorPlatform = () => 'web';
+        const sent: string[] = [];
+        let status = 422;
+        const failed = { status: 'FAILED', source_customer_id: customer.id,
+            error_code: 'CUSTOMER_IDENTITY_CONFLICT', error_message: 'Correo o documento ya registrado' };
+        let results: Record<string, unknown>[] = [failed];
+        adapter.fetchWithRetry = async (url: string, request: RequestInit) => {
+            assert.equal(url, 'https://erp.invalid/api/sync/customers/upsert');
+            sent.push(String(request.body));
+            return Response.json({ success: status < 400, results }, { status });
+        };
+        const mutation = {
+            id: 'EVENT', customerId: customer.id, operation: 'UPSERT', customer,
+            terminalId: 'terminal-uuid', createdAt: '2026-12-02T12:00Z',
+        };
+        const conflict = { code: 'CUSTOMER_IDENTITY_CONFLICT' };
+        await assert.rejects(adapter.pushCustomerMutation(mutation), conflict);
+        await assert.rejects(adapter.pushCustomerMutation(mutation), conflict);
+        assert.equal(sent[0], sent[1]);
+        const applied = { status: 'APPLIED', event_id: mutation.id, source_customer_id: customer.id,
+            erp_customer_id: 'erp-uuid', customer_code: customer.customer_code };
+        status = 207;
+        results = [failed, { ...applied, source_customer_id: 'unrelated-success' }];
+        await assert.rejects(adapter.pushCustomerMutation(mutation), conflict);
+        results = [{ ...failed, source_customer_id: 'unrelated-failure' }, applied];
+        await assert.doesNotReject(adapter.pushCustomerMutation(mutation));
+        results = [{ ...applied, erp_customer_id: '' }];
+        await assert.rejects(adapter.pushCustomerMutation(mutation), /CUSTOMER_ACK_INVALID/);
+        results = [{ ...applied, customer_code: 'CLI-WRONG' }];
+        await assert.rejects(adapter.pushCustomerMutation(mutation), /CUSTOMER_CODE_ACK_MISMATCH/);
+        results = [{ ...applied, status: 'DUPLICATE' }];
+        await assert.doesNotReject(adapter.pushCustomerMutation(mutation));
+        assert.ok(sent.every(row => row === sent[0]));
+    } finally {
+        if (previousStorage) Object.defineProperty(globalThis, 'localStorage', previousStorage);
+        else Reflect.deleteProperty(globalThis, 'localStorage');
+    }
+});

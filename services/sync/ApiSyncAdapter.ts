@@ -64,7 +64,7 @@ import {
     ERP_SUPPORTED_MASTER_COLLECTIONS,
 } from './ErpMasterSyncContract';
 import { assertOperationalAcknowledgement } from './operationalAcknowledgement';
-import { assertCustomerNumberAcknowledgement, buildCustomerMutationEnvelope } from './customerIdentityContract';
+import { assertCustomerNumberAcknowledgement, assertErpCustomerMutationResult, buildCustomerMutationEnvelope, CUSTOMER_IDENTITY_CONFLICT } from './customerIdentityContract';
 import {
     POS_SYNC_CAPABILITY_VERSIONS,
     VARIANT_PROMOTIONS_CAPABILITY,
@@ -3370,6 +3370,7 @@ export class ApiSyncAdapter {
             operationCorrelationId?: string;
             /** Immutable outbox batch: never aborted by an authority rotation or post-response revision bump. */
             durableOutboxPush?: boolean;
+            validateUnprocessableEntity?: (data: any) => void;
         } = {},
     ): Promise<any> {
         const target = await this.authenticateOperationalTarget(false, 'sales', 'PUSH_OPERATIONS');
@@ -3432,6 +3433,9 @@ export class ApiSyncAdapter {
             }, 2, 500, 'sales', 'PUSH_OPERATIONS', undefined, undefined, operationCorrelationId);
 
             if (!retryResponse.ok) {
+                if (retryResponse.status === 422 && options.validateUnprocessableEntity) {
+                    options.validateUnprocessableEntity(await this.parseErrorPayload(retryResponse));
+                }
                 await this.acknowledgeLegacy401(retryResponse, `postOperationalPayload:${path}:retry-401`);
                 const retryText = await retryResponse.clone().text().catch(() => '');
                 await this.handleDeviceSupersededResponse(retryResponse, retriedTarget.terminalId);
@@ -3455,6 +3459,9 @@ export class ApiSyncAdapter {
         }
 
         if (!response.ok) {
+            if (response.status === 422 && options.validateUnprocessableEntity) {
+                options.validateUnprocessableEntity(await this.parseErrorPayload(response));
+            }
             await this.acknowledgeLegacy401(response, `postOperationalPayload:${path}:401-no-retry`);
             const text = await response.clone().text().catch(() => '');
             await this.handleDeviceSupersededResponse(response, target.terminalId);
@@ -5918,25 +5925,31 @@ export class ApiSyncAdapter {
             const customerId = String(mutation?.customerId || mutation?.customer?.id || '').trim();
             if (!customerId) throw new Error('CUSTOMER_ID_MISSING');
             const mutationId = String(mutation.id);
+            const item = { ...mutation, customerId, operation: mutation.operation || 'UPSERT' };
+            const erpTarget = resolveSyncTarget().kind === 'ERP_ACTIVE';
+            const validate = (data: any) => {
+                this.assertOperationalResponseObject(data);
+                if (erpTarget) {
+                    assertErpCustomerMutationResult(data, item);
+                } else {
+                    assertOperationalAcknowledgement(data, mutationId, 'CUSTOMER');
+                    assertCustomerNumberAcknowledgement(data, mutation.customer);
+                }
+            };
             const acknowledgement = await this.postOperationalPayload('/customers/upsert', {
-                items: [buildCustomerMutationEnvelope({ ...mutation, customerId, operation: mutation.operation || 'UPSERT' })],
+                items: [buildCustomerMutationEnvelope(item)],
             }, {
-                responseValidator: {
-                    reference: `pushCustomerMutation:${mutationId}`,
-                    validate: data => {
-                        this.assertOperationalResponseObject(data);
-                        assertOperationalAcknowledgement(data, mutationId, 'CUSTOMER');
-                        assertCustomerNumberAcknowledgement(data, mutation.customer);
-                    },
-                },
+                responseValidator: { reference: `pushCustomerMutation:${mutationId}`, validate },
+                validateUnprocessableEntity: erpTarget ? data => assertErpCustomerMutationResult(data, item) : undefined,
             });
-            assertOperationalAcknowledgement(acknowledgement, mutationId, 'CUSTOMER');
-            assertCustomerNumberAcknowledgement(acknowledgement, mutation.customer);
+            validate(acknowledgement);
             console.log(`📤 ApiSyncAdapter: Pushed customer mutation ${mutation.id}`);
             return acknowledgement;
         } catch (error) {
-            console.error('❌ ApiSyncAdapter: Error pushing customer mutation:', error);
-            this.isOnline = false;
+            if ((error as { code?: string })?.code !== CUSTOMER_IDENTITY_CONFLICT) {
+                console.error('❌ ApiSyncAdapter: Error pushing customer mutation:', error);
+                this.isOnline = false;
+            }
             throw error;
         }
     }

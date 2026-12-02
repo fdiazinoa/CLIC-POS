@@ -15,8 +15,11 @@ java -cp "$CLIC_POS_KOTLIN_COMPILER_CP" org.jetbrains.kotlin.cli.jvm.K2JVMCompil
   -no-stdlib -no-reflect -classpath "$task_compile_cp" -d "$task_test_dir/classes" \
   "$task_repo_root/native-stubs/android/ClicPOSMasterHttpServer.kt" \
   "$task_repo_root/native-stubs/android/ClicPOSMasterDiscovery.kt" \
-  "$task_repo_root/tests/fixtures/masterSetupDirectoryHarness.kt"
+  "$task_repo_root/tests/fixtures/masterSetupDirectoryHarness.kt" \
+  "$task_repo_root/tests/fixtures/masterCustomerDuplicateHarness.kt"
 
 java -cp "$task_test_dir/classes:$task_compile_cp" \
   com.clicpos.nativeprinter.MasterSetupDirectoryHarnessKt
+java -cp "$task_test_dir/classes:$task_compile_cp" \
+  com.clicpos.nativeprinter.MasterCustomerDuplicateHarnessKt
 printf 'JVM test classes: %s\n' "$task_test_dir/classes"

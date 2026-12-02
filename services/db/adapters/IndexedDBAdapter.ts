@@ -1,8 +1,10 @@
+import { assertCustomerUnique, customerIsInScope } from '../../sync/customerDuplicatePolicy';
 import { ATTENDANCE_COLLECTION, validateAttendanceRecord } from '../../attendance/LocalAttendance';
 import type {
     DatabaseAdapter,
     DurableDocumentMutation,
     MasterNumberRangeRecord,
+    CustomerEditCommitInput,
     NumberedMasterCommitInput,
     NumberedMasterCommitResult,
 } from '../DatabaseAdapter';
@@ -973,6 +975,33 @@ export class IndexedDBAdapter implements DatabaseAdapter {
         });
     }
 
+    async commitCustomerEdit({ customer, mutation, scope }: CustomerEditCommitInput): Promise<void> {
+        if (!this.db || this.storageOnlyMode || !this.hasStore('customerMutations')) {
+            throw new Error('El almacenamiento local no permite editar clientes de forma segura.');
+        }
+        await new Promise<void>((resolve, reject) => {
+            const transaction = this.db!.transaction(['customers', 'customerMutations'], 'readwrite');
+            const customers = transaction.objectStore('customers');
+            const catalog = customers.getAll();
+            let failure: unknown;
+            catalog.onsuccess = () => {
+                try {
+                    if (!catalog.result.some(row => row.id === customer.id && customerIsInScope(row, scope))) {
+                        throw new Error('La ficha del cliente ya no está disponible.');
+                    }
+                    assertCustomerUnique(catalog.result, customer, scope, customer.id);
+                    customers.put(customer);
+                    transaction.objectStore('customerMutations').put(mutation);
+                } catch (error) {
+                    failure = error;
+                    transaction.abort();
+                }
+            };
+            transaction.oncomplete = () => resolve();
+            transaction.onabort = () => reject(failure || transaction.error || new Error('No se pudo guardar el cliente.'));
+        });
+    }
+
     async commitNumberedMasterCreation(input: NumberedMasterCommitInput): Promise<NumberedMasterCommitResult> {
         if (!this.db || this.storageOnlyMode || !this.hasStore('masterNumberRanges') || !this.hasStore(input.collectionName)) {
             throw new Error('La terminal agotó el rango asignado. Conéctala y solicita un nuevo rango.');
@@ -985,10 +1014,16 @@ export class IndexedDBAdapter implements DatabaseAdapter {
             const rangesStore = transaction.objectStore('masterNumberRanges');
             const documentsStore = transaction.objectStore(input.collectionName);
             let result: NumberedMasterCommitResult | null = null;
+            let failure: unknown;
             const existingRequest = documentsStore.get(input.document.id);
             existingRequest.onsuccess = () => {
                 if (existingRequest.result) {
                     const existing = existingRequest.result;
+                    if (input.customerDuplicateScope && !customerIsInScope(existing, input.customerDuplicateScope)) {
+                        failure = new Error('La ficha del cliente ya no está disponible.');
+                        transaction.abort();
+                        return;
+                    }
                     result = {
                         document: existing,
                         range: null,
@@ -997,48 +1032,65 @@ export class IndexedDBAdapter implements DatabaseAdapter {
                     };
                     return;
                 }
-                const request = rangesStore.getAll();
-                request.onsuccess = () => {
-                const ranges = (request.result as MasterNumberRangeRecord[])
-                    .filter(row => row.entityType === input.entityType && row.terminalId === input.sourceTerminalId
-                        && row.status === 'ACTIVE' && row.nextNumber <= row.endNumber)
-                    .sort((a, b) => a.startNumber - b.startNumber || a.id.localeCompare(b.id));
-                const range = ranges[0];
-                if (!range) {
-                    transaction.abort();
+                const allocate = () => {
+                    const request = rangesStore.getAll();
+                    request.onsuccess = () => {
+                        const ranges = (request.result as MasterNumberRangeRecord[])
+                            .filter(row => row.entityType === input.entityType && row.terminalId === input.sourceTerminalId
+                                && row.status === 'ACTIVE' && row.nextNumber <= row.endNumber)
+                            .sort((a, b) => a.startNumber - b.startNumber || a.id.localeCompare(b.id));
+                        const range = ranges[0];
+                        if (!range) {
+                            transaction.abort();
+                            return;
+                        }
+                        const issuedNumber = range.nextNumber;
+                        const document = applyMasterNumberToDocument(
+                            input.entityType,
+                            input.document,
+                            range,
+                            issuedNumber,
+                            input.sourceTerminalId,
+                        );
+                        const updatedRange: MasterNumberRangeRecord = {
+                            ...range,
+                            nextNumber: issuedNumber + 1,
+                            lastIssuedNumber: issuedNumber,
+                            status: issuedNumber + 1 > range.endNumber ? 'EXHAUSTED' : range.status,
+                            progressPending: true,
+                        };
+                        rangesStore.put(updatedRange);
+                        documentsStore.put(document);
+                        if (input.entityType === 'CUSTOMER') {
+                            transaction.objectStore('customerMutations').put({
+                                ...buildNumberedCustomerMutation(document, input.localTerminalId || input.sourceTerminalId, new Date().toISOString()),
+                                lan: input.customerLan,
+                            });
+                        }
+                        result = { document, range: updatedRange, issuedNumber, code: String(document.external_code) };
+                    };
+                };
+                if (input.entityType !== 'CUSTOMER' || !input.customerDuplicateScope) {
+                    allocate();
                     return;
                 }
-                const issuedNumber = range.nextNumber;
-                const document = applyMasterNumberToDocument(
-                    input.entityType,
-                    input.document,
-                    range,
-                    issuedNumber,
-                    input.sourceTerminalId,
-                );
-                const updatedRange: MasterNumberRangeRecord = {
-                    ...range,
-                    nextNumber: issuedNumber + 1,
-                    lastIssuedNumber: issuedNumber,
-                    status: issuedNumber + 1 > range.endNumber ? 'EXHAUSTED' : range.status,
-                    progressPending: true,
+                const catalog = documentsStore.getAll();
+                catalog.onsuccess = () => {
+                    try {
+                        assertCustomerUnique(catalog.result, input.document as unknown as import('../../../types').Customer,
+                            input.customerDuplicateScope!);
+                        allocate();
+                    } catch (error) {
+                        failure = error;
+                        transaction.abort();
+                    }
                 };
-                rangesStore.put(updatedRange);
-                documentsStore.put(document);
-                if (input.entityType === 'CUSTOMER') {
-                    transaction.objectStore('customerMutations').put(buildNumberedCustomerMutation(
-                        document, input.localTerminalId || input.sourceTerminalId, new Date().toISOString(),
-                    ));
-                }
-                result = { document, range: updatedRange, issuedNumber, code: String(document.external_code) };
-                };
-                request.onerror = () => transaction.abort();
             };
             existingRequest.onerror = () => transaction.abort();
             transaction.oncomplete = () => result
                 ? resolve(result)
                 : reject(new Error('La terminal agotó el rango asignado. Conéctala y solicita un nuevo rango.'));
-            transaction.onabort = () => reject(new Error('La terminal agotó el rango asignado. Conéctala y solicita un nuevo rango.'));
+            transaction.onabort = () => reject(failure || transaction.error || new Error('La terminal agotó el rango asignado. Conéctala y solicita un nuevo rango.'));
             transaction.onerror = () => reject(transaction.error || new Error('No se pudo reservar el código de maestro.'));
         });
     }

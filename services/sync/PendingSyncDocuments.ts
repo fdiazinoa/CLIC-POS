@@ -34,12 +34,15 @@ export async function readPendingSyncDocuments(database: Pick<DatabaseAdapter,'e
   const tables = new Set(rowsFromSQL(await execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('documents','sync_outbox_v2','master_number_ranges')")).map(row=>String(row.name)));
   if (!tables.has('documents')) throw new Error('PENDING_DOCUMENTS_SOURCE_UNAVAILABLE');
   const parts = [`SELECT collection_name AS source,${bounded('doc_id')} AS id,
-    ${bounded(`COALESCE(${value('displayId')},${value('sequenceNumber')},${value('code')},${value('documentRef')},${value('reference')},doc_id)`)} AS reference,
+    ${bounded(`COALESCE(${value('displayId')},${value('sequenceNumber')},${value('code')},${value('documentRef')},${value('reference')},${value('customer.customer_code')},doc_id)`)} AS reference,
     ${bounded(`COALESCE(${value('documentType')},${value('type')},collection_name)`)} AS kind,
     ${bounded(`COALESCE(${value('date')},${value('closedAt')},${value('createdAt')},${value('timestamp')})`)} AS date,
     ${bounded(docTerminal)} AS terminal,CAST(COALESCE(${value('total')},${value('totalAmount')}) AS REAL) AS amount,
     ${state} AS status,CAST(COALESCE(${value('syncAttempts')},${value('attemptCount')},0) AS INTEGER) AS attempts,
-    ${bounded(`COALESCE(${value('syncBlockedReason')},${value('syncError')},${value('lastError')},${value('snapshotRefreshError')})`)} AS reason
+    ${bounded(`CASE WHEN collection_name='customerMutations' AND ${value('relatedPendingSales[0].reference')} IS NOT NULL
+      THEN 'Ventas pendientes: ' || (SELECT group_concat(json_extract(related.value,'$.reference'), ', ')
+        FROM json_each(${value('relatedPendingSales')}) AS related) || ' · ' || COALESCE(${value('syncBlockedReason')},'')
+      ELSE COALESCE(${value('syncBlockedReason')},${value('syncError')},${value('lastError')},${value('snapshotRefreshError')}) END`)} AS reason
     FROM documents WHERE collection_name IN (${collections.map(c=>`'${c}'`).join(',')})
     AND COALESCE(${value('_posRecovery.snapshotId')},'')=''
     AND COALESCE(${value('trackingCheckoutId')},'')=''

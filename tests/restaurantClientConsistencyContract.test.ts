@@ -34,18 +34,20 @@ test('la Master permite persistir comensales y clientes creados por una terminal
   assert.match(serverSource, /method == "PUT" && path == "\/api\/customers"/);
   assert.match(serverSource, /private fun handleCustomerUpsert/);
   assert.match(serverSource, /catalogVersions\["customers"\]/);
-  assert.match(serverSource, /\.put\("customers", getSyncCollection\("customers"\)\)/);
+  assert.match(serverSource, /\.put\("customers", (?:restoredCustomerCatalog \?: )?getSyncCollection\("customers"\)\)/);
   assert.match(serverSource, /hasInitializedCatalogs && acknowledgedRevision < restaurantRevision\.get\(\)/);
   const customerMutationSource = appSource.slice(
-    appSource.indexOf('const handleAddCustomer'),
+    appSource.indexOf('const saveCustomerMaster'),
     appSource.indexOf('const handleRepairLegacyReceivables'),
   );
-  assert.match(customerMutationSource, /const customerEndpoint = await resolveValidatedOperationalApiUrl\('\/api\/customers'\)/);
-  assert.match(customerMutationSource, /dispatchLegacyLanMutation<any>\(\{/);
-  assert.match(customerMutationSource, /operation: 'CUSTOMER_UPSERT'/);
-  assert.match(customerMutationSource, /validateResponse:/);
-  assert.doesNotMatch(customerMutationSource, /requestJson<any>\(|fetch\(/);
-  assert.match(appSource, /await queueCustomerMutation\('UPSERT', customer\)/);
+  const transport = readFileSync(new URL('../services/sync/CustomerLanTransport.ts', import.meta.url), 'utf8');
+  assert.match(transport, /resolveValidatedOperationalApiUrl\(phase[\s\S]*'\/api\/customers\/reservations' : '\/api\/customers\/mutations'/);
+  assert.match(transport, /dispatchLegacyLanMutation<any>\(\{/);
+  assert.match(transport, /operation: 'CUSTOMER_UPSERT'/);
+  assert.match(transport, /validateResponse:/);
+  assert.doesNotMatch(transport, /requestJson<any>\(|fetch\(/);
+  assert.match(customerMutationSource, /await writeLanCustomer\('reserve', customer, onlineLan\)/);
+  assert.match(customerMutationSource, /commitCustomerEdit\(\{ customer, scope, mutation \}\)/);
   assert.match(appSource, /backgroundSyncManager\.triggerSync\(\)\.catch\(console\.error\)/);
 });
 

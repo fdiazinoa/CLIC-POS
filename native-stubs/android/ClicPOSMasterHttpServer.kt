@@ -46,6 +46,13 @@ object ClicPOSMasterHttpServer {
     private val syncTokens = ConcurrentHashMap<String, String>()
     private val catalogVersions = ConcurrentHashMap<String, Long>()
     private val productRoutingOverrides = ConcurrentHashMap<String, JSONObject>()
+    private data class CustomerReservation(
+        val customer: JSONObject, val deviceId: String, val expiresAt: Long
+    )
+    private var pendingCustomerMutations = JSONArray()
+    private var customerMutationReceipts = JSONObject()
+    private var restoredCustomerCatalog: JSONArray? = null
+    private val customerReservations = mutableMapOf<String, CustomerReservation>()
     private val tableEditLocks = ConcurrentHashMap<String, JSONObject>()
     @Volatile private var restaurantStateLoaded = false
 
@@ -59,13 +66,15 @@ object ClicPOSMasterHttpServer {
         tables: JSONArray? = null,
         parkedTickets: JSONArray? = null,
         catalogs: JSONObject? = null,
-        acknowledgedRestaurantRevision: Long = 0
+        acknowledgedRestaurantRevision: Long = 0,
+        acknowledgedCustomerMutationRevision: Long = 0
     ): JSONObject {
         appContext = context.applicationContext
         restoreRestaurantSnapshot()
         config?.let { configSnapshot = applyPersistedBindings(JSONObject(it.toString())) }
         users?.let { usersSnapshot = JSONArray(it.toString()) }
         catalogs?.let { updateCatalogSnapshots(it, acknowledgedRestaurantRevision) }
+        acknowledgeCustomerMutations(acknowledgedCustomerMutationRevision)
         updateRestaurantSnapshotFromWebView(
             rooms,
             tables,
@@ -117,11 +126,13 @@ object ClicPOSMasterHttpServer {
         tables: JSONArray? = null,
         parkedTickets: JSONArray? = null,
         catalogs: JSONObject? = null,
-        acknowledgedRestaurantRevision: Long = 0
+        acknowledgedRestaurantRevision: Long = 0,
+        acknowledgedCustomerMutationRevision: Long = 0
     ): JSONObject {
         configSnapshot = applyPersistedBindings(JSONObject(config.toString()))
         users?.let { usersSnapshot = JSONArray(it.toString()) }
         catalogs?.let { updateCatalogSnapshots(it, acknowledgedRestaurantRevision) }
+        acknowledgeCustomerMutations(acknowledgedCustomerMutationRevision)
         updateRestaurantSnapshotFromWebView(
             rooms,
             tables,
@@ -255,8 +266,12 @@ object ClicPOSMasterHttpServer {
                         handleFloorPlanReplace(client, body)
                     method == "PUT" && path.startsWith("/api/tables/") ->
                         handleTableUpdate(client, path, body)
+                    method == "POST" && path == "/api/customers/reservations" ->
+                        handleCustomerUpsert(client, body, headers, reserve = true)
+                    method == "POST" && path == "/api/customers/mutations" ->
+                        handleCustomerUpsert(client, body, headers, requireMutation = true)
                     method == "PUT" && path == "/api/customers" ->
-                        handleCustomerUpsert(client, body)
+                        handleCustomerUpsert(client, body, headers)
                     method == "POST" && path == "/api/mesas/abrir" ->
                         handleOpenTable(client, body)
                     method == "POST" && path == "/api/mesas/unir" ->
@@ -792,6 +807,11 @@ object ClicPOSMasterHttpServer {
         if (hasInitializedCatalogs && acknowledgedRevision < restaurantRevision.get()) return
         val previous = catalogSnapshots
         val next = JSONObject(catalogs.toString())
+        val restored = restoredCustomerCatalog
+        if (restored != null && acknowledgedRevision < restaurantRevision.get()) {
+            next.put("customers", restored)
+        }
+        restoredCustomerCatalog = null
         val keys = next.keys()
         while (keys.hasNext()) {
             val collection = keys.next()
@@ -834,6 +854,9 @@ object ClicPOSMasterHttpServer {
         roomsSnapshot = persisted.optJSONArray("rooms") ?: JSONArray()
         tablesSnapshot = persisted.optJSONArray("tables") ?: JSONArray()
         parkedTicketsSnapshot = persisted.optJSONArray("parkedTickets") ?: JSONArray()
+        pendingCustomerMutations = persisted.optJSONArray("pendingCustomerMutations") ?: JSONArray()
+        customerMutationReceipts = persisted.optJSONObject("customerMutationReceipts") ?: JSONObject()
+        if (pendingCustomerMutations.length() > 0) restoredCustomerCatalog = persisted.optJSONArray("customers")
         val persistedRouting = persisted.optJSONArray("productRoutingUpdates") ?: JSONArray()
         for (index in 0 until persistedRouting.length()) {
             val update = persistedRouting.optJSONObject(index) ?: continue
@@ -843,11 +866,20 @@ object ClicPOSMasterHttpServer {
         restaurantRevision.set(persisted.optLong("revision", 0))
     }
 
+    private fun acknowledgeCustomerMutations(revision: Long) {
+        if (revision <= 0 || pendingCustomerMutations.length() == 0) return
+        pendingCustomerMutations = JSONArray((0 until pendingCustomerMutations.length())
+            .mapNotNull { pendingCustomerMutations.optJSONObject(it) }
+            .filter { it.optLong("revision") > revision })
+    }
+
     private fun persistRestaurantSnapshot() {
         val context = appContext ?: return
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putString(PREFS_RESTAURANT_KEY, buildRestaurantSnapshot().toString())
+            .putString(PREFS_RESTAURANT_KEY, buildRestaurantSnapshot()
+                .put("pendingCustomerMutations", pendingCustomerMutations)
+                .put("customerMutationReceipts", customerMutationReceipts).toString())
             .apply()
     }
 
@@ -1213,7 +1245,7 @@ object ClicPOSMasterHttpServer {
         .put("rooms", JSONArray(roomsSnapshot.toString()))
         .put("tables", buildTablesWithEditLocks())
         .put("parkedTickets", JSONArray(parkedTicketsSnapshot.toString()))
-        .put("customers", getSyncCollection("customers"))
+        .put("customers", restoredCustomerCatalog ?: getSyncCollection("customers"))
         .put("productRoutingUpdates", JSONArray(productRoutingOverrides.values.map { JSONObject(it.toString()) }))
         .put("revision", restaurantRevision.get())
 
@@ -1233,7 +1265,9 @@ object ClicPOSMasterHttpServer {
         .put("revision", restaurantRevision.get())
         .toString()
 
+    @Synchronized
     fun getRestaurantState(): JSONObject = buildRestaurantSnapshot()
+        .put("customerMutations", JSONArray(pendingCustomerMutations.toString()))
 
     /**
      * Lightweight probe for the WebView watchdog. Returning only the revision
@@ -1732,8 +1766,25 @@ object ClicPOSMasterHttpServer {
             .put("revision", restaurantRevision.get())
     }
 
+    private fun customerField(row: JSONObject, vararg names: String): String =
+        names.firstNotNullOfOrNull { row.opt(it) as? String }.orEmpty()
+
+    private fun matchesCustomerScope(candidate: JSONObject, tenantId: String, companyId: String): Boolean {
+        val company = customerField(candidate, "company_id", "companyId")
+        val tenant = customerField(candidate, "tenant_id", "tenantId")
+        return (company.isBlank() || company == companyId) && (tenant.isBlank() || tenant == tenantId)
+    }
+
+    private fun persistCustomerSnapshot(snapshot: JSONObject): Boolean =
+        appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)?.edit()
+            ?.putString(PREFS_RESTAURANT_KEY, snapshot.toString())?.commit() == true
+
     @Synchronized
-    private fun handleCustomerUpsert(socket: Socket, body: String) {
+    private fun handleCustomerUpsert(
+        socket: Socket, body: String, headers: Map<String, String>, reserve: Boolean = false,
+        requireMutation: Boolean = false,
+        persist: (JSONObject) -> Boolean = ::persistCustomerSnapshot
+    ) {
         val payload = runCatching { if (body.isBlank()) JSONObject() else JSONObject(body) }
             .getOrElse {
                 writeResponse(socket, 400, JSONObject()
@@ -1752,7 +1803,93 @@ object ClicPOSMasterHttpServer {
             return
         }
 
-        val currentCustomers = getSyncCollection("customers")
+        val terminalId = payload.optString("terminalId")
+        val deviceId = headers["x-device-id"].orEmpty()
+        val terminals = configSnapshot.optJSONArray("terminals") ?: JSONArray()
+        val terminalConfig = (0 until terminals.length()).firstNotNullOfOrNull { index ->
+            val terminal = terminals.optJSONObject(index) ?: return@firstNotNullOfOrNull null
+            val config = terminal.optJSONObject("config") ?: return@firstNotNullOfOrNull null
+            val binding = config.optJSONObject("erpBinding")
+            val refs = listOf(terminal.optString("id"), config.optString("erpTerminalId"), binding?.optString("terminalId"))
+            config.takeIf { terminalId.isNotBlank() && terminalId in refs && deviceId.isNotBlank()
+                && deviceId in listOf(config.optString("currentDeviceId"), binding?.optString("deviceId")) }
+        }
+        val masterContext = configSnapshot.optJSONObject("masterSetupContext")
+        if ((reserve || requireMutation) && masterContext?.optBoolean("erpEnabled") == true && terminalConfig == null) {
+            writeResponse(socket, 409, JSONObject().put("success", false).put("code", "CUSTOMER_SCOPE_MISMATCH").toString())
+            return
+        }
+        val binding = terminalConfig?.optJSONObject("erpBinding") ?: masterContext
+        val metadata = configSnapshot.optJSONObject("metadata") ?: JSONObject()
+        val mutation = if (requireMutation) payload.optJSONObject("mutation") else null
+        val mutationId = mutation?.optString("id").orEmpty()
+        if (requireMutation && (mutationId.isBlank() || mutation?.optString("customerId") != customerId
+                || mutation.optString("terminalId").isBlank() || mutation.optString("createdAt").isBlank())) {
+            writeResponse(socket, 400, JSONObject().put("success", false).put("code", "CUSTOMER_MUTATION_INVALID").toString())
+            return
+        }
+        val tenantId = firstNonBlank(binding?.optString("tenantId").orEmpty(), customerField(metadata, "tenantId", "tenant_id"))
+        val companyId = firstNonBlank(binding?.optString("companyId").orEmpty(), customerField(metadata, "companyId", "company_id"))
+        if (!matchesCustomerScope(customer, tenantId, companyId)) {
+            writeResponse(socket, 409, JSONObject().put("success", false).put("code", "CUSTOMER_SCOPE_MISMATCH").toString())
+            return
+        }
+        val policy = terminalConfig?.optJSONObject("customer_duplicate_policy")
+            ?: terminalConfig?.let { payload.optJSONObject("customer_duplicate_policy") }
+        fun fiscalKey(row: JSONObject) = customerField(row, "taxId", "rnc_cedula", "tax_id")
+            .replace(Regex("[^A-Za-z0-9]"), "").uppercase()
+        fun phoneKey(row: JSONObject) = customerField(row, "phone").replace(Regex("[^0-9]"), "")
+        val document = fiscalKey(customer)
+        val checkDocument = document.isNotEmpty() && when {
+            document.matches(Regex("[0-9]{9}")) -> policy?.opt("rnc") != false
+            document.matches(Regex("[0-9]{11}")) -> policy?.opt("cedula") != false
+            else -> true
+        }
+        val phone = if (policy?.opt("phone") == true) phoneKey(customer) else ""
+        val editing = payload.optBoolean("editing", false)
+        val sourceId = firstNonBlank(customerField(customer, "source_customer_id", "sourceCustomerId"), customerId)
+        fun matches(candidate: JSONObject): Boolean =
+            candidate.optString("id") != customerId && candidate.opt("isTemporary") != true &&
+                (!editing || firstNonBlank(customerField(candidate, "source_customer_id", "sourceCustomerId"), candidate.optString("id")) != sourceId) &&
+                matchesCustomerScope(candidate, tenantId, companyId) &&
+                ((checkDocument && document == fiscalKey(candidate)) || (phone.isNotEmpty() && phone == phoneKey(candidate)))
+
+        val now = System.currentTimeMillis()
+        customerReservations.values.removeAll { it.expiresAt <= now }
+        val currentCustomers = restoredCustomerCatalog ?: getSyncCollection("customers")
+        val fingerprint = if (mutation == null) "" else java.security.MessageDigest.getInstance("SHA-256")
+            .digest((mutation.toString() + customer.toString()).toByteArray(StandardCharsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        if (mutationId.isNotBlank() && customerMutationReceipts.has(mutationId)) {
+            if (customerMutationReceipts.optString(mutationId) != fingerprint) {
+                writeResponse(socket, 409, JSONObject().put("success", false).put("code", "CUSTOMER_MUTATION_MISMATCH").toString())
+                return
+            }
+            writeResponse(socket, 200, JSONObject().put("success", true).put("customer", customer)
+                .put("customers", currentCustomers).put("revision", restaurantRevision.get()).toString())
+            return
+        }
+        val sameId = (0 until currentCustomers.length()).mapNotNull { currentCustomers.optJSONObject(it) }
+            .firstOrNull { it.optString("id") == customerId }
+        if (sameId != null && !matchesCustomerScope(sameId, tenantId, companyId)) {
+            writeResponse(socket, 409, JSONObject().put("success", false).put("code", "CUSTOMER_SCOPE_MISMATCH").toString())
+            return
+        }
+        val matches = (0 until currentCustomers.length()).mapNotNull { currentCustomers.optJSONObject(it) }
+            .filter { matches(it) }.map { it.optString("id") }.distinct()
+        if (matches.isNotEmpty() || customerReservations.values.any { matches(it.customer) }
+            || customerReservations[customerId]?.let { it.deviceId != deviceId } == true) {
+            writeResponse(socket, 409, JSONObject().put("success", false)
+                .put("code", if (matches.isEmpty()) "CUSTOMER_RESERVED" else "CUSTOMER_DUPLICATE")
+                .put("customerIds", JSONArray(matches)).toString())
+            return
+        }
+        if (reserve) {
+            customerReservations[customerId] = CustomerReservation(customer, deviceId, now + 30_000)
+            writeResponse(socket, 200, JSONObject().put("success", true).put("reserved", true).toString())
+            return
+        }
+
         val nextCustomers = JSONArray()
         var replaced = false
         for (index in 0 until currentCustomers.length()) {
@@ -1768,8 +1905,25 @@ object ClicPOSMasterHttpServer {
 
         val nextCatalogs = JSONObject(catalogSnapshots.toString())
         nextCatalogs.put("customers", nextCustomers)
+        val nextRevision = restaurantRevision.get() + 1
+        val nextPending = JSONArray(pendingCustomerMutations.toString())
+        val nextReceipts = JSONObject(customerMutationReceipts.toString())
+        if (mutation != null) {
+            nextPending.put(JSONObject(mutation.toString()).put("customer", customer)
+                .put("operation", "UPSERT").put("syncStatus", "PENDING").put("revision", nextRevision))
+            nextReceipts.put(mutationId, fingerprint)
+        }
+        val durableSnapshot = buildRestaurantSnapshot().put("customers", nextCustomers).put("revision", nextRevision)
+            .put("pendingCustomerMutations", nextPending).put("customerMutationReceipts", nextReceipts)
+        if (!persist(durableSnapshot)) {
+            writeResponse(socket, 500, JSONObject().put("success", false).put("code", "CUSTOMER_STORAGE_FAILED").toString())
+            return
+        }
         catalogSnapshots = nextCatalogs
-        val now = System.currentTimeMillis()
+        restoredCustomerCatalog = null
+        pendingCustomerMutations = nextPending
+        customerMutationReceipts = nextReceipts
+        customerReservations.remove(customerId)
         catalogVersions["customers"] = maxOf(now, (catalogVersions["customers"] ?: 0) + 1)
         restaurantRevision.incrementAndGet()
         restaurantSnapshotVersion.incrementAndGet()
