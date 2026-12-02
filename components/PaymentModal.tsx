@@ -4,6 +4,7 @@ import {FiscalExpiredCheckoutAction} from './FiscalExpiredCheckoutAction';
 import type {FiscalRetirementRecord, OfflineFiscalPaymentEvidence} from '../services/fiscal/FiscalWorkflowV2Types';
 import { clicConfirm } from '../services/dialog/ClicDialogService';
 import { offlineManualCashEvidence } from '../services/fiscal/OfflineManualCashPayment';
+import { isOrdinaryLocalTender } from '../services/fiscal/LocalOfflinePaymentEvidence';
 import { recordCheckoutDiagnostic } from '../services/CheckoutDiagnostics';
 import { allowsDefaultPaymentMethods } from '../utils/erpPaymentMethods';
 
@@ -77,7 +78,9 @@ import type { ReceiptEmailResult } from '../services/email/receiptEmailService';
 import { requestReceiptEmail } from '../services/email/fiscalReceiptEmailDelivery';
 import { setLargeMasterSyncV3CriticalOperation } from '../services/sync/LargeMasterSyncV3OperationGate';
 
-export type PaymentEffectsFence = (() => void|Promise<void>) & {completedTransaction?: Transaction;recordPaymentEffect?:(paymentId:string,evidence?:OfflineFiscalPaymentEvidence)=>Promise<void>;preparePaymentEffects?:(payments:PaymentEntry[])=>Promise<void>;recoveryPayments?:PaymentEntry[];futureCheckout?:{checkoutId:string;transactionId:string;operationId?:string};tablePart?:{ticketId:string;receiptId:string;operationId:string;planFingerprint:string}};
+export type LocalPaymentConfirmation = (onAccepted: () => void) => Promise<boolean>;
+
+export type PaymentEffectsFence = (() => void|Promise<void>) & {confirmLocalPayment?:(draft: Transaction, confirm: LocalPaymentConfirmation)=>Promise<boolean>;reusesLocalPaymentSnapshot?:boolean;completedTransaction?: Transaction;recordPaymentEffect?:(paymentId:string,evidence?:OfflineFiscalPaymentEvidence)=>Promise<void>;preparePaymentEffects?:(payments:PaymentEntry[])=>Promise<void>;recoveryPayments?:PaymentEntry[];futureCheckout?:{checkoutId:string;transactionId:string;operationId?:string};tablePart?:{ticketId:string;receiptId:string;operationId:string;planFingerprint:string}};
 
 export type ValidateCheckoutTenders = (retained?: PaymentEntry[], confirmReceivedCash?: boolean) => Promise<PaymentEntry[] | null>;
 
@@ -87,7 +90,8 @@ interface PaymentModalProps {
    openingTrace?: PosInteractionTrace | null;
    receiptOnlyInitialTransaction?: Transaction|null;
    retainedPaymentIntent?:{phase:string;payments:PaymentEntry[];receipt?:Transaction}|null;
-   retainedOfflineCash?: PaymentEntry | null;
+   // Older attempts retain one cash tender. New attempts can retain several local tenders.
+   retainedOfflineCash?: PaymentEntry | PaymentEntry[] | null;
    recoverCommittedReceipt?: (paymentIds:string[])=>Promise<Transaction|null>;
    total: number;
    items: CartItem[]; // Added items prop
@@ -95,7 +99,7 @@ interface PaymentModalProps {
    currencySymbol: string;
    config?: BusinessConfig;
    onClose: () => void;
-   onConfirm: (payments: PaymentEntry[], voluntaryTip?: number) => Promise<Transaction | null>;
+   onConfirm: (payments: PaymentEntry[], voluntaryTip?: number, confirmLocalPayment?: (draft: Transaction) => Promise<boolean>) => Promise<Transaction | null>;
    paymentOperationId?: string;
    /** Stable namespace for the payment ids of this checkout attempt (manual payments retry safely). */
    paymentIdNamespace?: string;
@@ -339,7 +343,7 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
    },[retainedPaymentIntent]);
    useEffect(()=>{
       if (!retainedOfflineCash) return;
-      setPayments([retainedOfflineCash]);
+      setPayments(Array.isArray(retainedOfflineCash) ? retainedOfflineCash : [retainedOfflineCash]);
       setInputAmount('');
    },[retainedOfflineCash]);
 
@@ -1067,6 +1071,7 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
    } | null>(null);
 
    const handleAddPayment = async (amountOverride?: number) => {
+      if (retainedOfflineCash) return;
       const rawAmount = amountOverride !== undefined ? amountOverride : parseFloat(inputAmount);
       if (pendingPaymentAdditionRef.current || finalizationSubmissionRef.current || isFinalizing || isProcessingGateway || isSuccessScreen) return;
       const valInSelectedCurrency = roundPaymentAmountByMethod(
@@ -1139,6 +1144,18 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
    const finalizationSubmissionRef=useRef(false);
    const finalizationMountedRef=useRef(true);
    useEffect(()=>{finalizationMountedRef.current=true;return ()=>{finalizationMountedRef.current=false;};},[]);
+   const isLocallyRecordedTender = (payment: PaymentEntry): boolean => {
+      const method = resolvePaymentMethodForEntry(payment);
+      return isOrdinaryLocalTender(payment)
+         && Boolean(method && (!payment.methodId || method.id === payment.methodId)
+            && getMethodRuntimeType(method) === payment.method
+            && !method.integration && !method.definition?.integrationId
+            && method.definition?.integrationMode !== 'INTEGRATED'
+            && !isLoyaltyRedeemMethod(method.type, method.label, method.id));
+   };
+   const localTenderAuthorityRef = useRef(isLocallyRecordedTender);
+   localTenderAuthorityRef.current = isLocallyRecordedTender;
+
    const finalizationContextRef=useRef<any>(null);
    finalizationContextRef.current={payments,items,total,inputAmount,voluntaryTip,customerId:customer?.id,user:currentUser,currency:selectedCurrency,
       activeMethodKey,canFinalize,isCreditActionBlocked,roles:roles||config?.roles,methods:config?.paymentMethods,integrations:config?.integrations};
@@ -1197,9 +1214,17 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
          let validatedTenders: PaymentEntry[] | null = null;
          const validateTenders: ValidateCheckoutTenders = async (retained, confirmReceivedCash) => {
             assertContext();
-            if (confirmReceivedCash && !await clicConfirm('Confirma que ya recibiste el efectivo de este intento. Se recuperará la misma venta.', {
-               title: 'Recuperar cobro en efectivo', confirmLabel: 'Ya recibí el efectivo', cancelLabel: 'Volver',
-            })) return null;
+            if (confirmReceivedCash) {
+               const cashOnly = retained?.every(payment => payment.method === 'CASH');
+               const confirmed = await clicConfirm(cashOnly
+                  ? 'Confirma que ya recibiste el efectivo de este intento. Se recuperará la misma venta.'
+                  : 'Confirma que ya recibiste los pagos de este intento. Se recuperará la misma venta.', {
+                  title: cashOnly ? 'Recuperar cobro en efectivo' : 'Recuperar cobro',
+                  confirmLabel: cashOnly ? 'Ya recibí el efectivo' : 'Ya recibí los pagos',
+                  cancelLabel: 'Volver',
+               });
+               if (!confirmed) return null;
+            }
             assertContext();
             if (!retained && !canFinalize) { alert('Monto insuficiente'); return null; }
             if (!retained && isCreditActionBlocked) {
@@ -1303,7 +1328,13 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
          if (!completed && !validatedTenders && !await validateTenders(releasePaymentFence?.recoveryPayments)) return;
          let paymentsToConfirm = completed?.payments || validatedTenders;
          if (!paymentsToConfirm) throw Error('PAYMENT_CONFIRM_CONTEXT_CHANGED');
-         if (recoveringPayment) setSuccessNotice('Se está recuperando el efectivo del intento anterior. No vuelva a cobrarlo.');
+         if (recoveringPayment) setSuccessNotice('Se está recuperando el pago del intento anterior. No vuelva a cobrarlo.');
+         const localPaymentFence = releasePaymentFence?.confirmLocalPayment;
+         const newLocalPayment = !completed && localPaymentFence
+            && paymentsToConfirm.length > 0 && paymentsToConfirm.every(localTenderAuthorityRef.current);
+         if (recoveringPayment && localPaymentFence && !newLocalPayment) {
+            throw Error('PAYMENT_CONFIRM_CONTEXT_CHANGED');
+         }
          if (!completed) {
          if(workflowPaymentFenceRef.current?.preparePaymentEffects){
             // Freeze the exact intended tenders, including the auto-created entry,
@@ -1331,18 +1362,53 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
             && offlineManualCashEvidence(paymentsToConfirm[0], baseCurrency.code)) {
             paymentsToConfirm = buildPaymentSettlementSummary(paymentsToConfirm, effectiveTotalToPay, baseCurrency.code).payments;
          }
-         setPayments(paymentsToConfirm);
+         // Keep the local tender stable until the validated payment is persisted.
+         if (!newLocalPayment) setPayments(paymentsToConfirm);
          }
 
+         let localConfirmationDeclined = false;
          let slowProcessTimer: number | undefined;
-         try {
+         const clearSlowProcessTimer = () => {
+            if (slowProcessTimer) window.clearTimeout(slowProcessTimer);
+            slowProcessTimer = undefined;
+         };
+         const startSlowProcessTimer = () => {
             slowProcessTimer = window.setTimeout(() => {
                setFinalizeError('El cobro está tardando más de lo esperado, espere unos segundos...');
             }, 15000);
-            // The cashier has confirmed these exact tenders, after each method's normal authorization. Persist possible effect before
-            // construction/commit so retries retain the original checkout, tender IDs and effect date.
-            // This marker never means that the sale or a receipt has already committed.
-            if(!completed&&paymentsToConfirm.length>0){
+         };
+         const localInput = finalizationContextRef.current;
+         const confirmLocalPayment = newLocalPayment ? (draft: Transaction) => localPaymentFence(draft, async onAccepted => {
+            assertContext(releasePaymentFence);
+            const assertLocalConfirmation = () => {
+               const current = finalizationContextRef.current;
+               assertContext(releasePaymentFence);
+               if (current.inputAmount !== localInput.inputAmount || current.activeMethodKey !== localInput.activeMethodKey
+                  || current.user?.id !== localInput.user?.id || !draft.payments.every(localTenderAuthorityRef.current)) {
+                  throw Error('PAYMENT_CONFIRM_CONTEXT_CHANGED');
+               }
+            };
+            assertLocalConfirmation();
+            if (recoveringPayment) {
+               clearSlowProcessTimer();
+               const confirmed = await clicConfirm('Confirma que ya recibiste los pagos de este intento. Se recuperará la misma venta.', {
+                  title: 'Recuperar cobro interrumpido', confirmLabel: 'Ya recibí los pagos', cancelLabel: 'Volver',
+               });
+               localConfirmationDeclined = !confirmed;
+               if (!confirmed) return false;
+               assertLocalConfirmation();
+               startSlowProcessTimer();
+            }
+            // Finalizar Venta is the cashier's confirmation for a new tender.
+            onAccepted();
+            return true;
+         }) : undefined;
+
+         try {
+            startSlowProcessTimer();
+            // The established flow retains its markers before draft construction. The direct local
+            // flow instead records the complete snapshot after draft validation and receipt confirmation.
+            if(!completed&&!confirmLocalPayment&&!releasePaymentFence?.reusesLocalPaymentSnapshot&&paymentsToConfirm.length>0){
                recordCheckoutDiagnostic('CHECKOUT_PAYMENT_EFFECT_START');
                for(const payment of paymentsToConfirm){
                   const evidence = paymentsToConfirm.length === 1 && releasePaymentFence?.futureCheckout && !isRefund
@@ -1353,14 +1419,11 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
                recordCheckoutDiagnostic('CHECKOUT_PAYMENT_EFFECT_DONE');
             }
             recordCheckoutDiagnostic('CHECKOUT_CONFIRMATION_START');
-            const txn = await onConfirm(paymentsToConfirm, completed?.voluntaryTipAmount ?? voluntaryTip);
+            const txn = await onConfirm(paymentsToConfirm, completed?.voluntaryTipAmount ?? voluntaryTip, confirmLocalPayment);
             recordCheckoutDiagnostic('PAYMENT_RESULT', { items: txn?.items, total: txn?.total, transactionId: txn?.id, displayId: txn?.displayId, status: txn ? 'RETURNED' : 'NO_TRANSACTION' });
 
             if (txn) {
-               if (slowProcessTimer) {
-                  window.clearTimeout(slowProcessTimer);
-                  slowProcessTimer = undefined;
-               }
+               clearSlowProcessTimer();
                const finalizedTransaction = txn.payments?.length
                   ? txn
                   : { ...txn, payments: paymentsToConfirm };
@@ -1436,11 +1499,11 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
                      setSuccessNotice(deliveryNotice);
                   })();
                }, 50);
-            } else {
+            } else if (!localConfirmationDeclined) {
                setFinalizeError('No se pudo completar la venta. Revise el motivo indicado e inténtelo de nuevo.');
             }
          } finally {
-            if (slowProcessTimer) window.clearTimeout(slowProcessTimer);
+            clearSlowProcessTimer();
          }
       } catch (error) {
          console.error('❌ Payment finalization failed:', error);
@@ -2000,7 +2063,7 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
                         </div>
                      )}
                   </div>
-                  {retainedOfflineCash&&<p role="status" className="mb-2 text-xs font-semibold text-amber-800">Efectivo pendiente de conciliación. Recupera la venta solo si ya recibiste ese pago. Si quedó sin cobrar, libera el intento desde Diagnóstico fiscal.</p>}
+                  {retainedOfflineCash&&<p role="status" className="mb-2 text-xs font-semibold text-amber-800">Pago pendiente de conciliación. Recupera la venta solo si ya recibiste ese pago. Si quedó sin cobrar, libera el intento desde Diagnóstico fiscal.</p>}
                   {retainedPaymentIntent?.phase==='EFFECT_POSSIBLE'&&<p role="status" className="mb-2 text-xs font-semibold text-amber-800">Intento anterior de efectivo pendiente. No cobre otra vez; confirme la venta sólo si ya recibió ese efectivo.</p>}
                   {isAddingPayment && <p role="status" className="sr-only">Validando pago…</p>}
                   </div>
