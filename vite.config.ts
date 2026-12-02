@@ -64,7 +64,7 @@ export default defineConfig(({ mode }) => {
     },
     esbuild: diagnostic ? { keepNames: true, ...(broadDiagnostics ? { supported: { 'async-await': false } } : {}) } : undefined,
     build: {
-      target: diagnostic ? 'es2020' : 'modules',
+      target: diagnostic ? 'es2020' : mode === 'web' ? 'modules' : 'chrome83',
       sourcemap: diagnostic || webviewProfileQa,
       chunkSizeWarningLimit: 700,
       rollupOptions: {
@@ -77,6 +77,11 @@ export default defineConfig(({ mode }) => {
             if (diagnostic && id.includes('/zone.js/')) return 'pos-diagnostics-zone';
             // Keep the entry's dynamic import helper independent of feature chunks.
             if (id === '\0vite/preload-helper.js') return 'vite-preload';
+            // Keep the conditional polyfills separate from each other and from POS vendors.
+            if (id.includes('/core-js/modules/')) return undefined;
+            if (id.includes('/core-js/internals/')) return 'vendor-core-js';
+            // The UUID fallback is shared by fiscal recovery and the entry.
+            if (id.endsWith('/services/recovery/RecoveryUuid.ts')) return 'recovery-uuid';
             if (id.includes('node_modules')) {
               if (id.includes('/react/') || id.includes('/react-dom/') || id.includes('/scheduler/')) {
                 return 'vendor-react';
