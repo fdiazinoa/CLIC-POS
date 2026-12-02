@@ -4230,6 +4230,9 @@ class SyncManager {
             incomingSnapshot: configSnapshot,
             cachedSnapshot,
             preserveOmittedOperationalScopes: v3Authority,
+            customerDuplicatePolicyAuthoritative: !requestedResolvedScopes
+                || requestedResolvedScopes.includes('terminal')
+                || Object.hasOwn(configSnapshot?.config || {}, 'customer_duplicate_policy'),
             catalogBindingProof: catalogBindingProof && catalogBindingProof.terminalId === context.terminalId
                 && catalogBindingProof.tenantId === context.tenantId && catalogBindingProof.deviceId === context.posDeviceId
                 ? catalogBindingProof : undefined,

@@ -668,6 +668,7 @@ const buildConfigWriteFromSnapshot = async (
     domain: Record<string, unknown>,
     resolved: Record<string, unknown>,
     loyaltyPolicyVersion?: ErpLoyaltyPolicyVersion,
+    customerDuplicatePolicyAuthoritative = false,
 ): Promise<ConfigPushV2CollectionWrite | null> => {
     const localConfig = await db.get('config' as any);
     if (!localConfig || typeof localConfig !== 'object' || Array.isArray(localConfig)) return null;
@@ -680,6 +681,10 @@ const buildConfigWriteFromSnapshot = async (
     };
     // CONFIG_PUSH_V2 publishes loyalty through its own versioned domain.
     delete config.loyalty;
+    delete config.customer_duplicate_policy;
+    if (customerDuplicatePolicyAuthoritative) {
+        config.customer_duplicate_policy = asObject<Record<string, unknown>>(terminal.config).customer_duplicate_policy;
+    }
     const incomingSnapshot = {
         ...domain,
         ...terminal,
@@ -697,6 +702,7 @@ const buildConfigWriteFromSnapshot = async (
         posDeviceId: resolveLocalDeviceId() || undefined,
         incomingSnapshot: incomingSnapshot as any,
         erpLoyaltyPolicyVersion: loyaltyPolicyVersion,
+        customerDuplicatePolicyAuthoritative,
     });
     const delta = buildConfigPushV2Delta(baseline.config, applied.config);
     if (delta === CONFIG_PUSH_V2_UNCHANGED) return null;
@@ -765,7 +771,7 @@ export const buildConfigPushV2DomainWrites = async (
     } else if (scope === 'terminal_config') {
         const resolved = { ...asObject<Record<string, unknown>>(domain.resolved) };
         delete resolved.loyalty;
-        const configWrite = await buildConfigWriteFromSnapshot(domain, resolved);
+        const configWrite = await buildConfigWriteFromSnapshot(domain, resolved, undefined, true);
         if (configWrite) writes.set(configWrite.collection, configWrite.value);
     } else if (scope === 'loyalty') {
         for (const collection of CONFIG_PUSH_V2_DOMAIN_COLLECTIONS.loyalty) {
@@ -1302,7 +1308,7 @@ const processConfigPushV2Event = async (
                 versionHash,
                 domainVersions: {
                     ...(state.domainVersions || {}),
-                    ...Object.fromEntries(scopes.map((scope) => [scope, Number(versions[scope] || 0)])),
+                    ...Object.fromEntries(scopes.map(scope => [scope, Math.max(getConfigPushV2LocalVersion(state, scope), Number(versions[scope] || 0))])),
                 },
                 appliedAt: new Date().toISOString(),
                 inFlight: readConfigPushV2State().inFlight,
@@ -1344,7 +1350,7 @@ const processConfigPushV2Event = async (
             domainVersions: {
                 ...(state.domainVersions || {}),
                 ...Object.fromEntries(scopes.filter(scope => scope !== 'loyalty')
-                    .map(scope => [scope, Number(versions[scope] || 0)])),
+                    .map(scope => [scope, Math.max(getConfigPushV2LocalVersion(state, scope), Number(versions[scope] || 0))])),
             },
             appliedAt: new Date().toISOString(),
             inFlight: readConfigPushV2State().inFlight,
@@ -1597,7 +1603,7 @@ const processConfigPushV2Event = async (
                 domainVersions: supersede ? nextDomainVersions : {
                     ...nextDomainVersions,
                     ...Object.fromEntries(scopes.filter(scope => scope !== 'loyalty')
-                        .map(scope => [scope, Number(versions[scope] || nextDomainVersions[scope] || 0)])),
+                        .map(scope => [scope, Math.max(nextDomainVersions[scope] || 0, Number(versions[scope] || 0))])),
                 },
                 appliedAt: new Date().toISOString(),
                 inFlight: readConfigPushV2State().inFlight,
