@@ -99,7 +99,7 @@ function actualModal(options: {
     isOnline: false, isMaster: true, buildPaymentEntry: () => { events.push('typed cash'); return entered; },
     typedAmountInSelectedCurrency: 150, sumCreditPaymentsBase: () => 0,
     clicConfirm: async (_message: string, dialog: { title: string }) => {
-      events.push(dialog.title === 'Confirmar pago recibido' ? 'confirm validated payment' : 'cash decision');
+      events.push(dialog.title === 'Recuperar cobro interrumpido' ? 'confirm interrupted payment' : 'cash decision');
       return options.cashReceived;
     },
     currencySymbol: 'RD$', localTenderAuthorityRef: { current: isOrdinaryLocalTender },
@@ -177,20 +177,17 @@ test('real modal asks if cash was received and commits only the original normali
   assert.equal(JSON.stringify(recovery.effects), JSON.stringify([[tender.id, { manualCashDop: true, payment: tender }]]));
 });
 
-test('the direct local checkout requests confirmation only after draft validation and never marks a declined tender', async () => {
+test('the direct local checkout uses one action and records payment only after draft validation', async () => {
   for (const method of ['CASH', 'CARD', 'QR', 'OTHER'] as const) {
     const local = { ...enteredCash, method, methodId: method.toLowerCase(), amount: 100, amountOriginal: 100 };
-    const invalid = actualModal({ directLocal: true, cashReceived: true, rejectDraft: true, tender: local });
+    const invalid = actualModal({ directLocal: true, rejectDraft: true, tender: local });
     await invalid.finalize();
     assert.equal(invalid.events.at(-1), 'validate draft');
     assert.deepEqual(invalid.effects, []);
-    const declined = actualModal({ directLocal: true, tender: local });
-    await declined.finalize();
-    assert.equal(declined.events.at(-1), 'confirm validated payment');
-    assert.deepEqual(declined.effects, []);
-    const approved = actualModal({ directLocal: true, cashReceived: true, tender: local });
+    const approved = actualModal({ directLocal: true, tender: local });
     await Promise.all([approved.finalize(), approved.finalize()]);
-    assert.deepEqual(approved.events.slice(-6), ['validate draft', 'stage validated tender', 'confirm validated payment', 'cashier accepted', 'durable confirmation', 'commit']);
+    assert.deepEqual(approved.events.slice(-5), ['validate draft', 'stage validated tender', 'cashier accepted', 'durable confirmation', 'commit']);
+    assert.equal(approved.events.filter(event => event === 'commit').length, 1);
     assert.deepEqual(approved.effects, []);
   }
 });
@@ -205,9 +202,15 @@ test('direct local recovery uses the persisted manual payment without another co
 
 test('a staged local tender resumes with the same validated draft and still asks for receipt confirmation', async () => {
   const manual = { ...enteredCash, method: 'CARD' as const, methodId: 'manual-card', amount: 100, amountOriginal: 100 };
+  const declined = actualModal({ directLocal: true, retained: true, stagedLocal: true, tender: manual });
+  await declined.finalize();
+  assert.equal(declined.events.at(-1), 'confirm interrupted payment');
+  assert.ok(!declined.events.includes('cashier accepted'));
+  assert.ok(!declined.events.includes('commit'));
+
   const staged = actualModal({ directLocal: true, retained: true, stagedLocal: true, cashReceived: true, tender: manual });
   await staged.finalize();
-  assert.deepEqual(staged.events, ['receipt lookup', 'validate settlement', 'reserve', 'validate draft', 'read prepared tender', 'confirm validated payment', 'cashier accepted', 'durable confirmation', 'commit']);
+  assert.deepEqual(staged.events, ['receipt lookup', 'validate settlement', 'reserve', 'validate draft', 'read prepared tender', 'confirm interrupted payment', 'cashier accepted', 'durable confirmation', 'commit']);
   assert.deepEqual(staged.effects, []);
 });
 
