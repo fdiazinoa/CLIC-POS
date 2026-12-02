@@ -1,3 +1,4 @@
+import { CUSTOMER_IDENTITY_CONFLICT } from './customerIdentityContract';
 import { AUDIT_CONTEXT_RETRY_DELAY_MS, isAuditContextBlocked, isAuditContextMissing } from './AuditContextRetry';
 import { reconcileAuthorizationBackups } from '../audit/PosOperationalAudit';
 import { isFormatOwnedDocument } from '../articleFormats/activation';
@@ -310,6 +311,7 @@ class BackgroundSyncManager {
             'z_sequence_series_forbidden',
             'z_sequence_scope_forbidden',
             'z_sequence_event_invalid',
+            'master_number_range_scope_mismatch',
             'operational sync target is not configured',
             'no se pudo resolver el artículo pos',
             'no se pudo resolver el articulo pos',
@@ -503,6 +505,10 @@ class BackgroundSyncManager {
 
             // 2) Customer mutations
             await this.processCollection<any>('customerMutations', async (item) => {
+                if (item.lan && item.customer && syncPolicy.resolve().kind === 'POS_MASTER') {
+                    const { writeLanCustomer } = await import('./CustomerLanTransport');
+                    return writeLanCustomer('commit', item.customer, item.lan, item);
+                }
                 const result = await apiSyncAdapter.pushCustomerMutation(item);
                 if (syncPolicy.resolve().kind === 'ERP_ACTIVE') await markNumberedMasterSynced(item.customer);
                 return result;
@@ -742,10 +748,14 @@ class BackgroundSyncManager {
                 delete (item as any).syncRetryAfter;
                 delete (item as any).syncStartedAt;
                 await db.saveDocument(collectionName as any, item as any);
-                await completeLegacyMutationAfterDurableAck(
-                    mutationResult,
-                    `BackgroundSyncManager:${collectionName}:${item.id}`,
-                );
+                if (collectionName === 'customerMutations' && mutationResult?.completeCustomerLan) {
+                    await mutationResult.completeCustomerLan();
+                } else {
+                    await completeLegacyMutationAfterDurableAck(
+                        mutationResult,
+                        `BackgroundSyncManager:${collectionName}:${item.id}`,
+                    );
+                }
                 if (collectionName === 'transactions') {
                     const transaction = item as any;
                     console.log(
@@ -790,7 +800,8 @@ class BackgroundSyncManager {
                     continue;
                 }
 
-                if (this.isFunctionalSyncError(error)) {
+                const customerIdentityConflict = collectionName === 'customerMutations' && error?.code === CUSTOMER_IDENTITY_CONFLICT;
+                if (customerIdentityConflict || this.isFunctionalSyncError(error)) {
                     console.error(`🚧 BackgroundSyncManager: Functional sync block ${collectionName} item ${item.id}:`, error);
                     item.syncStatus = 'BLOCKED_FUNCTIONAL';
                     item.syncError = error?.message || String(error || 'Functional sync error');
@@ -801,6 +812,17 @@ class BackgroundSyncManager {
                     }
                     delete (item as any).syncRetryAfter;
                     delete (item as any).syncStartedAt;
+                    if (customerIdentityConflict) {
+                        const mutation = item as unknown as import('./CustomerSyncQueue').CustomerMutation;
+                        mutation.syncErrorCode = CUSTOMER_IDENTITY_CONFLICT;
+                        const sales = await db.get('transactions').catch(() => null) as import('../../types').Transaction[] | null;
+                        const customerIds = new Set([mutation.customerId,
+                            mutation.customer?.source_customer_id, mutation.customer?.sourceCustomerId].filter(Boolean));
+                        mutation.relatedPendingSales = (Array.isArray(sales) ? sales : [])
+                            .filter(sale => sale.customerId && customerIds.has(sale.customerId)
+                                && ['PENDING', 'SYNCING', 'RETRY_WAIT', 'ERROR', 'BLOCKED_FUNCTIONAL'].includes(sale.syncStatus || 'PENDING'))
+                            .map(sale => ({ id: sale.id, reference: sale.displayId || sale.id }));
+                    }
                     await db.saveDocument(collectionName as any, item as any);
                     continue;
                 }
@@ -996,6 +1018,8 @@ class BackgroundSyncManager {
                 for (const item of data) {
                     if (!this.shouldSyncItem(colName, item)) continue;
                     if (item?.syncStatus !== 'BLOCKED_FUNCTIONAL' && item?.syncStatus !== 'ERROR') continue;
+                    if (colName === 'customerMutations' && (item.syncErrorCode === CUSTOMER_IDENTITY_CONFLICT
+                        || String(item.syncError || '').includes(CUSTOMER_IDENTITY_CONFLICT))) continue;
 
                     item.syncStatus = 'PENDING';
                     item.syncError = undefined;

@@ -1263,3 +1263,28 @@ test('CONFIG_PUSH_V2 rejected fiscal/catalog commit cannot acknowledge or activa
         assert.equal(lifecycle.getConfigPushV2Diagnostics().versionHash, 'old');
     } finally { (dbAdapter as any).saveDocumentsAtomically = original; }
 });
+
+test('terminal_config instala la política referenciada y conserva la versión ante un push antiguo', async () => {
+    const { localTerminalId } = resetHarness();
+    const run = (id: string, version: number, policy?: Record<string, unknown>) => runEvent({
+        id, scopes: ['terminal_config'], versions: { terminal_config: version }, domains: {
+            terminal_config: {
+                config: { customer_duplicate_policy: { rnc: false } },
+                terminal: { terminal_id: terminalId, config: {
+                    ...(policy === undefined ? {} : { customer_duplicate_policy: policy }),
+                } },
+            },
+        },
+    });
+    const stored = () => (collections.get('config') as any).terminals
+        .find((terminal: any) => terminal.id === localTerminalId).config.customer_duplicate_policy;
+    const current = await run('customer-policy-9', 9, { rnc: 'false', cedula: false, phone: true });
+    assert.match(current.snapshotUrls[0], /snapshot-customer-policy-9/);
+    assert.equal(current.acks[0].status, 'APPLIED');
+    assert.deepEqual(stored(), { rnc: true, cedula: false, phone: true });
+    await run('customer-policy-8', 8, { rnc: false, phone: false });
+    assert.deepEqual(stored(), { rnc: true, cedula: false, phone: true });
+    assert.equal(lifecycle.getConfigPushV2Diagnostics().domainVersions.terminal_config, 9);
+    await run('customer-policy-10', 10);
+    assert.deepEqual(stored(), { rnc: true, cedula: true, phone: false });
+});

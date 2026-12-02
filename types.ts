@@ -651,6 +651,7 @@ export interface NCFConfig {
 }
 
 export interface TerminalConfig {
+  customer_duplicate_policy?: import('./services/sync/customerDuplicatePolicy').CustomerDuplicatePolicy;
   msellerRealtimePrintEnabled?: boolean;
   articleFormatCapabilities?: { article_formats?: number; article_formats_return_context?: number };
   currentDeviceId?: string;
@@ -1405,6 +1406,12 @@ export interface CustomerAddress {
 
 export interface Customer {
   id: string;
+  company_id?: string;
+  companyId?: string;
+  tenant_id?: string;
+  tenantId?: string;
+  rnc_cedula?: string;
+  tax_id?: string;
   customer_code?: string;
   customerCode?: string;
   external_code?: string;

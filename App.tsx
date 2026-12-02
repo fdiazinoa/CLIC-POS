@@ -164,6 +164,9 @@ import { syncTriggerCoordinator, type SyncTriggerReason } from './services/sync/
 import { queueCustomerMutation } from './services/sync/CustomerSyncQueue';
 import { selectCustomersCreatedByClients } from './services/sync/masterCustomerReconciliation';
 import { withCustomerNumberSnapshot } from './services/sync/customerIdentityContract';
+import { assertCustomerUnique, normalizeCustomerDuplicatePolicy } from './services/sync/customerDuplicatePolicy';
+import { buildCustomerMutation, type CustomerMutation } from './services/sync/CustomerSyncQueue';
+import { writeLanCustomer } from './services/sync/CustomerLanTransport';
 import { createNumberedMaster } from './services/sync/MasterNumberRangeService';
 import {
   queuePosUserRosterChanges,
@@ -4850,6 +4853,7 @@ const AppContent: React.FC = () => {
         users,
         catalogs,
         restaurantRevision: masterRestaurantRevisionRef.current,
+        customerMutationRevision: lastAppliedMasterRestaurantRevisionRef.current,
         ...(includeOperationalSnapshot ? {
           rooms: masterOperationalSnapshotRef.current.rooms,
           tables: masterOperationalSnapshotRef.current.tables,
@@ -5035,8 +5039,12 @@ const AppContent: React.FC = () => {
         const reconciledTables = reconcileTablesWithParkedTickets(selectedTables, nextParkedTickets);
         const nextCustomers = Array.isArray(state?.customers) ? state.customers : customers;
         const persistedCustomers = await db.get('customers') as Customer[] | null;
+        const lanCustomerMutations: CustomerMutation[] = Array.isArray(state?.customerMutations)
+          ? state.customerMutations.filter((item: CustomerMutation) =>
+            item.id && item.operation === 'UPSERT' && item.customer?.id === item.customerId) : [];
+        const handedOffCustomerIds = new Set(lanCustomerMutations.map(item => item.customerId));
         const customersCreatedByClients = selectCustomersCreatedByClients(
-          nextCustomers,
+          nextCustomers.filter((customer: Customer) => !handedOffCustomerIds.has(customer.id)),
           customers,
           Array.isArray(persistedCustomers) ? persistedCustomers : [],
         );
@@ -5102,7 +5110,21 @@ const AppContent: React.FC = () => {
               db.save('rooms', snapshot.rooms),
               db.save('tables', snapshot.tables),
               db.save('parkedTickets', snapshot.parkedTickets),
-              db.save('customers', snapshot.customers),
+              (async () => {
+                if (!lanCustomerMutations.length) {
+                  await db.save('customers', snapshot.customers);
+                  return;
+                }
+                if (!dbAdapter.saveDocumentsAtomically) throw new Error('CUSTOMER_LAN_HANDOFF_STORAGE_REQUIRED');
+                const newMutations = [];
+                for (const mutation of lanCustomerMutations) {
+                  if (!await dbAdapter.getDocument('customerMutations', mutation.id)) newMutations.push(mutation);
+                }
+                await dbAdapter.saveDocumentsAtomically([
+                  ...snapshot.customers.map(document => ({ collectionName: 'customers', document })),
+                  ...newMutations.map(document => ({ collectionName: 'customerMutations', document })),
+                ], false, ['customers']);
+              })(),
               ...(snapshot.productsChanged ? [db.save('products', snapshot.products)] : []),
             ]).then(() => undefined)),
         });
@@ -5112,6 +5134,7 @@ const AppContent: React.FC = () => {
         );
         if (!applyResult.applied) return;
         lastAppliedMasterRestaurantRevisionRef.current = applyResult.appliedRevision;
+        if (lanCustomerMutations.length) backgroundSyncManager.triggerSync().catch(console.error);
         customersCreatedByClients.forEach((customer: Customer) => {
           queueCustomerMutation('UPSERT', customer).then(() => backgroundSyncManager.triggerSync()).catch(error => {
             console.warn('[MASTER_LAN] No se pudo colocar cliente nuevo en la cola ERP:', error);
@@ -10831,51 +10854,69 @@ const AppContent: React.FC = () => {
     }
   };
 
-  const handleAddCustomer = async (customer: Customer) => {
-    const numberedCustomer = await createNumberedMaster('CUSTOMER', 'customers', customer);
-    customer = numberedCustomer;
-    const mergeCustomer = (source: Customer[]) => [
-      ...source.filter(existing => String(existing.id) !== String(customer.id)),
-      customer,
-    ];
-    const localCustomers = mergeCustomer(customers);
-    setCustomers(localCustomers);
-    await db.save('customers', localCustomers);
+  const saveCustomerMaster = async (customer: Customer, editing: boolean) => {
+    const localTerminalId = permissionService.getTerminalId() || localStorage.getItem('active_terminal_id') || '';
+    const persisted = await db.get('config') as unknown as BusinessConfig;
+    const terminal = persisted?.terminals?.find(t => t.id === localTerminalId
+      || t.config?.erpBinding?.terminalId === localTerminalId || t.config?.erpTerminalId === localTerminalId);
+    const binding = terminal?.config?.erpBinding;
+    const scope = {
+      policy: normalizeCustomerDuplicatePolicy(terminal?.config?.customer_duplicate_policy),
+      companyId: binding?.companyId || persisted?.metadata?.companyId || persisted?.metadata?.company_id,
+      tenantId: binding?.tenantId || persisted?.metadata?.tenantId || persisted?.metadata?.tenant_id,
+    };
+    customer = {
+      ...customer,
+      ...(scope.companyId ? { company_id: scope.companyId } : {}),
+      ...(scope.tenantId ? { tenant_id: scope.tenantId } : {}),
+    };
 
-    if (isClientTerminalMode()) {
-      const customerEndpoint = await resolveValidatedOperationalApiUrl('/api/customers');
-      const response = await dispatchLegacyLanMutation<any>({
-          url: customerEndpoint,
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ customer }),
-          timeoutMs: 5000,
-          operation: 'CUSTOMER_UPSERT',
-          validateResponse: data => {
-            validateLegacySuccessResponse(data);
-            if (!Array.isArray(data.customers)) throw new Error('CUSTOMERS_ACK_REQUIRED');
-          },
-        });
-        const result = response.data;
-        if (!response.response.ok || result?.success === false) {
-          throw new Error(result?.message || `Master respondió HTTP ${response.response.status}`);
-        }
-        const sharedCustomers = Array.isArray(result?.customers) ? result.customers : localCustomers;
-        setCustomers(sharedCustomers);
-        await db.save('customers', sharedCustomers);
-        await response.completeAfterDurableCommit(`App:customer:${customer.id}`, () =>
-          persistLegacyLanMutationCompletion(response.correlationId, `App:customer:${customer.id}`, response.response.status)
-        );
-        const revision = Number(result?.revision || 0);
-        if (Number.isFinite(revision) && revision > masterRestaurantRevisionRef.current) {
-          masterRestaurantRevisionRef.current = revision;
-        }
-      return;
+    const client = isClientTerminalMode();
+    const lan = client ? {
+      terminalId: binding?.terminalId || terminal?.config?.erpTerminalId || localTerminalId,
+      deviceId: deviceId || '',
+      policy: scope.policy,
+      editing,
+    } : undefined;
+    const onlineLan = lan && navigator.onLine && clientMasterTablesStatus !== 'OFFLINE' ? lan : undefined;
+    if (onlineLan) {
+      const localCatalog = await dbAdapter.getCollection<Customer>('customers');
+      assertCustomerUnique(Array.isArray(localCatalog) ? localCatalog : [], customer, scope, customer.id);
+      await writeLanCustomer('reserve', customer, onlineLan);
     }
 
-    if (!customer.master_number_range_id) await queueCustomerMutation('UPSERT', customer);
+    if (localTerminalId !== (permissionService.getTerminalId() || localStorage.getItem('active_terminal_id') || '')) {
+      throw new Error('La terminal cambió. Vuelva a abrir la ficha para guardarla.');
+    }
+    let mutation: CustomerMutation | null = null;
+    if (editing) {
+      if (!dbAdapter.commitCustomerEdit) throw new Error('El almacenamiento local no permite editar clientes de forma segura.');
+      mutation = { ...buildCustomerMutation('UPSERT', customer), lan };
+      await dbAdapter.commitCustomerEdit({ customer, scope, mutation });
+    } else {
+      customer = await createNumberedMaster('CUSTOMER', 'customers', customer, localTerminalId, scope, lan);
+      if (onlineLan) mutation = await dbAdapter.getDocument<CustomerMutation>('customerMutations', `master-number-customer-${customer.id}`);
+    }
+    setCustomers(previous => previous.some(row => row.id === customer.id)
+      ? previous.map(row => row.id === customer.id ? customer : row)
+      : [...previous, customer]);
+
+    if (onlineLan && mutation && mutation.syncStatus !== 'SYNCED_MASTER') {
+      // A lost LAN response leaves the original mutation available for the queue.
+      try {
+        const receipt = await writeLanCustomer('commit', customer, onlineLan, mutation);
+        await dbAdapter.saveDocument('customerMutations', { ...mutation, syncStatus: 'SYNCED_MASTER' });
+        await receipt?.completeCustomerLan();
+      } catch (error) {
+        backgroundSyncManager.triggerSync().catch(console.error);
+        throw error;
+      }
+    }
     backgroundSyncManager.triggerSync().catch(console.error);
   };
+
+  const handleAddCustomer = (customer: Customer) => saveCustomerMaster(customer, false);
+  const handleEditCustomer = (customer: Customer) => saveCustomerMaster(customer, true);
 
   const handleRepairLegacyReceivables = useCallback(async (): Promise<ReceivableRepairSummary> => {
     const now = new Date().toISOString();
@@ -14801,6 +14842,7 @@ const AppContent: React.FC = () => {
             onUpdateWarehouses={async (w) => { setWarehouses(w); await db.save('warehouses', w); }}
             onUpdateCustomers={async (c) => { setCustomers(c); await db.save('customers', c); }}
             onAddCustomer={handleAddCustomer}
+            onEditCustomer={handleEditCustomer}
             onRepairLegacyReceivables={handleRepairLegacyReceivables}
             onAdjustStock={async (adjustments) => {
               const pairedTerminal = (config.terminals || []).find(t => t.config?.currentDeviceId === deviceId);
@@ -14880,6 +14922,7 @@ const AppContent: React.FC = () => {
             onUpdateWarehouses={async (w) => { setWarehouses(w); await db.save('warehouses', w); }}
             onUpdateCustomers={async (c) => { setCustomers(c); await db.save('customers', c); }}
             onAddCustomer={handleAddCustomer}
+            onEditCustomer={handleEditCustomer}
             collections={collections}
             onUpdateCollections={setCollections}
             onRepairLegacyReceivables={handleRepairLegacyReceivables}
@@ -14939,6 +14982,7 @@ const AppContent: React.FC = () => {
             currentUser={currentUser!}
             terminalId={(config.terminals || []).find(t => t.config?.currentDeviceId === deviceId)?.id || 'T1'}
             onAddCustomer={handleAddCustomer}
+            onEditCustomer={handleEditCustomer}
             onUpdateCustomer={async (c) => {
               const updated = customers.map(cust => cust.id === c.id ? c : cust);
               setCustomers(updated);

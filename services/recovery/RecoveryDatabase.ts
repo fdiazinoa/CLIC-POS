@@ -196,6 +196,7 @@ export function recoveryDatabase(
           "deleteDocument",
           "saveDocumentsAtomically",
           "commitNumberedMasterCreation",
+          "commitCustomerEdit",
         ].includes(String(key)) &&
         typeof (target as any)[key] === "function"
       )

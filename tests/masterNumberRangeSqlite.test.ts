@@ -23,6 +23,10 @@ const openHarness = async (path = ':memory:') => {
   const native = new Database(path);
   let failDocumentWrite = false;
   const bridge = {
+    beginTransaction: async () => { native.exec('BEGIN EXCLUSIVE'); },
+    commitTransaction: async () => { native.exec('COMMIT'); },
+    rollbackTransaction: async () => { native.exec('ROLLBACK'); },
+    isTransactionActive: async () => ({ result: native.inTransaction }),
     execute: async (sql: string) => { native.exec(sql); return {}; },
     query: async (sql: string, values: any[] = []) => ({ values: native.prepare(sql).all(...values) }),
     run: async (sql: string, values: any[] = []) => {
@@ -158,4 +162,78 @@ test('un rango de otra terminal o bloqueado nunca puede consumirse', async () =>
     await adapter.upsertMasterNumberRanges([makeRange()]);
     await assert.rejects(create(adapter, 'blocked'), /La terminal agotó el rango asignado/);
   } finally { native.close(); }
+});
+
+test('SQLite comprueba duplicados de alta y edición dentro de la transacción, antes de numerar o encolar', async () => {
+  const { adapter, native } = await openHarness();
+  try {
+    await adapter.upsertMasterNumberRanges([makeRange()]);
+    const scope = { policy: { rnc: true, cedula: true, phone: false }, companyId: 'A' };
+    const createCustomer = (id: string, taxId: string) => adapter.commitNumberedMasterCreation({
+      entityType: 'CUSTOMER', collectionName: 'customers', document: { id, name: id, taxId },
+      sourceTerminalId: terminalId, customerDuplicateScope: scope,
+    });
+    const results = await Promise.allSettled([createCustomer('a', '1-01-12345-6'), createCustomer('b', '101123456')]);
+    assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+    assert.match(results.find(result => result.status === 'rejected')?.reason?.message, /Ya existe un cliente/);
+    assert.equal((await adapter.getMasterNumberRanges())[0].nextNumber, 1001);
+    assert.equal((await adapter.getCollection('customerMutations')).length, 1);
+    const existing = (await adapter.getCollection<import('../types').Customer>('customers'))[0];
+    const other = { ...existing, id: 'distinct', taxId: '00112345678', name: 'Otro' };
+    await adapter.saveDocument('customers', other);
+    const now = new Date().toISOString();
+    const update = (customer: typeof other) => adapter.commitCustomerEdit({ customer, scope, mutation: {
+      id: 'edit', customerId: customer.id, customer, terminalId, operation: 'UPSERT',
+      createdAt: now, updatedAt: now, syncStatus: 'PENDING',
+    } });
+    await assert.rejects(update({ ...other, taxId: existing.taxId }), /Ya existe un cliente/);
+    assert.equal(await adapter.getDocument('customerMutations', 'edit'), null);
+    await update({ ...other, taxId: '001-1234567-8' });
+    assert.ok(await adapter.getDocument('customerMutations', 'edit'));
+  } finally { native.close(); }
+});
+
+test('dos cajas desconectadas conservan sus códigos cuando ERP rechaza un documento repetido al reconectar', async () => {
+  const { assertErpCustomerMutationResult, buildCustomerMutationEnvelope } = await import('../services/sync/customerIdentityContract');
+  const first = await openHarness();
+  const second = await openHarness();
+  try {
+    const secondTerminal = '2bd07ed1-e5c8-44b5-bd28-872a2d834a64';
+    await first.adapter.upsertMasterNumberRanges([makeRange()]);
+    await second.adapter.upsertMasterNumberRanges([{
+      ...makeRange({ id: 'range-second', start_number: 2000, next_number: 2000, end_number: 2099, last_issued_number: 1999 }),
+      terminalId: secondTerminal,
+    }]);
+    const policy = { rnc: true, cedula: true, phone: false };
+    const add = (adapter: CapacitorSQLiteAdapter, id: string, sourceTerminalId: string, taxId: string) =>
+      adapter.commitNumberedMasterCreation({
+        entityType: 'CUSTOMER', collectionName: 'customers', document: { id, name: id, taxId },
+        sourceTerminalId, customerDuplicateScope: { policy, companyId: 'same-company' },
+      });
+    const [a, b] = await Promise.all([
+      add(first.adapter, 'offline-first', terminalId, '101123456'),
+      add(second.adapter, 'offline-second', secondTerminal, '1-01-12345-6'),
+    ]);
+    assert.notEqual(a.code, b.code);
+    const [m1] = await first.adapter.getCollection('customerMutations');
+    const [m2] = await second.adapter.getCollection('customerMutations');
+    const remoteAccepted = { results: [{
+      status: 'APPLIED', source_customer_id: a.document.id, erp_customer_id: 'erp-first', customer_code: a.code,
+    }] };
+    const remoteRejected = { results: [{
+      status: 'FAILED', source_customer_id: b.document.id, error_code: 'CUSTOMER_IDENTITY_CONFLICT',
+      error_message: 'El documento ya existe en esta empresa',
+    }] };
+    assert.doesNotThrow(() => assertErpCustomerMutationResult(remoteAccepted, m1));
+    const sent = buildCustomerMutationEnvelope(m2);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.throws(() => assertErpCustomerMutationResult(remoteRejected, m2), { code: 'CUSTOMER_IDENTITY_CONFLICT' });
+      assert.deepEqual(buildCustomerMutationEnvelope(m2), sent);
+    }
+    assert.equal((await second.adapter.getDocument<any>('customers', b.document.id))?.customer_code, b.code);
+    assert.equal((await second.adapter.getMasterNumberRanges())[0].nextNumber, 2001);
+  } finally {
+    first.native.close();
+    second.native.close();
+  }
 });

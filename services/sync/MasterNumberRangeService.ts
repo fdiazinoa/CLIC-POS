@@ -1,3 +1,4 @@
+import { customerIsInScope, type CustomerDuplicateScope } from './customerDuplicatePolicy';
 import { dbAdapter } from '../db';
 import type { MasterNumberRangeEntityType, MasterNumberRangeRecord } from '../db/DatabaseAdapter';
 import { apiSyncAdapter } from './ApiSyncAdapter';
@@ -49,11 +50,18 @@ export const createNumberedMaster = async <T extends { id: string; [key: string]
     collectionName: 'customers' | 'suppliers' | 'products',
     document: T,
     terminalId = permissionService.getTerminalId(),
+    customerDuplicateScope?: CustomerDuplicateScope,
+    customerLan?: import('./CustomerLanTransport').CustomerLanContext,
 ): Promise<T> => {
     // A retry of the same UUID returns the already committed master. User-entered
     // fields cannot bypass allocation for a genuinely new record.
     const existing = await dbAdapter.getDocument<T>(collectionName, document.id);
-    if (existing) return existing;
+    if (existing) {
+        if (customerDuplicateScope && !customerIsInScope(existing as unknown as import('../../types').Customer, customerDuplicateScope)) {
+            throw new Error('La ficha del cliente ya no está disponible.');
+        }
+        return existing;
+    }
     const context = await resolveProgressContext(terminalId);
     if (!context.terminalId || !dbAdapter.commitNumberedMasterCreation) {
         throw new Error(MASTER_NUMBER_RANGE_EXHAUSTED_MESSAGE);
@@ -64,6 +72,8 @@ export const createNumberedMaster = async <T extends { id: string; [key: string]
         document,
         sourceTerminalId: context.terminalId,
         localTerminalId: terminalId || context.terminalId,
+        customerDuplicateScope,
+        customerLan,
     });
     notifyUpdated();
     return result.document as T;

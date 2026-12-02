@@ -1,5 +1,6 @@
 import type { ErpLoyaltyPolicyVersion } from '../types';
 import { normalizeCategoryOption } from './categoryOptions';
+import { normalizeCustomerDuplicatePolicy } from '../services/sync/customerDuplicatePolicy';
 import { mergeTerminalPosOptions } from './terminalPosOptions';
 import {
   BusinessConfig,
@@ -1861,6 +1862,7 @@ export interface ApplyTerminalConfigSnapshotOptions {
   incomingSnapshot?: TerminalConfigSnapshot | null;
   cachedSnapshot?: TerminalConfigSnapshot | null;
   preserveOmittedOperationalScopes?: boolean;
+  customerDuplicatePolicyAuthoritative?: boolean;
   erpLoyaltyPolicyVersion?: ErpLoyaltyPolicyVersion;
   catalogBindingProof?: { terminalId: string; tenantId: string; companyId: string; deviceId: string };
 }
@@ -2979,6 +2981,12 @@ export const applyTerminalConfigSnapshot = (
     if (preferences.security[key] !== undefined) (nextTerminalConfig.security as any)[key] = preferences.security[key];
     else delete (nextTerminalConfig.security as any)[key];
   }
+  const previousPolicyTerminal = existingTerminal?.erpBinding?.terminalId || existingTerminal?.erpTerminalId || terminalId;
+  nextTerminalConfig.customer_duplicate_policy = normalizeCustomerDuplicatePolicy(
+    incoming && options.customerDuplicatePolicyAuthoritative !== false
+      ? incomingFallbackConfig.customer_duplicate_policy
+      : previousPolicyTerminal === terminalTerminalId ? existingTerminal?.customer_duplicate_policy : undefined,
+  );
   nextTerminalConfig.ux = preferences.ux as TerminalConfig['ux'];
   if (preferences.startWithAgenda !== undefined) nextTerminalConfig.startWithAgenda = preferences.startWithAgenda;
 

@@ -43,7 +43,10 @@ export const buildCustomerMutationEnvelope = (mutation: {
     customer: mutation.customer && {
         ...mutation.customer,
         ...customerNumberIdentity(mutation.customer),
-        tax_id: mutation.customer.taxId,
+        tax_id: mutation.customer.taxId ?? mutation.customer.tax_id,
+        ...(mutation.customer.rnc_cedula === undefined ? {} : {
+            rnc_cedula: mutation.customer.taxId ?? mutation.customer.rnc_cedula,
+        }),
         credit_limit: mutation.customer.creditLimit,
         credit_days: mutation.customer.creditDays,
     },
@@ -64,3 +67,40 @@ export const assertCustomerNumberAcknowledgement = (response: { results?: Record
         throw new Error('CUSTOMER_CODE_ACK_MISMATCH: ERP no confirmó el consecutivo asignado por el POS.');
     }
 };
+
+export const CUSTOMER_IDENTITY_CONFLICT = 'CUSTOMER_IDENTITY_CONFLICT';
+
+interface CustomerMutationResult {
+    source_customer_id?: unknown;
+    event_id?: unknown;
+    status?: unknown;
+    erp_customer_id?: unknown;
+    error_code?: unknown;
+    error_message?: unknown;
+    customer_code?: unknown;
+}
+
+/** ERP reports application per item, including HTTP 207 and HTTP 422. */
+export function assertErpCustomerMutationResult(
+    payload: { results?: CustomerMutationResult[] },
+    mutation: Parameters<typeof buildCustomerMutationEnvelope>[0],
+): void {
+    const envelope = buildCustomerMutationEnvelope(mutation);
+    const matches = (Array.isArray(payload?.results) ? payload.results : []).filter(row =>
+        row?.source_customer_id === envelope.source_customer_id
+        && (row.event_id == null || row.event_id === envelope.event_id));
+    const result = matches.length === 1 ? matches[0] : undefined;
+    if (result?.status === 'FAILED' && result.error_code === CUSTOMER_IDENTITY_CONFLICT) {
+        const message = firstText(result.error_message) || 'El ERP rechazó la identidad del cliente.';
+        throw Object.assign(new Error(`${CUSTOMER_IDENTITY_CONFLICT}: ${message}`), { code: CUSTOMER_IDENTITY_CONFLICT });
+    }
+    if (result?.status === 'FAILED') {
+        const reason = firstText(result.error_message) || 'El ERP rechazó la mutación del cliente.';
+        throw new Error(`CUSTOMER_ACK_FAILED: ${reason}`);
+    }
+    if (!result || !['APPLIED', 'DUPLICATE'].includes(String(result.status))
+        || result.error_code || !firstText(result.erp_customer_id)) {
+        throw new Error('CUSTOMER_ACK_INVALID: El ERP no confirmó la mutación del cliente.');
+    }
+    assertCustomerNumberAcknowledgement({ results: [result as Record<string, unknown>] }, mutation.customer);
+}

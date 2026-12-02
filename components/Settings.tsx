@@ -123,6 +123,7 @@ interface SettingsProps {
   onUpdateWarehouses: (warehouses: Warehouse[]) => void;
   onUpdateCustomers?: (customers: Customer[]) => void;
   onAddCustomer?: (customer: Customer) => Promise<void> | void;
+  onEditCustomer?: (customer: Customer) => Promise<void>;
   onRepairLegacyReceivables?: () => Promise<{
     scannedTransactions: number;
     scannedWalletMovements: number;
@@ -768,6 +769,7 @@ const Settings: React.FC<SettingsProps> = (props) => {
               const updated = [...(props.customers || []), numberedCustomer];
               props.onUpdateCustomers?.(updated);
             }}
+            onEditCustomer={props.onEditCustomer}
             onUpdateCustomer={(customer) => {
               const updated = (props.customers || []).map(c => c.id === customer.id ? customer : c);
               props.onUpdateCustomers?.(updated);

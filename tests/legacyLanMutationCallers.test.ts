@@ -38,7 +38,7 @@ test('restaurant Master mutations use the journaled LAN dispatcher', () => {
   const app = read('App.tsx');
   assert.match(app, /dispatchLegacyLanMutation<any>[\s\S]*PARKED_TICKETS_SYNC/);
   assert.match(app, /dispatchLegacyLanMutation<any>[\s\S]*FLOOR_PLAN_REPLACE/);
-  assert.match(app, /dispatchLegacyLanMutation<any>[\s\S]*CUSTOMER_UPSERT/);
+  assert.match(read('services/sync/CustomerLanTransport.ts'), /dispatchLegacyLanMutation<any>[\s\S]*CUSTOMER_UPSERT/);
   assert.match(app, /operation:\s*'TABLE_OCCUPANCY_UPDATE',[\s\S]{0,160}?validateResponse:\s*validateLegacyTableStateResponse\(String\(table\.id\)\)/);
   assert.match(app, /operation:\s*'TABLE_RELEASE_STATE_UPDATE',[\s\S]{0,160}?validateResponse:\s*validateLegacyTableStateResponse\(String\(table\.id\)\)/);
   assert.match(read('components/POSInterface.tsx'), /operation:\s*'SPLIT_TRANSACTION'/);

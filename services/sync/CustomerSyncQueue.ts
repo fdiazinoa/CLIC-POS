@@ -14,12 +14,15 @@ export interface CustomerMutation {
   updatedAt: string;
   syncStatus: 'PENDING' | 'SYNCING' | 'RETRY_WAIT' | 'SYNCED_ACTIVE' | 'SYNCED_MASTER' | 'COMPLETED' | 'BLOCKED_FUNCTIONAL';
   syncError?: string;
+  syncErrorCode?: string;
+  lan?: import('./CustomerLanTransport').CustomerLanContext;
+  relatedPendingSales?: { id: string; reference: string }[];
 }
 
-export const queueCustomerMutation = async (
+export const buildCustomerMutation = (
   operation: CustomerMutationOperation,
   customerOrId: Customer | string,
-): Promise<CustomerMutation> => {
+): CustomerMutation => {
   const customerId = typeof customerOrId === 'string' ? customerOrId : String(customerOrId.id);
   const now = new Date().toISOString();
   const mutation: CustomerMutation = {
@@ -32,6 +35,14 @@ export const queueCustomerMutation = async (
     updatedAt: now,
     syncStatus: 'PENDING',
   };
+  return mutation;
+};
+
+export const queueCustomerMutation = async (
+  operation: CustomerMutationOperation,
+  customerOrId: Customer | string,
+): Promise<CustomerMutation> => {
+  const mutation = buildCustomerMutation(operation, customerOrId);
   await db.saveDocument('customerMutations' as any, mutation as any);
   return mutation;
 };

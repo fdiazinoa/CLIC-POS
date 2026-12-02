@@ -40,6 +40,7 @@ function fixture(){
  const PushClass=new Function('posAuditWireItem','assertPosAuditAcknowledgement',compile(`class PushFixture {${pushMethod.getText(apiAST)}}`)+';return PushFixture;')(posAuditWireItem,assertPosAuditAcknowledgement);
  const api=new PushClass();api.postOperationalPayload=post;
  const ports={
+  CUSTOMER_IDENTITY_CONFLICT: 'CUSTOMER_IDENTITY_CONFLICT',
   AUDIT_CONTEXT_RETRY_DELAY_MS,isAuditContextMissing,isAuditContextBlocked,
   db:{get:async(name:string)=>list(name),saveDocument:async(name:string,row:any)=>{save(name,row);await Promise.resolve();mutateDuringSave?.(name,row);}},dbAdapter:{adapterType:'sqlite'},apiSyncAdapter:api,
   permissionService:{isMasterTerminal:()=>master,getTerminalId:()=> 'Master-01'},isRecoveredOperation:(row:any)=>Boolean(row?._posRecovery?.snapshotId),isFormatOwnedDocument:()=>false,
@@ -58,7 +59,7 @@ function fixture(){
  const Manager=new Function(...Object.keys(ports),compiled+';return BackgroundSyncManager;')(...Object.values(ports));
  const create=()=>{const manager=new Manager();manager.yieldToOperatorUi=async()=>{};manager.pruneSyncedItems=async()=>{};manager.scheduleSync=(delay:number)=>{delays.push(delay);};return manager;};
  let worker=create();
- return {sql,list,save,sent,recorded,delays,get requests(){return requests;},get worker(){return worker;},run:()=>worker.sync(),restart:()=>{worker=create();},advance:(ms:number)=>{clock+=ms;},setMode:(next:string)=>{mode=next;},setOnline:(next:boolean)=>{online=next;},setSale:(next:boolean)=>{sale=next;},setEnabled:(next:boolean)=>{enabled=next;},setTarget:(next:string)=>{target=next;},setCanPush:(next:boolean)=>{canPush=next;},setMaster:(next:boolean)=>{master=next;},duringPush:(callback:()=>void)=>{mutateDuringPush=callback;},duringSave:(callback:(name:string,row:any)=>void)=>{mutateDuringSave=callback;}};
+ return {sql,list,save,sent,recorded,delays,api,get requests(){return requests;},get worker(){return worker;},run:()=>worker.sync(),restart:()=>{worker=create();},advance:(ms:number)=>{clock+=ms;},setMode:(next:string)=>{mode=next;},setOnline:(next:boolean)=>{online=next;},setSale:(next:boolean)=>{sale=next;},setEnabled:(next:boolean)=>{enabled=next;},setTarget:(next:string)=>{target=next;},setCanPush:(next:boolean)=>{canPush=next;},setMaster:(next:boolean)=>{master=next;},duringPush:(callback:()=>void)=>{mutateDuringPush=callback;},duringSave:(callback:(name:string,row:any)=>void)=>{mutateDuringSave=callback;}};
 }
 
 test('real worker retries both historical queues and marks ACK only after durable identity validation',async()=>{
@@ -123,4 +124,38 @@ for(const guard of ['generation','authorization','offline','sale','flag','target
   });
   await f.run();assert.equal(f.requests,0);assert.equal(f.recorded.size,0);assert.notEqual(f.list('posAuditEvents')[0].syncStatus,'APPLIED_ERP');
  }finally{f.sql.close();}
+});
+
+test('customer identity rejection persists for review and leaves the paid sale untouched after reconnect', async () => {
+ const f = fixture();
+ try {
+  const paid = { id: 'SALE-FISCAL', displayId: 'E310000000012', customerId: 'provisional',
+   syncStatus: 'PENDING', status: 'COMPLETED', ncf: 'E310000000012',
+   customerSnapshot: { name: 'Cliente original', taxId: '1-01-12345-6' }, total: 200 };
+  const mutation = { id: 'CUSTOMER-EVENT', customerId: 'provisional', terminalId: 'Master-01', operation: 'UPSERT',
+   customer: { id: 'provisional', name: 'Cliente original', customer_code: 'CLI-002', taxId: '101123456' },
+   createdAt: '2026-11-18T11:00:00Z', syncStatus: 'PENDING' };
+  f.save('transactions', paid);
+  f.save('customerMutations', mutation);
+  let attempts = 0;
+  f.api.pushCustomerMutation = async () => {
+   attempts++;
+   throw Object.assign(new Error('CUSTOMER_IDENTITY_CONFLICT: Documento ocupado'), { code: 'CUSTOMER_IDENTITY_CONFLICT' });
+  };
+  // An already captured sale is submitted by the durable outbox, independently of the customer worker.
+  await f.worker.processCollection('customerMutations', f.api.pushCustomerMutation);
+  f.restart();
+  assert.equal(await f.worker.requeueBlockedOperationalDocuments(['customerMutations']), 0);
+  await f.worker.processCollection('customerMutations', f.api.pushCustomerMutation);
+  const blocked = f.list('customerMutations')[0];
+  assert.equal(attempts, 1);
+  assert.equal(blocked.syncStatus, 'BLOCKED_FUNCTIONAL');
+  assert.equal(blocked.syncErrorCode, 'CUSTOMER_IDENTITY_CONFLICT');
+  assert.equal(blocked.id, mutation.id);
+  assert.deepEqual(blocked.customer, mutation.customer);
+  assert.deepEqual(blocked.relatedPendingSales, [{ id: paid.id, reference: paid.displayId }]);
+  assert.deepEqual(f.list('transactions').find(row => row.id === paid.id), paid);
+ } finally {
+  f.sql.close();
+ }
 });

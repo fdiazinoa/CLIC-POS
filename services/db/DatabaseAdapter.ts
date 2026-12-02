@@ -96,12 +96,20 @@ export interface MasterNumberRangeRecord {
     terminalId?: string | null;
 }
 
+export interface CustomerEditCommitInput {
+    customer: import('../../types').Customer;
+    mutation: import('../sync/CustomerSyncQueue').CustomerMutation;
+    scope: import('../sync/customerDuplicatePolicy').CustomerDuplicateScope;
+}
+
 export interface NumberedMasterCommitInput {
     entityType: MasterNumberRangeEntityType;
     collectionName: 'customers' | 'suppliers' | 'products';
     document: { id: string; [key: string]: any };
     sourceTerminalId: string;
     localTerminalId?: string;
+    customerDuplicateScope?: import('../sync/customerDuplicatePolicy').CustomerDuplicateScope;
+    customerLan?: import('../sync/CustomerLanTransport').CustomerLanContext;
 }
 
 export interface NumberedMasterCommitResult {
@@ -223,6 +231,7 @@ export interface DatabaseAdapter {
 
     getMasterNumberRanges?(): Promise<MasterNumberRangeRecord[]>;
     upsertMasterNumberRanges?(ranges: MasterNumberRangeRecord[]): Promise<void>;
+    commitCustomerEdit?(input: CustomerEditCommitInput): Promise<void>;
     commitNumberedMasterCreation?(input: NumberedMasterCommitInput): Promise<NumberedMasterCommitResult>;
     markMasterNumberRangeProgressReported?(rangeId: string, lastIssuedNumber: number): Promise<void>;
     blockMasterNumberRange?(rangeId: string, reason: string): Promise<void>;

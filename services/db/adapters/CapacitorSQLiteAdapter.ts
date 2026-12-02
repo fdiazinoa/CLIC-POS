@@ -1,3 +1,4 @@
+import { assertCustomerUnique, customerIsInScope } from '../../sync/customerDuplicatePolicy';
 import { attributeCheckoutDocumentRead, captureCheckoutDocumentReader, withCheckoutDocumentReadTrace } from '../../CheckoutDocumentReadTrace';
 import { recordCheckoutDiagnostic } from '../../CheckoutDiagnostics';
 import { markSettingsReturnQa, measureSettingsReturnQa, settingsReturnQaEnabled } from '../../../settingsReturnQaTrace';
@@ -50,6 +51,7 @@ import type {
     FinancialNumberReservation,
     FinancialNumberResult,
     MasterNumberRangeRecord,
+    CustomerEditCommitInput,
     NumberedMasterCommitInput,
     NumberedMasterCommitResult,
 } from '../DatabaseAdapter';
@@ -1313,6 +1315,21 @@ export class CapacitorSQLiteAdapter implements DatabaseAdapter {
         })), 'masterNumberRanges');
     }
 
+    async commitCustomerEdit({ customer, mutation, scope }: CustomerEditCommitInput): Promise<void> {
+        await this.withWriteLock(() => this.withNativeTransaction(async () => {
+            const catalog = await this.readStoredDocuments('customers');
+            if (!catalog.some(row => row.id === customer.id && customerIsInScope(row, scope))) throw new Error('La ficha del cliente ya no está disponible.');
+            assertCustomerUnique(catalog, customer, scope, customer.id);
+            const db = this.ensureDb();
+            for (const [collection, document] of [['customers', customer], ['customerMutations', mutation]] as const) {
+                await db.run(DOCUMENT_UPSERT_SQL.trim(), [
+                    collection, document.id, JSON.stringify(document),
+                    collection, document.id, collection, mutation.updatedAt,
+                ], false);
+            }
+        }));
+    }
+
     async commitNumberedMasterCreation(input: NumberedMasterCommitInput): Promise<NumberedMasterCommitResult> {
         return this.withWriteLock(async () => {
         const db = this.ensureDb();
@@ -1320,6 +1337,9 @@ export class CapacitorSQLiteAdapter implements DatabaseAdapter {
         try {
             const existing = await this.getDocumentUnlocked<any>(input.collectionName, input.document.id);
             if (existing) {
+                if (input.customerDuplicateScope && !customerIsInScope(existing, input.customerDuplicateScope)) {
+                    throw new Error('La ficha del cliente ya no está disponible.');
+                }
                 await db.execute('COMMIT;', false);
                 return {
                     document: existing,
@@ -1327,6 +1347,10 @@ export class CapacitorSQLiteAdapter implements DatabaseAdapter {
                     issuedNumber: Number.isSafeInteger(existing.master_number_value) ? existing.master_number_value : null,
                     code: String(existing.external_code || existing.customer_code || existing.supplier_code || existing.sku || ''),
                 };
+            }
+            if (input.entityType === 'CUSTOMER' && input.customerDuplicateScope) {
+                assertCustomerUnique(await this.readStoredDocuments('customers'),
+                    input.document as unknown as import('../../../types').Customer, input.customerDuplicateScope);
             }
             await db.run(`UPDATE master_number_ranges
                 SET status = 'EXHAUSTED'
@@ -1362,7 +1386,10 @@ export class CapacitorSQLiteAdapter implements DatabaseAdapter {
                 input.collectionName, input.document.id, input.collectionName, now,
             ], false);
             if (input.entityType === 'CUSTOMER') {
-                const mutation = buildNumberedCustomerMutation(document, input.localTerminalId || input.sourceTerminalId, now);
+                const mutation = {
+                    ...buildNumberedCustomerMutation(document, input.localTerminalId || input.sourceTerminalId, now),
+                    lan: input.customerLan,
+                };
                 await db.run(DOCUMENT_UPSERT_SQL.trim(), [
                     'customerMutations', mutation.id, JSON.stringify(mutation),
                     'customerMutations', mutation.id, 'customerMutations', now,

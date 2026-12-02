@@ -796,6 +796,7 @@ class AndroidPrinterBridge @JvmOverloads constructor(context: Context, webView: 
         val parkedTickets = payload.optJSONArray("parkedTickets")
         val catalogs = payload.optJSONObject("catalogs")
         val restaurantRevision = payload.optLong("restaurantRevision", 0)
+        val customerMutationRevision = payload.optLong("customerMutationRevision", 0)
         return ClicPOSMasterHttpServer.start(
             appContext,
             port,
@@ -805,7 +806,8 @@ class AndroidPrinterBridge @JvmOverloads constructor(context: Context, webView: 
             tables,
             parkedTickets,
             catalogs,
-            restaurantRevision
+            restaurantRevision,
+            customerMutationRevision
         ).toString()
     }
 
@@ -862,6 +864,7 @@ class AndroidPrinterBridge @JvmOverloads constructor(context: Context, webView: 
         val parkedTickets = payload.optJSONArray("parkedTickets")
         val catalogs = payload.optJSONObject("catalogs")
         val restaurantRevision = payload.optLong("restaurantRevision", 0)
+        val customerMutationRevision = payload.optLong("customerMutationRevision", 0)
         return ClicPOSMasterHttpServer.updateConfig(
             config,
             users,
@@ -869,7 +872,8 @@ class AndroidPrinterBridge @JvmOverloads constructor(context: Context, webView: 
             tables,
             parkedTickets,
             catalogs,
-            restaurantRevision
+            restaurantRevision,
+            customerMutationRevision
         ).toString()
     }
 
