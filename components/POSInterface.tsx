@@ -32,7 +32,7 @@ import { subscribeFiscalWorkflowCapability } from '../services/fiscal/FiscalWork
 import { fiscalWorkflowV2Client } from '../services/fiscal/FiscalWorkflowV2Client';
 import { recoverCommittedOrdinaryFiscalAttempt, retirePreparedOrdinaryFiscalAttempt } from '../services/fiscal/OrdinaryOfflineFiscalReconciliation';
 import type {FiscalWorkflowCheckoutV2, OfflineFiscalPaymentEvidence} from '../services/fiscal/FiscalWorkflowV2Types';
-import { recoverableOfflineCash } from '../services/fiscal/OfflineManualCashPayment';
+import { localTenderSnapshot, recoverableLocalTenders, sameLocalTenderSnapshot } from '../services/fiscal/LocalOfflinePaymentEvidence';
 import { explicitTerminalFiscalEnvironment } from '../utils/terminalConfigSnapshot';
 import {collectClosedTransactionIds,selectPendingSessionTransactions} from '../services/sync/ClosedTransactionMembership';
 import {reservationInvoiceId,reservationAdvancePayment,validateV3ReservationPricing,assertV3ReservationLines} from '../services/sync/LargeMasterSyncV3ReservationAuthority';
@@ -84,7 +84,7 @@ import {
 } from '../types';
 import { hasProductPromotion } from '../utils/promotionEngine';
 import { getDefaultFiscalProvider, getEffectiveFiscalComplianceConfig, getFiscalCheckoutReserveIssue, getFiscalReserveAlert, isTerminalFiscalReceiptRequired, mapElectronicFiscalCodeToLegacy, resolveSaleFiscalCode, resolveCreditNoteFiscalCode } from '../utils/fiscal/fiscalHelpers';
-import UnifiedPaymentModal, {type PaymentEffectsFence, type ValidateCheckoutTenders} from './PaymentModal';
+import UnifiedPaymentModal, {type LocalPaymentConfirmation, type PaymentEffectsFence, type ValidateCheckoutTenders} from './PaymentModal';
 import {
    evaluateCreditSupervisorGate,
    paymentEntryIsCxCCredit,
@@ -6158,7 +6158,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
 
    const legacyFiscalAttemptRef=useRef(new LegacyFiscalCheckoutAttempt());
 
-   const handlePaymentConfirm = async (payments: PaymentEntry[], voluntaryTip?: number): Promise<Transaction | null> => {
+   const handlePaymentConfirm = async (payments: PaymentEntry[], voluntaryTip?: number, confirmLocalPayment?: (draft: Transaction) => Promise<boolean>): Promise<Transaction | null> => {
       recordCheckoutDiagnostic('CHECKOUT_CONFIRM', { items: processedCart, expectedItemCount: cart.length, total: cartTotal, payments, tableId: activeTable?.id, orderId: activeTable?.currentOrderId, terminalId: activeTerminalId });
       if (paymentFinalizationInFlightRef.current) {
          const startedAt = paymentFinalizationStartedAtRef.current;
@@ -6536,7 +6536,8 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
 
          const allocationType = fiscalCheckoutRef.current?.allocation?.ncfType;
          const interruptedOrdinaryCheckout = canReconcileOrdinaryOfflineFiscalSale() && (allocationType === 'E31' || allocationType === 'E32')
-            && payments.length > 0 && payments.every(payment => payment.method === 'CASH' && !payment.gatewayProvider && !payment.paymentIntentId)
+            && payments.length > 0 && (confirmLocalPayment || fiscalCheckoutRef.current?.localConfirmedPayments
+               || payments.every(payment => payment.method === 'CASH' && !payment.gatewayProvider && !payment.paymentIntentId))
             ? fiscalCheckoutRef.current : null;
          try {
             // If it's a mixed transaction, use the split endpoint
@@ -6947,6 +6948,12 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                      }
                   );
                } else {
+                  if (confirmLocalPayment) {
+                     if (!interruptedOrdinaryCheckout || !await confirmLocalPayment(settledFinalTxn)) return null;
+                     const confirmedDate = interruptedOrdinaryCheckout.offlineSaleDate;
+                     if (!confirmedDate) throw Error('FISCAL_WORKFLOW_CHECKOUT_RECONCILIATION_REQUIRED');
+                     settledFinalTxn.date = txn.date = confirmedDate;
+                  }
                   if(retainLegacyFiscalAttempt)legacyFiscalAttemptRef.current.retain(legacyAttemptIdentity,settledFinalTxn);
                   await Promise.resolve(onTransactionComplete(settledFinalTxn));
                   if(dispatchCheckoutRef.current){const captured=(await db.getDocument('transactions',settledFinalTxn.id)||await db.getDocument('transactionHistory',settledFinalTxn.id)) as Transaction|null;if(!captured?.companyDispatchSource?.sequence)throw Error('DISPATCH_NATIVE_CAPTURE_REQUIRED');settledFinalTxn=captured as Transaction;setDispatchLocalRefresh(value=>value+1);dispatchCheckoutRef.current=null;}
@@ -7418,7 +7425,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    const offlineTableFiscalContextRef=useRef<TableFiscalSaleContext|undefined>(undefined);
    const currentFiscalCheckoutCartIdentity=(fiscalSaleContext=offlineTableFiscalContextRef.current)=>JSON.stringify({...(fiscalSaleContext?{fiscalSaleContext}:{}),...(!activeTable&&cartTip>0?{serviceChargeAmount:cartTip,serviceType:effectiveOrderServiceType,serviceTaxPolicySnapshot:appliedServiceTaxPolicy,discountAmount,taxExempt:isSelectedCustomerTaxExempt}:{}),items:processedCart.map(({fiscalCheckoutOperationId:_op,...line}:any)=>line),customerId:effectiveSelectedCustomer?.id||null,fiscalType:requiredSaleFiscalType});
    const visibleFiscalCartIdentity = showPaymentModal && !activeTable ? currentFiscalCheckoutCartIdentity() : null;
-   const [retainedOfflineCash, setRetainedOfflineCash] = useState<PaymentEntry | null>(null);
+   const [retainedOfflineCash, setRetainedOfflineCash] = useState<PaymentEntry[] | null>(null);
    useEffect(() => {
       let active = true;
       setRetainedOfflineCash(null);
@@ -7426,7 +7433,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       void fiscalWorkflowV2Client.localCheckout().then(checkout => {
          if (!active || !checkout) return;
          const scope = readFiscalWorkflowLocalScope(activeTerminalConfig, terminalId);
-         setRetainedOfflineCash(recoverableOfflineCash(checkout, fiscalWorkflowScopeKey(scope), visibleFiscalCartIdentity));
+         setRetainedOfflineCash(recoverableLocalTenders(checkout, fiscalWorkflowScopeKey(scope), visibleFiscalCartIdentity));
       }).catch(() => {/* The submission rechecks the native owner before any new effects. */});
       return () => { active = false; };
    }, [visibleFiscalCartIdentity, v3Operational, fiscalCompliance.mode, activeTerminalConfig, terminalId]);
@@ -7601,17 +7608,25 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       }
       const localCandidate = v3Operational && !activeTable && fiscalCompliance.mode === 'ECF'
          ? await fiscalWorkflowV2Client.localCheckout?.().catch(() => null) : null;
-      const matchesLocalCart = localCandidate?.phase === 'EFFECT_POSSIBLE' && localCandidate.allocation && !localCandidate.fiscalSaleContext
+      const matchesLocalCart = localCandidate && (localCandidate.phase === 'EFFECT_POSSIBLE'
+         || localCandidate.phase === 'PREPARED' && localCandidate.localTenderDraft)
+         && localCandidate.allocation && !localCandidate.fiscalSaleContext
          && localCandidate.scopeKey === fiscalWorkflowScopeKey(readFiscalWorkflowLocalScope(activeTerminalConfig, terminalId))
          && localCandidate.cartIdentity === currentFiscalCheckoutCartIdentity();
-      const recoveredCash = matchesLocalCart ? recoverableOfflineCash(localCandidate, localCandidate.scopeKey, localCandidate.cartIdentity) : null;
+      const recoveredLocalPayments = matchesLocalCart
+         ? recoverableLocalTenders(localCandidate, localCandidate.scopeKey, localCandidate.cartIdentity) : null;
+      const storedLocalConfirmation = Boolean(recoveredLocalPayments && localCandidate?.localConfirmedPayments);
+      const stagedLocalPayment = Boolean(recoveredLocalPayments && localCandidate?.localTenderDraft && !storedLocalConfirmation);
+      if ((storedLocalConfirmation || stagedLocalPayment) && voluntaryTip !== 0) {
+         throw Error('PAYMENT_CONFIRM_CONTEXT_CHANGED');
+      }
       let recoverCardOutcome = false;
       if (validateTenders) {
-         const validated = await validateTenders(recoveredCash ? [recoveredCash] : undefined, Boolean(recoveredCash));
+         const validated = await validateTenders(recoveredLocalPayments || undefined, Boolean(recoveredLocalPayments && !storedLocalConfirmation && !stagedLocalPayment));
          if (!validated) return null;
          paymentIds = validated.map(payment => payment.id);
          paymentMethods = validated.map(payment => payment.method);
-         recoverCardOutcome = Boolean(matchesLocalCart && !localCandidate.manualCashPayment && localCandidate.paymentIds.length === 1
+         recoverCardOutcome = Boolean(matchesLocalCart && localCandidate.phase === 'EFFECT_POSSIBLE' && !localCandidate.manualCashPayment && !localCandidate.localConfirmedPayments && localCandidate.paymentIds.length === 1
             && validated.length === 1 && validated[0].id === localCandidate.paymentIds[0]
             && validated[0].method === 'CARD' && validated[0].gatewayTransactionType === 'SALE' && validated[0].gatewayProvider);
       }
@@ -7642,7 +7657,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       if (!v3Operational) return () => {};
       const delegatedFiscalCheckout=fiscalCompliance.mode==='ECF'&&getDefaultFiscalProvider(config,activeTerminalConfig)==='MSELLER';
       recordCheckoutDiagnostic('PREP_OFFLINE_START');
-      const offlineAvailable=Boolean(recoveredCash||recoverCardOutcome||await offlineReadyPromise);
+      const offlineAvailable=Boolean(recoveredLocalPayments||recoverCardOutcome||await offlineReadyPromise);
       recordCheckoutDiagnostic('PREP_OFFLINE_DONE');
       const offlineFiscalCheckout=offlineAvailable&&paymentMethods.length>0
         &&!hasV3ReservationCart&&!activeV3Reservation&&!activeRecoveredReservation&&!activeDirectV3TicketId
@@ -7702,14 +7717,14 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
         }
         throw Error('No se pudo validar la autorización fiscal para esta operación. Sincroniza la caja o consulta al supervisor. No se registró ningún pago.');
       }
-      if (recoveredCash && (!newFiscalCheckout || !offlineFiscalCheckout || dispatchCheckout)) {
+      if (recoveredLocalPayments && (!newFiscalCheckout || !offlineFiscalCheckout || dispatchCheckout)) {
          throw Error('FISCAL_WORKFLOW_CHECKOUT_RECONCILIATION_REQUIRED');
       }
       if(!newFiscalCheckout)fiscalCheckoutRef.current=null;
       if(newFiscalCheckout){
         const tagged=processedCart.map(line=>(line as any).fiscalCheckoutOperationId).filter(Boolean);
         const reusableTag=!fiscalAttemptReleased&&tagged.length===processedCart.length&&new Set(tagged).size===1;
-        const retainedLocalOperation = recoveredCash || recoverCardOutcome && offlineFiscalCheckout && !dispatchCheckout;
+        const retainedLocalOperation = recoveredLocalPayments || recoverCardOutcome && offlineFiscalCheckout && !dispatchCheckout;
         const operationId=retainedLocalOperation?localCandidate!.operationId:fiscalCheckoutOperationRef.current||(reusableTag?tagged[0]:createUuid());fiscalCheckoutOperationRef.current=operationId;
         const reserveOnce=(attemptOperationId:string)=>offlineFiscalCheckout?fiscalWorkflowV2Client.reserveOfflineCheckout(currentFiscalCheckoutCartIdentity(),attemptOperationId,offlineTableFiscalContextRef.current,dispatchPreparation):fiscalWorkflowV2Client.reserveCheckout(currentFiscalCheckoutCartIdentity(),attemptOperationId,{requirePermit:requiresFiscalPermit,...(dispatchPreparation?{dispatch:dispatchPreparation}:{})});
         recordCheckoutDiagnostic('PREP_RESERVE_START');
@@ -7729,7 +7744,9 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
         recordCheckoutDiagnostic('PREP_RESERVE_DONE');
         if (retainedLocalOperation && (checkout.checkoutId !== localCandidate!.checkoutId || checkout.transactionId !== localCandidate!.transactionId
            || checkout.allocation?.ncf !== localCandidate!.allocation?.ncf
-           || recoveredCash && JSON.stringify(checkout.manualCashPayment) !== JSON.stringify(recoveredCash))) {
+           || recoveredLocalPayments && (storedLocalConfirmation || stagedLocalPayment
+             ? !sameLocalTenderSnapshot((storedLocalConfirmation ? checkout.localConfirmedPayments : checkout.localTenderDraft) ?? [], recoveredLocalPayments)
+             : JSON.stringify(checkout.manualCashPayment) !== JSON.stringify(recoveredLocalPayments[0])))) {
            throw Error('FISCAL_WORKFLOW_CHECKOUT_RECONCILIATION_REQUIRED');
         }
         if(!checkout.permit&&!checkout.allocation)throw Error('FISCAL_WORKFLOW_PERMIT_REQUIRED');
@@ -7760,7 +7777,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       try { if(processedCart.some(line=>line.articleFormat)&&!dispatchPreparation){if(!formatRuntime)throw Error('FISCAL_WORKFLOW_FORMAT_NOT_READY');await formatRuntime.prepareIssuance(requiredSaleFiscalType);}else if(!dispatchPreparation)await (v3Operational.validateCheckout ?? v3Operational.validate)(cart, { ticketId: activeTable?.currentOrderId || activeDirectV3TicketId, claimId: activeDirectV3TicketId, reservationId:activeV3Reservation?.reservation.id,reservationClaimId:activeV3Reservation?.claimId, tableId: activeTable?.id === undefined ? undefined : String(activeTable.id) }); }
       catch (error) {
          try {
-            if (preparedOrdinaryCheckout) await retireInterruptedOrdinaryFiscalSale(preparedOrdinaryCheckout);
+            if (preparedOrdinaryCheckout && !preparedOrdinaryCheckout.localTenderDraft) await retireInterruptedOrdinaryFiscalSale(preparedOrdinaryCheckout);
          } finally {
             if (offlineFiscalCheckout && fiscalCheckoutRef.current?.phase !== 'EFFECT_POSSIBLE') offlineTablePaymentFenceRef.current = false;
             setLargeMasterSyncV3CriticalOperation('PAYMENT', false);
@@ -7795,7 +7812,9 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       }
       return Object.assign(async () => {
         try {
-          if (preparedOrdinaryCheckout && !offlineEffectPossible) await retireInterruptedOrdinaryFiscalSale(preparedOrdinaryCheckout);
+          if (preparedOrdinaryCheckout && !preparedOrdinaryCheckout.localTenderDraft && !offlineEffectPossible) {
+             await retireInterruptedOrdinaryFiscalSale(preparedOrdinaryCheckout);
+          }
           if (dispatchCheckoutRef.current && !dispatchCheckoutRef.current.effectPossible) {
             const pending = dispatchCheckoutRef.current;
             if (fiscalCheckoutRef.current) {
@@ -7816,7 +7835,31 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
           if (offlineFiscalCheckout && !offlineEffectPossible) offlineTablePaymentFenceRef.current = false;
           setLargeMasterSyncV3CriticalOperation('PAYMENT', false);
         }
-      },{...(recoveredCash?{recoveryPayments:[recoveredCash]}:{}),...(dispatchCheckoutRef.current?{recoveryPayments:dispatchCheckoutRef.current.recoveryPayments,preparePaymentEffects:async(payments:PaymentEntry[])=>{const retained=dispatchCheckoutRef.current!;const bytes=dispatchPaymentIntents(payments);const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(bytes))),n=>n.toString(16).padStart(2,'0')).join('');await dbAdapter.markDispatchEffectPossible!(retained.checkoutId,digest,payments);retained.effectPossible=true;if(fiscalCheckoutRef.current)for(const payment of payments)await fiscalWorkflowV2Client.recordPayment(fiscalCheckoutRef.current,payment.id);}}:{}),...(fiscalCheckoutRef.current?{futureCheckout:{checkoutId:fiscalCheckoutRef.current.checkoutId,transactionId:fiscalCheckoutRef.current.transactionId,operationId:fiscalCheckoutRef.current.operationId}}:trackingCheckoutRef.current?{futureCheckout:trackingCheckoutRef.current}:dispatchCheckoutRef.current?{futureCheckout:{checkoutId:dispatchCheckoutRef.current.checkoutId,transactionId:dispatchCheckoutRef.current.transactionId}}:{}),...(tablePart?{tablePart}:{}),recordPaymentEffect:async(paymentId:string,evidence?:OfflineFiscalPaymentEvidence)=>{if(trackingSelections.length&&trackingCheckoutRef.current){const effectAt=await dbAdapter.fenceTrackingCheckout!(trackingCheckoutRef.current.checkoutId,paymentId);trackingCheckoutRef.current.effectAt=new Date(effectAt).toISOString();trackingEffectPossible=true;}if(fiscalCheckoutRef.current){const mark=fiscalCheckoutRef.current;const plainAllocation=mark.allocation&&!mark.fiscalSaleContext&&!dispatchCheckout&&!trackingSelections.length;await fiscalWorkflowV2Client.recordPayment(mark,paymentId,plainAllocation?evidence:undefined);offlineEffectPossible=true;}if(tablePart){const fencedTickets=parkedTicketsRef.current.map(ticket=>String(ticket.id)===tablePart!.ticketId?{...ticket,paymentFraction:{...(ticket.paymentFraction||activePaymentFraction!),parts:(ticket.paymentFraction||activePaymentFraction!).parts.map(part=>part.receiptId===tablePart!.receiptId?{...part,effectPhase:'EFFECT_POSSIBLE' as const,paymentIDs:[...(part.paymentIDs||[]).filter(id=>id!==paymentId),paymentId]}:part)}}:ticket);parkedTicketsRef.current=fencedTickets;await Promise.resolve(onUpdateParkedTicketsRef.current(fencedTickets));}}});
+      },{
+        ...(recoveredLocalPayments ? { recoveryPayments: recoveredLocalPayments, reusesLocalPaymentSnapshot: storedLocalConfirmation } : {}),
+        ...(preparedOrdinaryCheckout && ['E31', 'E32'].includes(preparedOrdinaryCheckout.allocation!.ncfType)
+           && cartTip === 0 && voluntaryTip === 0
+           && !processedCart.some(line => line.isReturnLine || line.recipeDetails?.length || line.inventoryPresentation !== undefined) ? {
+          confirmLocalPayment: async (draft: Transaction, confirm: LocalPaymentConfirmation) => {
+             const checkout = preparedOrdinaryCheckout;
+             if (!matchesLiveOrdinaryFiscalAttempt(checkout) || checkout.phase !== 'PREPARED'
+                || draft.id !== checkout.transactionId || draft.fiscalWorkflowCheckoutId !== checkout.checkoutId
+                || draft.ncf !== checkout.allocation!.ncf) throw Error('FISCAL_WORKFLOW_CHECKOUT_RECONCILIATION_REQUIRED');
+             const confirmedPayments = localTenderSnapshot(draft.payments);
+             if (!confirmedPayments) throw Error('PAYMENT_CONFIRM_CONTEXT_CHANGED');
+             await fiscalWorkflowV2Client.prepareLocalPaymentConfirmation(checkout, confirmedPayments);
+             if (!matchesLiveOrdinaryFiscalAttempt(checkout)) throw Error('FISCAL_WORKFLOW_CHECKOUT_RECONCILIATION_REQUIRED');
+             if (!await confirm(() => { offlineEffectPossible = true; })) {
+                setRetainedOfflineCash(confirmedPayments);
+                return false;
+             }
+             if (!matchesLiveOrdinaryFiscalAttempt(checkout)) throw Error('FISCAL_WORKFLOW_CHECKOUT_RECONCILIATION_REQUIRED');
+             await fiscalWorkflowV2Client.recordLocalPayments(checkout, confirmedPayments);
+             if (!matchesLiveOrdinaryFiscalAttempt(checkout)) throw Error('FISCAL_WORKFLOW_CHECKOUT_RECONCILIATION_REQUIRED');
+             setRetainedOfflineCash(confirmedPayments);
+             return true;
+          },
+        } : {}),...(dispatchCheckoutRef.current?{recoveryPayments:dispatchCheckoutRef.current.recoveryPayments,preparePaymentEffects:async(payments:PaymentEntry[])=>{const retained=dispatchCheckoutRef.current!;const bytes=dispatchPaymentIntents(payments);const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(bytes))),n=>n.toString(16).padStart(2,'0')).join('');await dbAdapter.markDispatchEffectPossible!(retained.checkoutId,digest,payments);retained.effectPossible=true;if(fiscalCheckoutRef.current)for(const payment of payments)await fiscalWorkflowV2Client.recordPayment(fiscalCheckoutRef.current,payment.id);}}:{}),...(fiscalCheckoutRef.current?{futureCheckout:{checkoutId:fiscalCheckoutRef.current.checkoutId,transactionId:fiscalCheckoutRef.current.transactionId,operationId:fiscalCheckoutRef.current.operationId}}:trackingCheckoutRef.current?{futureCheckout:trackingCheckoutRef.current}:dispatchCheckoutRef.current?{futureCheckout:{checkoutId:dispatchCheckoutRef.current.checkoutId,transactionId:dispatchCheckoutRef.current.transactionId}}:{}),...(tablePart?{tablePart}:{}),recordPaymentEffect:async(paymentId:string,evidence?:OfflineFiscalPaymentEvidence)=>{if(trackingSelections.length&&trackingCheckoutRef.current){const effectAt=await dbAdapter.fenceTrackingCheckout!(trackingCheckoutRef.current.checkoutId,paymentId);trackingCheckoutRef.current.effectAt=new Date(effectAt).toISOString();trackingEffectPossible=true;}if(fiscalCheckoutRef.current){const mark=fiscalCheckoutRef.current;const plainAllocation=mark.allocation&&!mark.fiscalSaleContext&&!dispatchCheckout&&!trackingSelections.length;await fiscalWorkflowV2Client.recordPayment(mark,paymentId,plainAllocation?evidence:undefined);offlineEffectPossible=true;}if(tablePart){const fencedTickets=parkedTicketsRef.current.map(ticket=>String(ticket.id)===tablePart!.ticketId?{...ticket,paymentFraction:{...(ticket.paymentFraction||activePaymentFraction!),parts:(ticket.paymentFraction||activePaymentFraction!).parts.map(part=>part.receiptId===tablePart!.receiptId?{...part,effectPhase:'EFFECT_POSSIBLE' as const,paymentIDs:[...(part.paymentIDs||[]).filter(id=>id!==paymentId),paymentId]}:part)}}:ticket);parkedTicketsRef.current=fencedTickets;await Promise.resolve(onUpdateParkedTicketsRef.current(fencedTickets));}}});
    };
 
    const startCheckoutInteraction = (inputTimeStamp?: number) => {
