@@ -720,10 +720,30 @@ const resolveFiscalReserveAlertConfig = (
   return normalizeFiscalReserveAlertConfig((source as FiscalComplianceConfig | null | undefined)?.reserveAlert);
 };
 
+export const getFiscalCheckoutReserveIssue = (
+  type: FiscalDocumentCode,
+  reason?: string
+): string | undefined => {
+  switch (reason) {
+    case 'OFFLINE_FISCAL_RANGE_EXHAUSTED_CONFIRMED':
+      return `Se agotaron los comprobantes ${type} de esta caja. Solicita un nuevo rango al supervisor.`;
+    case 'FISCAL_RANGE_EXPIRED':
+    case 'OFFLINE_FISCAL_RANGE_EXPIRED':
+      return `Venció el rango de comprobantes ${type} de esta caja. Solicita un rango vigente al supervisor.`;
+    case 'OFFLINE_FISCAL_RANGE_EXHAUSTED':
+    case 'FISCAL_RANGE_EXHAUSTED':
+      return `Esta caja no pudo verificar comprobantes ${type} utilizables. Sincroniza la caja o consulta al supervisor.`;
+    case 'FISCAL_TERMINAL_AUTH_REQUIRED':
+    case 'MISSING_AUTHORIZATION':
+      return `Esta caja no tiene una reserva ${type} autorizada para cobrar. Sincroniza la caja y, si el aviso continúa, pide al supervisor que revise su autorización fiscal.`;
+  }
+};
+
 export const getFiscalReserveAlert = (
   remaining: number,
   total: number,
-  source?: BusinessConfig | FiscalComplianceConfig | null
+  source?: BusinessConfig | FiscalComplianceConfig | null,
+  documentType?: FiscalDocumentCode
 ): FiscalReserveAlert | null => {
   const safeRemaining = Math.max(0, Number(remaining) || 0);
   const safeTotal = Math.max(0, Number(total) || 0);
@@ -733,7 +753,9 @@ export const getFiscalReserveAlert = (
   if (safeRemaining <= 0) {
     return {
       tone: 'critical',
-      message: 'Sin comprobantes disponibles en este bloque. Solicita una nueva reserva al supervisor.',
+      message: documentType
+        ? getFiscalCheckoutReserveIssue(documentType, 'OFFLINE_FISCAL_RANGE_EXHAUSTED_CONFIRMED')!
+        : 'Sin comprobantes disponibles en este bloque. Solicita una nueva reserva al supervisor.',
       remaining: safeRemaining,
       total: safeTotal,
       percentRemaining
@@ -750,7 +772,9 @@ export const getFiscalReserveAlert = (
 
   return {
     tone: 'warning',
-    message: `Quedan ${safeRemaining.toLocaleString()} comprobantes (${percentRemaining.toFixed(1)}%). Avisa al supervisor para reservar otro bloque.`,
+    message: documentType
+      ? `${safeRemaining === 1 ? 'Queda 1 comprobante' : `Quedan ${safeRemaining.toLocaleString('es-DO')} comprobantes`} ${documentType} en esta caja. Solicita un nuevo rango al supervisor.`
+      : `Quedan ${safeRemaining.toLocaleString()} comprobantes (${percentRemaining.toFixed(1)}%). Avisa al supervisor para reservar otro bloque.`,
     remaining: safeRemaining,
     total: safeTotal,
     percentRemaining

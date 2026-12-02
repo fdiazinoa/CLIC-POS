@@ -83,7 +83,7 @@ import {
    OrderServiceType, CashMovement
 } from '../types';
 import { hasProductPromotion } from '../utils/promotionEngine';
-import { getDefaultFiscalProvider, getEffectiveFiscalComplianceConfig, getFiscalReserveAlert, isTerminalFiscalReceiptRequired, mapElectronicFiscalCodeToLegacy, resolveSaleFiscalCode, resolveCreditNoteFiscalCode } from '../utils/fiscal/fiscalHelpers';
+import { getDefaultFiscalProvider, getEffectiveFiscalComplianceConfig, getFiscalCheckoutReserveIssue, getFiscalReserveAlert, isTerminalFiscalReceiptRequired, mapElectronicFiscalCodeToLegacy, resolveSaleFiscalCode, resolveCreditNoteFiscalCode } from '../utils/fiscal/fiscalHelpers';
 import UnifiedPaymentModal, {type LocalPaymentConfirmation, type PaymentEffectsFence, type ValidateCheckoutTenders} from './PaymentModal';
 import {
    evaluateCreditSupervisorGate,
@@ -2811,6 +2811,8 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       total?: number;
       verificationUnavailable?: boolean;
       verificationScope?: string;
+      reserveIssue?: string;
+      reserveExhausted?: boolean;
    }>({
       type: 'B02', hasNCF: false, localBuffer: null, isUsingPool: false
    });
@@ -4811,7 +4813,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                if(!isCurrent())return;
                if(allocation){
                   setStatus(null);
-                  setFiscalStatus({verificationScope:fiscalCheckScope,type,hasNCF:allocation.remaining>0,localBuffer:null,isUsingPool:false,isTerminalBlock:true,remaining:allocation.remaining,total:allocation.total});
+                  setFiscalStatus({verificationScope:fiscalCheckScope,type,hasNCF:allocation.remaining>0,localBuffer:null,isUsingPool:false,isTerminalBlock:true,remaining:allocation.remaining,total:allocation.recovery ? 0 : allocation.total,reserveExhausted:allocation.remaining === 0 && allocation.total > 0});
                   return;
                }
             }
@@ -4844,10 +4846,13 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
             if (!isCurrent()) return;
             console.error('No se pudo validar la asignación fiscal de la terminal', error);
             setStatus(null);
+            const reason = error instanceof Error ? error.message : undefined;
             setFiscalStatus({
                verificationScope: fiscalCheckScope,
                type, hasNCF: false, localBuffer: null, isUsingPool: false, isTerminalBlock: false,
-               remaining: 0, total: 0, verificationUnavailable: usesDelegatedEcf,
+               remaining: 0, total: 0, verificationUnavailable: usesDelegatedEcf && reason !== 'OFFLINE_FISCAL_RANGE_EXHAUSTED_CONFIRMED',
+               reserveIssue: getFiscalCheckoutReserveIssue(type, reason),
+               reserveExhausted: reason === 'OFFLINE_FISCAL_RANGE_EXHAUSTED_CONFIRMED',
             });
          }
       };
@@ -4903,16 +4908,13 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    ]);
 
    const fiscalReserveAlert = useMemo(() => {
-      if (isOrderTakerMode || isFiscalModeDisabled) return null;
-      if (!isFiscalDisplayScopeCurrent || !fiscalStatus.hasNCF) return null;
-      return getFiscalReserveAlert(fiscalStatus.remaining || 0, fiscalStatus.total || 0, fiscalCompliance);
-   }, [fiscalCompliance, fiscalStatus.hasNCF, fiscalStatus.remaining, fiscalStatus.total, isFiscalModeDisabled, isOrderTakerMode, isFiscalDisplayScopeCurrent]);
+      if (isOrderTakerMode || isFiscalModeDisabled || !isFiscalDisplayScopeCurrent || fiscalStatus.type !== requiredSaleFiscalType) return null;
+      if (fiscalStatus.reserveIssue) return { tone: 'critical', message: fiscalStatus.reserveIssue };
+      if (!fiscalStatus.reserveExhausted && (!fiscalStatus.hasNCF || !fiscalStatus.remaining)) return null;
+      return getFiscalReserveAlert(fiscalStatus.remaining || 0, fiscalStatus.total || 0, fiscalCompliance, requiredSaleFiscalType);
+   }, [fiscalCompliance, fiscalStatus, isFiscalModeDisabled, isOrderTakerMode, isFiscalDisplayScopeCurrent, requiredSaleFiscalType]);
 
-   const shouldShowFiscalReserveAlert = Boolean(
-      fiscalReserveAlert &&
-      cart.length === 0 &&
-      searchTerm.trim().length === 0
-   );
+   const shouldShowFiscalReserveAlert = Boolean(fiscalReserveAlert && searchTerm.trim().length === 0);
 
    const salesCatalogProducts = useMemo(() => {
       const nonSeedBusinessKeys = new Set<string>();
@@ -7403,11 +7405,19 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       if (processedCart.some(item => item.quantity < 0)) types.add(resolveCreditNoteFiscalCode(fiscalCompliance.mode));
       for (const type of types) {
          await db.assertFiscalIssuerAuthority(type);assertAdmissionCurrent?.();
-         const allocation=v3Operational&&fiscalCompliance.mode==='ECF'?await fiscalWorkflowV2Client.checkoutFiscalStatus(type):null;
+         const allocation = v3Operational && fiscalCompliance.mode === 'ECF'
+            ? await fiscalWorkflowV2Client.checkoutFiscalStatus(type).catch(error => {
+               const message = getFiscalCheckoutReserveIssue(type, error instanceof Error ? error.message : undefined);
+               throw message ? new Error(message, { cause: error }) : error;
+            })
+            : null;
          assertAdmissionCurrent?.();
          const canIssue=allocation?allocation.remaining>0:await db.canRequestMoreNCF(type, terminalId, activeTerminalConfig);assertAdmissionCurrent?.();
          if (!canIssue) {
-            throw new Error(`No hay un lote fiscal ${type} vigente, descargado y asignado a esta terminal. La facturación está bloqueada.`);
+            const issue = allocation && allocation.total > 0
+               ? getFiscalCheckoutReserveIssue(type, 'OFFLINE_FISCAL_RANGE_EXHAUSTED_CONFIRMED')
+               : undefined;
+            throw new Error(issue || `Esta caja no tiene un rango ${type} vigente y disponible. Sincroniza la caja o consulta al supervisor.`);
          }
       }
    };
@@ -7696,9 +7706,16 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
           if(!isMaster)throw Error('El cobro de mesas sin ERP debe realizarse en la caja Master que conserva la cuenta.');
           if(activePaymentFraction)throw Error('La reserva fiscal offline admite el cobro completo de la mesa; esta cuenta tiene pagos fraccionados pendientes.');
           if(offlineAvailable)throw Error('La cuenta no reúne las condiciones del cobro fiscal offline. Conserva la cuenta y revisa su configuración.');
-          const readiness=await fiscalWorkflowV2Client.offlineReadiness();throw Error(readiness.reason==='FISCAL_RANGE_EXHAUSTED'?'Se agotaron los comprobantes fiscales asignados a esta caja. No se realizó ningún pago.':readiness.reason==='FISCAL_RANGE_EXPIRED'?'El rango fiscal asignado está vencido. No se realizó ningún pago.':`La caja todavía no tiene preparada su autorización fiscal offline (${readiness.code||readiness.reason}). Conserva la cuenta; no se realizó ningún pago.`);
         }
-        throw Error('No se puede cobrar sin la autorización fiscal vigente del ERP. Sincroniza y vuelve a intentar; no se realizó ningún pago.');
+        if (delegatedFiscalCheckout && !offlineAvailable) {
+          const readiness = await fiscalWorkflowV2Client.offlineReadiness();
+          const reason = readiness.code || readiness.reason;
+          const issue = ['FISCAL_TERMINAL_AUTH_REQUIRED', 'MISSING_AUTHORIZATION'].includes(reason)
+             ? getFiscalCheckoutReserveIssue(requiredSaleFiscalType, reason)
+             : undefined;
+          throw Error(`${issue || `No se pudo verificar la reserva ${requiredSaleFiscalType} de esta caja. Sincroniza la caja o consulta al supervisor.`} No se registró ningún pago.`);
+        }
+        throw Error('No se pudo validar la autorización fiscal para esta operación. Sincroniza la caja o consulta al supervisor. No se registró ningún pago.');
       }
       if (recoveredLocalPayments && (!newFiscalCheckout || !offlineFiscalCheckout || dispatchCheckout)) {
          throw Error('FISCAL_WORKFLOW_CHECKOUT_RECONCILIATION_REQUIRED');
@@ -10089,7 +10106,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                      <div className="flex items-start gap-2.5">
                         <AlertTriangle size={17} className="mt-0.5 shrink-0" />
                         <div className="min-w-0">
-                           <p className="text-[10px] font-black uppercase tracking-[0.18em]">Reserva fiscal baja</p>
+                           <p className="text-[10px] font-black uppercase tracking-[0.18em]">{fiscalReserveAlert.tone === 'critical' ? 'Comprobantes fiscales' : 'Reserva fiscal baja'}</p>
                            <p className="mt-1 text-xs font-black leading-snug">{fiscalReserveAlert.message}</p>
                         </div>
                      </div>
@@ -10886,7 +10903,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                setReturnToTableMapAfterPayment(false);
                onOpenTableMap();
             }
-         }} paymentOperationId={activeV3Reservation?.claimId} paymentIdNamespace={(():string=>{const cartKey=currentFiscalCheckoutCartIdentity();if(!paymentAttemptRef.current||paymentAttemptRef.current.cartKey!==cartKey)paymentAttemptRef.current={cartKey,id:stableCheckoutAttemptId(cartKey,()=>createUuid())};return paymentAttemptRef.current.id;})()} paymentOperationDate={activeV3Reservation?.invoiceDate} onFiscalAttemptClosed={onFiscalAttemptClosed} offlineFiscalReserve={offlineFiscalReserveInfo} amountChangeNotice={amountChangeNotice} beforePaymentEffects={beforeV3PaymentEffects} validatePaymentAuthority={validatePaymentModalAuthority} onConfirm={handlePaymentConfirm} themeColor={config.themeColor} customer={effectiveSelectedCustomer} isDelinquent={isDelinquent} users={users} roles={roles} isMaster={isMaster} currentUser={currentUser} isRestaurantMode={isRestaurantMode} isInstallmentPayment={isIntermediateFractionPayment} />}
+         }} paymentOperationId={activeV3Reservation?.claimId} paymentIdNamespace={(():string=>{const cartKey=currentFiscalCheckoutCartIdentity();if(!paymentAttemptRef.current||paymentAttemptRef.current.cartKey!==cartKey)paymentAttemptRef.current={cartKey,id:stableCheckoutAttemptId(cartKey,()=>createUuid())};return paymentAttemptRef.current.id;})()} paymentOperationDate={activeV3Reservation?.invoiceDate} onFiscalAttemptClosed={onFiscalAttemptClosed} offlineFiscalReserve={offlineFiscalReserveInfo} fiscalReserveWarning={fiscalReserveAlert?.tone === 'warning' ? fiscalReserveAlert.message : undefined} amountChangeNotice={amountChangeNotice} beforePaymentEffects={beforeV3PaymentEffects} validatePaymentAuthority={validatePaymentModalAuthority} onConfirm={handlePaymentConfirm} themeColor={config.themeColor} customer={effectiveSelectedCustomer} isDelinquent={isDelinquent} users={users} roles={roles} isMaster={isMaster} currentUser={currentUser} isRestaurantMode={isRestaurantMode} isInstallmentPayment={isIntermediateFractionPayment} />}
          {showLoyaltyModal && <LoyaltyScanModal onClose={() => setShowLoyaltyModal(false)} onScan={handleLoyaltyScan} />}
          {showTableSellerModal && activeTable && <TableSellerModal
             tableName={activeTable.nombre || activeTable.name || 'Mesa'}
