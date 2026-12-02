@@ -7,9 +7,15 @@ export function configuredFiscalBaseCurrency(config:{currencies?:Array<{code:str
 export function assertDopFiscalSettlement(source:Record<string,any>):void {
  const fail=():never=>{throw Error('FISCAL_WORKFLOW_SETTLEMENT_INVALID');};
  const round=(value:number)=>Math.round((value+Number.EPSILON)*100)/100;
- const cents=(value:any):number=>{if(typeof value!=='number'||!Number.isFinite(value)||value<0||Math.abs(value-round(value))>.000001)fail();return value;};
- const aliases=(row:Record<string,any>,keys:string[])=>{
-  const present=keys.map(key=>row[key]).filter(value=>value!==undefined&&value!==null&&value!=='');
+ const cents=(value:any):number=>{
+  if(typeof value!=='number'||!Number.isFinite(value)||value<0)fail();
+  const rounded=round(value);
+  if(Math.abs(value-rounded)>.000001)fail();
+  return rounded;
+ };
+ const aliases=(row:Record<string,any>,keys:string[],normalize?:(value:any)=>number)=>{
+  const values=keys.map(key=>row[key]).filter(value=>value!==undefined&&value!==null&&value!=='');
+  const present=normalize?values.map(normalize):values;
   if(present.some(value=>value!==present[0]))fail();return present[0];
  };
  if(source.currency!==undefined&&source.currency!=='DOP'||source.exchangeRate!==undefined&&source.exchangeRate!==1)fail();
@@ -31,10 +37,10 @@ export function assertDopFiscalSettlement(source:Record<string,any>):void {
   if(Math.abs(round(original*rate)-amount)>.01)fail();
   const deferred=payment.method==='CREDIT';
   const expectedApplied=deferred?0:round(Math.min(amount,remaining));
-  const explicitApplied=aliases(payment,['amountApplied','appliedAmount','applied_amount']);
-  if(explicitApplied!==undefined&&(!deferred&&cents(explicitApplied)!==expectedApplied||deferred&&cents(explicitApplied)!==0&&explicitApplied!==amount))fail();
-  const expectedChange=deferred?0:round(amount-expectedApplied),explicitChange=aliases(payment,['changeAmount','change_amount']);
-  if(explicitChange!==undefined&&cents(explicitChange)!==expectedChange)fail();
+  const explicitApplied=aliases(payment,['amountApplied','appliedAmount','applied_amount'],cents);
+  if(explicitApplied!==undefined&&explicitApplied!==expectedApplied&&(!deferred||explicitApplied!==amount))fail();
+  const expectedChange=deferred?0:round(amount-expectedApplied),explicitChange=aliases(payment,['changeAmount','change_amount'],cents);
+  if(explicitChange!==undefined&&explicitChange!==expectedChange)fail();
   const changeCode=aliases(payment,['changeCurrencyCode','change_currency_code']);
   if(changeCode!==undefined&&changeCode!=='DOP')fail();
   remaining=round(Math.max(0,remaining-amount));
@@ -49,14 +55,14 @@ export function assertDopFiscalSettlement(source:Record<string,any>):void {
  const expectedCode=codes.length===1?codes[0]:foreign.length?undefined:received>0?'DOP':undefined;
  const expectedRate=codes.length===1&&rates.length===1?rates[0]:!foreign.length&&received>0?1:undefined;
  const expectedOriginal=codes.length===1?round(foreign.reduce((sum,row)=>sum+row.original,0)):!foreign.length&&received>0?received:undefined;
- const summary:[string[],any][]=[
+ const summary:[string[],any,((value:any)=>number)?][]=[
   [['settlementCurrencyCode','settlement_currency_code'],expectedCode],
   [['settlementExchangeRate','settlement_exchange_rate'],expectedRate],
-  [['settlementReceivedOriginal','settlement_received_original'],expectedOriginal],
-  [['settlementReceivedBase','settlement_received_base'],received],
-  [['settlementAppliedBase','settlement_applied_base'],applied],
-  [['settlementChangeBase','settlement_change_base'],change],
+  [['settlementReceivedOriginal','settlement_received_original'],expectedOriginal,cents],
+  [['settlementReceivedBase','settlement_received_base'],received,cents],
+  [['settlementAppliedBase','settlement_applied_base'],applied,cents],
+  [['settlementChangeBase','settlement_change_base'],change,cents],
   [['settlementChangeCurrencyCode','settlement_change_currency_code'],change>0?'DOP':undefined],
  ];
- for(const [keys,expected] of summary){const value=aliases(source,keys);if(value!==undefined&&value!==expected)fail();}
+ for(const [keys,expected,normalize] of summary){const value=aliases(source,keys,normalize);if(value!==undefined&&value!==expected)fail();}
 }
