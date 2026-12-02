@@ -58,11 +58,13 @@ fun main() {
         check(durable.isEmpty())
         val winner = if (results[0] == 200) a else b
         val loser = if (results[0] == 200) b else a
-        check(send(winner, "on", false, "event-winner").first == 200)
+        val saved = send(winner, "on", false, "event-winner")
+        check(saved.first == 200 && saved.second.getString("mutationId") == "event-winner")
         val duplicate = send(loser, "on", false, "event-loser")
         check(duplicate.first == 409 && duplicate.second.getString("code") == "CUSTOMER_DUPLICATE")
         check(duplicate.second.getJSONArray("customerIds").getString(0) == winner.getString("id"))
-        check(send(winner, "on", false, "event-winner").first == 200)
+        val replayed = send(winner, "on", false, "event-winner")
+        check(replayed.first == 200 && replayed.second.getString("mutationId") == "event-winner")
         check(durable.size == 1)
         check(send(loser, "off", false, "event-disabled").first == 200)
         val samePhone = customer("phone", "", "1-809-555-0100")

@@ -1866,7 +1866,7 @@ object ClicPOSMasterHttpServer {
                 return
             }
             writeResponse(socket, 200, JSONObject().put("success", true).put("customer", customer)
-                .put("customers", currentCustomers).put("revision", restaurantRevision.get()).toString())
+                .put("mutationId", mutationId).put("customers", currentCustomers).put("revision", restaurantRevision.get()).toString())
             return
         }
         val sameId = (0 until currentCustomers.length()).mapNotNull { currentCustomers.optJSONObject(it) }
@@ -1931,6 +1931,7 @@ object ClicPOSMasterHttpServer {
         writeResponse(socket, 200, JSONObject()
             .put("success", true)
             .put("customer", JSONObject(customer.toString()))
+            .put("mutationId", mutationId.takeIf { it.isNotBlank() })
             .put("customers", JSONArray(nextCustomers.toString()))
             .put("revision", restaurantRevision.get())
             .toString())

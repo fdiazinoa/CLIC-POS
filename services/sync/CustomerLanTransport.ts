@@ -42,7 +42,7 @@ export async function writeLanCustomer(
         validateResponse: data => {
             validateLegacySuccessResponse(data);
             if (phase === 'reserve' ? data.reserved !== true
-                : data.customer?.id !== customer.id || !Array.isArray(data.customers)) {
+                : !mutation || data.mutationId !== mutation.id || data.customer?.id !== customer.id || !Array.isArray(data.customers)) {
                 throw new Error('CUSTOMERS_ACK_REQUIRED');
             }
         },
@@ -57,8 +57,10 @@ export async function writeLanCustomer(
             throw Object.assign(new CustomerDuplicateError(ids), { code: CUSTOMER_IDENTITY_CONFLICT });
         }
         // Another in-flight reservation is temporary. Scope mismatch requires operator review.
-        throw new Error(result.data?.code === 'CUSTOMER_SCOPE_MISMATCH'
-            ? '409 CUSTOMER_SCOPE_MISMATCH' : 'La ficha está siendo validada en la Caja Master. Intente nuevamente.');
+        if (['CUSTOMER_SCOPE_MISMATCH', 'CUSTOMER_MUTATION_MISMATCH'].includes(result.data?.code)) {
+            throw new Error(`409 ${result.data.code}`);
+        }
+        throw new Error('La ficha está siendo validada en la Caja Master. Intente nuevamente.');
     }
     if (!result.response.ok) throw new Error(`Master respondió HTTP ${result.response.status}`);
     if (phase === 'reserve') {
