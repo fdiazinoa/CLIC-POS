@@ -1362,7 +1362,7 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
             && offlineManualCashEvidence(paymentsToConfirm[0], baseCurrency.code)) {
             paymentsToConfirm = buildPaymentSettlementSummary(paymentsToConfirm, effectiveTotalToPay, baseCurrency.code).payments;
          }
-         // Keep the modal draft stable until the cashier confirms the validated local sale.
+         // Keep the local tender stable until the validated payment is persisted.
          if (!newLocalPayment) setPayments(paymentsToConfirm);
          }
 
@@ -1389,17 +1389,19 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
                }
             };
             assertLocalConfirmation();
-            clearSlowProcessTimer();
-            const confirmed = await clicConfirm(`Confirma que recibiste los pagos seleccionados para esta venta de ${currencySymbol}${effectiveTotalToPay.toFixed(2)}.`, {
-               title: 'Confirmar pago recibido', confirmLabel: 'Confirmar pago recibido', cancelLabel: 'Volver',
-            });
-            localConfirmationDeclined = !confirmed;
-            if (confirmed) {
-               onAccepted();
+            if (recoveringPayment) {
+               clearSlowProcessTimer();
+               const confirmed = await clicConfirm('Confirma que ya recibiste los pagos de este intento. Se recuperará la misma venta.', {
+                  title: 'Recuperar cobro interrumpido', confirmLabel: 'Ya recibí los pagos', cancelLabel: 'Volver',
+               });
+               localConfirmationDeclined = !confirmed;
+               if (!confirmed) return false;
                assertLocalConfirmation();
                startSlowProcessTimer();
             }
-            return confirmed;
+            // Finalizar Venta is the cashier's confirmation for a new tender.
+            onAccepted();
+            return true;
          }) : undefined;
 
          try {
