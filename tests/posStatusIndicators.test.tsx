@@ -5,6 +5,12 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { readFileSync } from 'node:fs';
 import { FiscalStatusBadge, SyncStatusBadge, TicketStatusControls, TicketTotalStatusRow } from '../components/POSStatusIndicators';
 
+test('the fiscal badge reserves exhaustion for a verified empty block', () => {
+  const status = { type: 'E32', hasNCF: false };
+  assert.match(renderToStaticMarkup(<FiscalStatusBadge visible allowed={false} status={status} />), /Sin secuencia/);
+  assert.match(renderToStaticMarkup(<FiscalStatusBadge visible allowed={false} status={{ ...status, reserveExhausted: true }} />), /Agotado/);
+});
+
 test('all E32 badge variants distinguish a failed fiscal check from exhaustion', () => {
   const status = { type: 'E32', hasNCF: false, verificationUnavailable: true };
   for (const variant of [{ inline: true }, { compact: true }, { compact: true, short: true }]) {
@@ -26,12 +32,12 @@ test('sync preserves Online, pending, blocked and offline precedence and error c
   assert.match(renderSync(true, 0, 0, true), /text-amber-600/);
   assert.match(renderSync(true), /role="status"/);
 });
-test('fiscal status retains terminal, pool, global and exhausted text and disabled visibility', () => {
+test('fiscal status retains terminal, pool, global and missing-sequence text and disabled visibility', () => {
   const badge = (visible: boolean, hasNCF: boolean, isTerminalBlock = false, isUsingPool = false) => renderToStaticMarkup(<FiscalStatusBadge compact visible={visible} allowed={hasNCF} status={{ type: 'B02', hasNCF, isTerminalBlock, isUsingPool }} />);
   assert.match(badge(true, true, true, true), /B02 Bloque Terminal/);
   assert.match(badge(true, true, false, true), /Reservado en Pool/);
   assert.match(badge(true, true), /Lote Global Activo/);
-  assert.match(badge(true, false), /Agotado/);
+  assert.match(badge(true, false), /Sin secuencia/);
   assert.match(badge(true, false), /text-red-600/);
   assert.equal(badge(false, true), '');
 });

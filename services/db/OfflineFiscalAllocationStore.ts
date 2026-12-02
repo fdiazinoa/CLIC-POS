@@ -380,6 +380,7 @@ export async function allocationAvailability(sql:SQL,local:OfflineFiscalLocalAut
  const proof=await readAllocation(sql,local);if(!proof)return null;
  const remaining:Record<string,number>={},total:Record<string,number>={};let lastError:unknown;
  const members = proof.authority.allocations.filter(member => !type || member.ncfType === type);
+ let confirmedExhausted = 0;
  // The caller holds the native transaction for the entire scan. Use the same config for each member.
  const config = members.length ? await measureSettingsReturnQa('fiscal.allocationAvailabilityConfig',
   () => document<BusinessConfig>(sql,'config','current')) : undefined;
@@ -393,8 +394,28 @@ export async function allocationAvailability(sql:SQL,local:OfflineFiscalLocalAut
    remaining[member.ncfType]=(remaining[member.ncfType]||0)+planned.remaining;
    total[member.ncfType]=(total[member.ncfType]||0)+member.end-member.start+1;
   }
-  catch(error){lastError=error;}
+  catch(error){
+   lastError=error;
+   if (type && error instanceof Error && error.message === 'OFFLINE_FISCAL_RANGE_EXHAUSTED') {
+    // An end+1 reservation marker alone does not prove consumption. Use the final
+    // immutable receipt from this exact allocation before reporting it as exhausted.
+    const ncf = formatFiscalNumber(member.ncfType as any, member.prefix, member.end);
+    const receiptId = JSON.stringify(['DOMINICAN_ECF_V1', proof.authority.issuerRnc, ncf]);
+    const receipt = await row(sql, `SELECT 1 FROM documents
+     WHERE collection_name='nativeFiscalReservations' AND doc_id=?
+       AND json_extract(data,'$.identityStatus')='PROVEN_ISSUER_RNC'
+       AND json_extract(data,'$.number')=? AND json_extract(data,'$.allocationId')=?
+       AND json_extract(data,'$.terminalId')=? AND json_extract(data,'$.fiscalRangeId')=?
+       AND json_extract(data,'$.issuerRnc')=? AND json_extract(data,'$.prefix')=?
+       AND json_extract(data,'$.tenantId')=? AND json_extract(data,'$.companyId')=?
+       AND json_type(data,'$.transactionId')='text' AND length(json_extract(data,'$.transactionId'))>0`,
+    [receiptId, member.end, member.allocationId, local.scope.terminalId, member.fiscalRangeId,
+     proof.authority.issuerRnc, member.prefix, local.scope.tenantId, local.scope.companyId]);
+    if (receipt) confirmedExhausted++;
+   }
+  }
  }
+ if (members.length > 0 && confirmedExhausted === members.length) allocationFail('OFFLINE_FISCAL_RANGE_EXHAUSTED_CONFIRMED');
  if(!Object.values(remaining).some(n=>n>0)&&lastError)throw lastError;
  return {authorizationId:proof.authority.authorizationId,remaining,total};
 }
