@@ -108,6 +108,26 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
          }
          if (local?.allocation && (local.phase === 'PREPARED' || local.phase === 'EFFECT_POSSIBLE')) {
             const ncf = local.allocation.ncf;
+            if (local.localConfirmedPayments) {
+               setNote('El pago de este intento está confirmado. Abre el mismo carrito y recupera la venta sin volver a cobrar.');
+               return;
+            }
+            if (local.phase === 'PREPARED' && local.localTenderDraft) {
+               const operator = await requestSupervisor('ALLOCATION');
+               if (!operator) return;
+               const declined = await clicConfirm(`Confirma que no se recibió ningún pago del intento ${ncf}. Si hubo un pago o tienes dudas, consérvalo para recuperar la misma venta.`, {
+                  title: 'Cerrar sin pago recibido',
+                  confirmLabel: 'No se recibió el pago',
+                  cancelLabel: 'Volver',
+               });
+               if (!declined) return;
+               await fiscalWorkflowV2Client.declineLocalPaymentConfirmation(local, {
+                  userId: operator.userId, pin: operator.pin, confirmedNoPayment: true,
+               });
+               setNote(`Se cerró el intento. El e-NCF ${ncf} queda disponible si la reserva fiscal sigue vigente.`);
+               setSnapshot(await readSnapshot());
+               return;
+            }
             const markerOnly = offlineMarkerOnlyPaymentId(local);
             const paidPossible = local.phase === 'EFFECT_POSSIBLE';
             if (paidPossible && !local.manualCashPayment && !markerOnly) {
@@ -326,7 +346,7 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
             </div>
             <p className="mt-3 flex items-start gap-2 rounded-xl border border-gray-200 bg-white px-4 py-3 text-[11px] font-medium leading-relaxed text-gray-500">
                <ShieldAlert size={14} className="mt-0.5 shrink-0 text-gray-400" />
-               «Cerrar intento pendiente» verifica si el intento dejó efectos. En esta caja, un supervisor puede confirmar que no se recibió efectivo para cerrar una reserva local. Los demás intentos con posible cobro requieren conciliación. Este botón conserva el historial fiscal.
+               «Cerrar intento pendiente» verifica si el intento dejó efectos. En esta caja, un supervisor puede confirmar que no se recibió el pago para cerrar una reserva local. Los demás intentos con posible cobro requieren conciliación. Este botón conserva el historial fiscal.
             </p>
          </div>
       </div>
