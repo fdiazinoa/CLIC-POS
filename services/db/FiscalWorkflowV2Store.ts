@@ -11,12 +11,15 @@ import {matchesPreparedRecovery,hasPreparedSalePermit} from '../fiscal/FiscalWor
 import {fiscalWorkflowScopeKey} from '../fiscal/FiscalWorkflowV2Types';
 import {createUuid} from '../../utils/uuid';
 import {financialIdentity} from './LargeMasterSyncV3FinancialRetention';
-import type {Transaction} from '../../types';
+import type {PaymentEntry,Transaction} from '../../types';
 import type {FiscalWorkflowCheckoutV2,FiscalWorkflowPermitV2,FiscalWorkflowStateV2,FiscalWorkflowStore,FiscalWorkflowBirthV2,FiscalWorkflowReserveOptions} from '../fiscal/FiscalWorkflowV2Types';
 import {ABSOLUTE_FISCAL_RECOVERY_SCHEMA,absoluteFiscalRecoveryCandidate,releaseAbsoluteFiscalAttempt,type AbsoluteFiscalRecoveryCandidate} from './AbsoluteFiscalRecoveryStore';
 import type {FiscalWorkflowScope,OfflineFiscalPaymentEvidence} from '../fiscal/FiscalWorkflowV2Types';
 import {isRecoverableManualCash} from '../fiscal/OfflineManualCashPayment';
 import { assertDeclinedAzulPayment } from './FiscalWorkflowRetirementStore';
+import {localTenderSnapshot,sameLocalTenderSnapshot,hasSameLocalCheckoutIdentity} from '../fiscal/LocalOfflinePaymentEvidence';
+import {resolvePaymentMethodTypeForRuntime} from '../../utils/creditRules';
+import {allowsDefaultPaymentMethods} from '../../utils/erpPaymentMethods';
 import {allocationRetirementTable,OFFLINE_ALLOCATION_RETIREMENT_SCHEMA,supportsOfflineCashRetirement,sameRetainedManualCash,isRetiredOfflineMarkerPayment,retireOfflineAllocation} from './OfflineFiscalAllocationRetirementStore';
 type Connection={execute(sql:string,transaction?:boolean):Promise<any>;run(sql:string,params?:any[],transaction?:boolean):Promise<any>;query(sql:string,params?:any[]):Promise<{values?:any[]}>};
 export const FISCAL_WORKFLOW_V2_SCHEMA=`
@@ -184,6 +187,83 @@ export class NativeFiscalWorkflowV2Store implements FiscalWorkflowStore {
  async revokeAllocations(scopeKey:string){await this.transaction(async sql=>{await sql.run("UPDATE pos_offline_fiscal_allocations_v2 SET revoked=1 WHERE scope_key=? OR ?='*'",[scopeKey,scopeKey],false);});}
  async revokeOfflineLeases(scopeKey:string){await this.transaction(async sql=>{await sql.run("UPDATE pos_offline_fiscal_leases_v1 SET revoked=1 WHERE scope_key=? OR ?='*'",[scopeKey,scopeKey],false);});}
  async reserveCheckout(scopeKey:string,cartIdentity:string,selection?:{operationKind:'RETURN'|'VOID';originalReference:NonNullable<FiscalWorkflowPermitV2['originalReference']>},operationId?:string,options?:FiscalWorkflowReserveOptions):Promise<FiscalWorkflowCheckoutV2>{return this.transaction(sql=>reserveFiscalWorkflowCheckoutInTransaction(sql,scopeKey,cartIdentity,selection,operationId,options));}
+ /** Stage the exact tender terms before the cashier can confirm receipt. */
+ async stageLocalPaymentConfirmation(expected:FiscalWorkflowCheckoutV2,payments:readonly PaymentEntry[]):Promise<void>{
+  await this.writeLocalPaymentConfirmation(expected,payments,false);
+ }
+ /** One native transaction promotes the entire staged snapshot or leaves it awaiting confirmation. */
+ async markLocalPaymentsPossible(expected:FiscalWorkflowCheckoutV2,payments:readonly PaymentEntry[]):Promise<void>{
+  await this.writeLocalPaymentConfirmation(expected,payments,true);
+ }
+ private async writeLocalPaymentConfirmation(expected:FiscalWorkflowCheckoutV2,payments:readonly PaymentEntry[],confirm:boolean):Promise<void>{
+  const snapshot=localTenderSnapshot(payments);
+  if(!snapshot)throw Error('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
+  const original=JSON.stringify(expected);
+  expected=JSON.parse(original) as FiscalWorkflowCheckoutV2;
+  await this.transaction(async sql=>{
+   const checkoutId=expected.checkoutId;
+   await assertNotRetired(sql,checkoutId);
+   await assertNotAbandoned(sql,checkoutId);
+   const row=one(await sql.query(
+    'SELECT c.checkout_json FROM pos_fiscal_checkout_current_v2 p JOIN pos_fiscal_checkouts_v2 c ON c.checkout_id=p.checkout_id AND c.scope_key=p.scope_key WHERE p.scope_key=? AND p.checkout_id=?',
+    [expected.scopeKey,checkoutId]));
+   if(!row)fail();
+   const checkout=JSON.parse(row.checkout_json) as FiscalWorkflowCheckoutV2;
+   if(!hasSameLocalCheckoutIdentity(expected,checkout)||!supportsOfflineCashRetirement(checkout))fail();
+   // Staged local confirmation must remain eligible for the existing audited release if unpaid.
+   if(JSON.parse(checkout.cartIdentity).items.some((line: {isReturnLine?:boolean;inventoryPresentation?:unknown;quantity:number})=>
+    line.isReturnLine||line.inventoryPresentation||!(Number(line.quantity)>0)))
+    throw Error('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
+   if(confirm&&checkout.phase==='EFFECT_POSSIBLE'&&checkout.localConfirmedPayments
+    && sameLocalTenderSnapshot(checkout.localConfirmedPayments,snapshot)
+    && JSON.stringify(checkout.paymentIds)===JSON.stringify(snapshot.map(payment=>payment.id)))return;
+   if(checkout.phase!=='PREPARED'||checkout.paymentIds.length||checkout.manualCashPayment||checkout.localConfirmedPayments
+    || row.checkout_json!==original)throw Error('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
+   if(checkout.localTenderDraft){
+    if(!sameLocalTenderSnapshot(checkout.localTenderDraft,snapshot))throw Error('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
+    if(!confirm)return;
+   }else if(confirm)throw Error('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
+   for(const payment of snapshot)if(await isRetiredOfflineMarkerPayment(sql,payment.id))throw Error('OFFLINE_FISCAL_ABANDONED');
+   const paymentIds=snapshot.map(payment=>payment.id);
+   const ids=paymentIds.map(()=>'?').join(',');
+   if(one(await sql.query(`SELECT 1 FROM payment_intents_v2 WHERE transaction_id=? OR payment_id IN (${ids}) LIMIT 1`,[checkout.transactionId,...paymentIds]))
+    ||one(await sql.query('SELECT 1 FROM pos_dispatch_precharge_v1 WHERE checkout_id=? OR transaction_id=? LIMIT 1',[checkoutId,checkout.transactionId]))
+    ||one(await sql.query('SELECT 1 FROM pos_tracking_operations_v1 WHERE checkout_id=? OR transaction_id=? LIMIT 1',[checkoutId,checkout.transactionId])))
+    throw Error('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
+   const proof=await assertAllocationCheckout(sql,checkout,false,true);
+   const config=proof.planned.config;
+   const enabledMethods=(config.paymentMethods||[]).filter(method=>method.isEnabled);
+   for(const payment of snapshot){
+    const method=enabledMethods.find(candidate=>candidate.id===payment.methodId);
+    const useDefault=enabledMethods.length===0&&allowsDefaultPaymentMethods(config)
+     && ['CASH','CARD','QR'].includes(payment.method)&&payment.methodId===payment.method;
+    if(!useDefault&&(!method||method.integrationMode==='INTEGRATED'||method.integrationId
+     ||method.integration&&method.integration!=='NONE'
+     ||resolvePaymentMethodTypeForRuntime(method.type,method.name,method.id)!==payment.method))
+     throw Error('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
+   }
+   if(!confirm){
+    checkout.localTenderDraft=snapshot;
+    await sql.run("UPDATE pos_fiscal_checkouts_v2 SET checkout_json=? WHERE checkout_id=? AND phase='PREPARED' AND checkout_json=?",
+     [JSON.stringify(checkout),checkoutId,original],false);
+    if(Number(one(await sql.query('SELECT changes() AS n'))?.n)!==1)fail();
+    return;
+   }
+   delete checkout.localTenderDraft;
+   const saleDate=new Date(proof.now).toISOString();
+   checkout.offlineEffectAt=saleDate;
+   checkout.offlineSaleDate=saleDate;
+   checkout.localConfirmedPayments=snapshot;
+   if(snapshot.length===1&&isRecoverableManualCash(snapshot[0]))checkout.manualCashPayment=snapshot[0];
+   checkout.phase='EFFECT_POSSIBLE';
+   checkout.paymentIds=paymentIds;
+   await sql.run("UPDATE pos_fiscal_pending_numbers_v2 SET state='EFFECT_POSSIBLE' WHERE checkout_id=? AND state='PREPARED'",[checkoutId],false);
+   if(Number(one(await sql.query('SELECT changes() AS n'))?.n)!==1)fail();
+   await sql.run("UPDATE pos_fiscal_checkouts_v2 SET phase='EFFECT_POSSIBLE',checkout_json=? WHERE checkout_id=? AND phase='PREPARED' AND checkout_json=?",
+    [JSON.stringify(checkout),checkoutId,original],false);
+   if(Number(one(await sql.query('SELECT changes() AS n'))?.n)!==1)fail();
+  });
+ }
  async markPaymentPossible(checkoutId:string,paymentId:string,evidence?:OfflineFiscalPaymentEvidence):Promise<void>{
   await this.transaction(async sql=>{
    await assertNotRetired(sql,checkoutId);
@@ -193,6 +273,7 @@ export class NativeFiscalWorkflowV2Store implements FiscalWorkflowStore {
    if(!row)fail();
    const checkout=JSON.parse(row.checkout_json) as FiscalWorkflowCheckoutV2;
    if(!['PREPARED','EFFECT_POSSIBLE'].includes(checkout.phase))fail();
+   if(checkout.localConfirmedPayments||checkout.localTenderDraft)throw Error('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
    if(checkout.allocation){
     const proof=await assertAllocationCheckout(sql,checkout,checkout.phase==='EFFECT_POSSIBLE'&&checkout.paymentIds.includes(paymentId),true);
     checkout.offlineEffectAt=checkout.offlineEffectAt||new Date(proof.now).toISOString();

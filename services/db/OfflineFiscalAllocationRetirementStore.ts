@@ -1,9 +1,11 @@
 import type { PaymentEntry, RoleDefinition, User } from '../../types';
+import {localTenderSnapshot} from '../fiscal/LocalOfflinePaymentEvidence';
 import { canAuthorizeOfflineFiscalRecovery } from '../../utils/offlineFiscalRecoveryPermission';
 import { cartDigest } from '../fiscal/FiscalWorkflowRetirement';
 import { isRecoverableManualCash, offlineMarkerOnlyPaymentId } from '../fiscal/OfflineManualCashPayment';
 import { offlineFiscalAuthorityFromConfig } from '../fiscal/OfflineFiscalLeaseContext';
-import { allocationHash, type OfflineFiscalAllocation } from '../fiscal/OfflineFiscalAllocation';
+import { allocationHash, validateOfflineFiscalAllocation, type OfflineFiscalAllocation } from '../fiscal/OfflineFiscalAllocation';
+import { offlineFiscalRecordIdentityMatches } from '../fiscal/OfflineFiscalLease';
 import { fiscalWorkflowScopeKey, type FiscalWorkflowCheckoutV2, type OfflineAllocationRetirementApproval, type OfflineAllocationRetirementResult, type OfflineMarkerSupervisorApproval } from '../fiscal/FiscalWorkflowV2Types';
 import { assertDeclinedAzulPayment, assertRetirementHasNoEffects, FISCAL_RETIREMENT_WRITER_SCHEMA } from './FiscalWorkflowRetirementStore';
 import { NATIVE_FISCAL_HISTORY_FIELDS } from './NativeFiscalReservation';
@@ -107,7 +109,8 @@ const legacyAllocationWriters = FISCAL_RETIREMENT_WRITER_SCHEMA
 
 const parentIdentityMatch = (value: string) => `EXISTS(SELECT 1 FROM ${table} r
  WHERE checkout_id=${value} COLLATE NOCASE OR transaction_id=${value} COLLATE NOCASE OR operation_id=${value} COLLATE NOCASE
- OR (substr(${value},46)='0' AND payment_prefix=substr(${value},1,45) COLLATE NOCASE))`;
+ OR (payment_prefix=substr(${value},1,45) COLLATE NOCASE
+     AND (substr(${value},46)='0' OR json_type(r.original_identity,'$.localTenderDraft')='array')))`;
 const parentJsonMatch = (value: string) => `CASE WHEN EXISTS(SELECT 1 FROM ${table} LIMIT 1)
  THEN EXISTS(SELECT 1 FROM json_tree(${value}) j WHERE j.type='text' AND ${parentIdentityMatch('j.value')}) ELSE 0 END`;
 const upgradedAllocationWriters = ['INSERT', 'UPDATE'].flatMap(event => {
@@ -133,7 +136,9 @@ export const OFFLINE_ALLOCATION_RETIREMENT_WRITER_SCHEMA = [legacyAllocationWrit
 
 export async function isRetiredOfflineMarkerPayment(sql: SQL, paymentId: string): Promise<boolean> {
     const match = /^([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}:payment:)\d+$/i.exec(paymentId);
-    return Boolean(match && await one(sql, `SELECT 1 FROM ${markerAttestation} WHERE payment_prefix=?`, [match[1]]));
+    return Boolean(match && await one(sql, `SELECT 1 FROM ${markerAttestation} WHERE payment_prefix=?
+        UNION ALL SELECT 1 FROM ${table} WHERE payment_prefix=? COLLATE NOCASE
+            AND json_type(original_identity,'$.localTenderDraft')='array' LIMIT 1`, [match[1], match[1]]));
 }
 
 export function supportsOfflineCashRetirement(checkout: FiscalWorkflowCheckoutV2): boolean {
@@ -218,6 +223,8 @@ export async function retireOfflineAllocation(sql: SQL, expected: FiscalWorkflow
     const payment = expected.manualCashPayment;
     const possiblePayment = phase === 'EFFECT_POSSIBLE';
     const marker = offlineMarkerOnlyPaymentId(expected);
+    const staged = expected.localTenderDraft === undefined ? null : localTenderSnapshot(expected.localTenderDraft);
+    if (expected.localTenderDraft !== undefined && !staged) reject();
     let supervisor: Awaited<ReturnType<typeof markerSupervisor>> | undefined;
     let confirmedUnpaidBy = typeof approval === 'string' ? approval : undefined;
     if (declinedAzulPaymentId) {
@@ -232,7 +239,15 @@ export async function retireOfflineAllocation(sql: SQL, expected: FiscalWorkflow
             confirmedUnpaidBy = supervisor.actor;
         } else if (!confirmedUnpaidBy || confirmedUnpaidBy.length < 2 || confirmedUnpaidBy.length > 120
             || !isRecoverableManualCash(payment, paymentIds[0])) reject();
-    } else if (phase !== 'PREPARED' || paymentIds.length || payment || expected.offlineEffectAt || typeof approval === 'object') reject();
+    } else {
+        if (phase !== 'PREPARED' || paymentIds.length || payment || expected.localConfirmedPayments || expected.offlineEffectAt) reject();
+        if (staged) {
+            if (!supportsOfflineCashRetirement(expected)) reject();
+            supervisor = await markerSupervisor(sql, approval && typeof approval === 'object' ? approval : reject());
+            confirmedUnpaidBy = supervisor.actor;
+        } else if (typeof approval === 'object') reject();
+    }
+    const audited = !declinedAzulPaymentId && (possiblePayment || Boolean(staged));
 
     const config = await one(sql, "SELECT data FROM documents WHERE collection_name='config' AND doc_id='current'", []);
     const local = await offlineFiscalAuthorityFromConfig(JSON.parse(config?.data ?? 'null'));
@@ -244,12 +259,20 @@ export async function retireOfflineAllocation(sql: SQL, expected: FiscalWorkflow
     const persisted = await one(sql, 'SELECT authority_json, binding_hash, revoked FROM pos_offline_fiscal_allocations_v2 WHERE authorization_id=? AND scope_key=?',
         [allocation.authorizationId, expected.scopeKey]);
     if (!persisted) reject();
-    if (marker && (persisted.revoked !== 0 || persisted.binding_hash !== local.bindingHash || expected.offlineBindingHash !== local.bindingHash
-        || allocation.environment !== local.environment || !/^E(?:31|32)\d{10}$/.test(allocation.ncf)
+    if (marker && (persisted.binding_hash !== local.bindingHash || expected.offlineBindingHash !== local.bindingHash)) reject();
+    if ((marker || staged) && (persisted.revoked !== 0 || allocation.environment !== local.environment || !/^E(?:31|32)\d{10}$/.test(allocation.ncf)
         || ![expected.checkoutId, expected.transactionId, expected.operationId].every(value => uuid.test(value))
         || cart.items.some((line: any) => line.isReturnLine || line.inventoryPresentation || !(Number(line.quantity)>0)))) reject();
     // An old or revoked authorization proves only the historical ownership of this attempt.
     const grant: OfflineFiscalAllocation = JSON.parse(persisted.authority_json);
+    if (staged) {
+        // Use the same historical-binding proof as allocation reads. The exact native checkout,
+        // issuer/device scope and immutable signed grant must still match.
+        const legacyBinding = persisted.binding_hash !== local.bindingHash;
+        if (legacyBinding ? !offlineFiscalRecordIdentityMatches(local, grant)
+            : expected.offlineBindingHash !== local.bindingHash) reject();
+        await validateOfflineFiscalAllocation(grant, local);
+    }
     const { authorityHash, ...unsigned } = grant;
     if (grant.authorizationId !== allocation.authorizationId || grant.contractVersion !== 2 || grant.authorizationKind !== 'OFFLINE_FISCAL_ALLOCATION_V2'
         || grant.issuerRnc !== local.issuerRnc || grant.environment !== local.environment || grant.provider !== 'MSELLER'
@@ -270,8 +293,8 @@ export async function retireOfflineAllocation(sql: SQL, expected: FiscalWorkflow
     if (await one(sql, 'SELECT 1 FROM pos_fiscal_permits_v2 WHERE transaction_id=? COLLATE NOCASE OR checkout_id=? COLLATE NOCASE LIMIT 1',
         [expected.transactionId, expected.checkoutId])) reject();
     if (await one(sql, 'SELECT 1 FROM pos_fiscal_return_attempts_v1 WHERE transaction_id=? COLLATE NOCASE LIMIT 1', [expected.transactionId])) reject();
-    const prefix = possiblePayment && !declinedAzulPaymentId ? paymentPrefix(paymentIds[0]) : null;
-    if (marker) await assertNoRelatedMarkerEffects(sql, expected, prefix!);
+    const prefix = declinedAzulPaymentId ? null : staged ? paymentPrefix(staged[0].id) : possiblePayment ? paymentPrefix(paymentIds[0]) : null;
+    if (!declinedAzulPaymentId && (marker || staged)) await assertNoRelatedMarkerEffects(sql, expected, prefix!);
     if (prefix && await one(sql, 'SELECT 1 FROM payment_intents_v2 WHERE substr(payment_id,1,length(?))=? COLLATE NOCASE LIMIT 1', [prefix, prefix])) reject();
 
     const aliases = [...new Set(Array.from({ length: 10 }, (_, index) => `${allocation.ncfType}${String(allocation.sequence).padStart(index + 1, '0')}`))];
@@ -284,15 +307,15 @@ export async function retireOfflineAllocation(sql: SQL, expected: FiscalWorkflow
     }
     const identity = { checkoutId: expected.checkoutId, transactionId: expected.transactionId };
     await assertRetirementHasNoEffects(sql, { ...identity, permitId: expected.operationId }, {
-        targetedQueues: true, fiscalNumberAliases: aliases, releasedPayments: declinedAzulPaymentId ? [declinedAzulPaymentId] : undefined, ...(marker ? { paymentPrefix: prefix! } : {}),
+        targetedQueues: true, fiscalNumberAliases: aliases, releasedPayments: declinedAzulPaymentId ? [declinedAzulPaymentId] : undefined, ...(!declinedAzulPaymentId && (marker || staged) ? { paymentPrefix: prefix! } : {}),
     });
     if (possiblePayment && !marker && !declinedAzulPaymentId) await assertRetirementHasNoEffects(sql, { ...identity, permitId: paymentIds[0] }, { targetedQueues: true });
     await abandonLinkedPreparations(sql, expected, possiblePayment);
 
     await sql.run(`INSERT INTO ${table}(checkout_id,scope_key,operation_id,transaction_id,ncf,original_identity,payment_prefix,actor,retired_at,reason)
         VALUES(?,?,?,?,?,?,?,?,?,?)`, [expected.checkoutId, expected.scopeKey, expected.operationId, expected.transactionId, allocation.ncf,
-        checkout.checkout_json, prefix, prefix ? confirmedUnpaidBy : null, new Date().toISOString(), prefix ? 'SUPERVISOR_CONFIRMED_UNPAID' : 'PREPARED_WITHOUT_EFFECTS'], false);
-    if (marker && supervisor) await sql.run(`INSERT INTO ${markerAttestation}
+        checkout.checkout_json, prefix, audited ? confirmedUnpaidBy : null, new Date().toISOString(), audited ? 'SUPERVISOR_CONFIRMED_UNPAID' : 'PREPARED_WITHOUT_EFFECTS'], false);
+    if (!declinedAzulPaymentId && marker && supervisor) await sql.run(`INSERT INTO ${markerAttestation}
         (checkout_id,transaction_id,operation_id,scope_key,device_id,authorization_id,authority_hash,ncf,payment_id,payment_prefix,supervisor_id,role_id,snapshot_sha256,reason)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'SUPERVISOR_CONFIRMED_NO_PAYMENT_AND_NO_LOCAL_EFFECTS')`,
         [expected.checkoutId, expected.transactionId, expected.operationId, expected.scopeKey, local.scope.deviceId, grant.authorizationId, authorityHash, allocation.ncf,
@@ -301,5 +324,5 @@ export async function retireOfflineAllocation(sql: SQL, expected: FiscalWorkflow
     if (Number((await one(sql, 'SELECT changes() AS n', []))?.n) !== 1) reject();
     await sql.run('DELETE FROM pos_fiscal_checkout_current_v2 WHERE scope_key=? AND checkout_id=?', [expected.scopeKey, expected.checkoutId], false);
     if (Number((await one(sql, 'SELECT changes() AS n', []))?.n) !== 1) reject();
-    if (marker) return { paymentId: marker };
+    if (marker || staged) return { paymentId: marker ?? staged![0].id };
 }

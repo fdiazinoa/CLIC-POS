@@ -8,10 +8,11 @@ import { setModifierQuantitiesSupported } from '../../utils/modifierQuantitiesCa
 import type {OfflineFiscalAllocation} from './OfflineFiscalAllocation';
 import {cartDigest,isExpiredPrepared,retirementReason,validateRetirementReceipt} from './FiscalWorkflowRetirement';
 import {fiscalWorkflowScopeKey,offlineFiscalAllocationRefillKey} from './FiscalWorkflowV2Types';
-import type {FiscalRetirementProof,FiscalRetirementRecord,OfflineFiscalPaymentEvidence,OfflineAllocationRetirementApproval} from './FiscalWorkflowV2Types';
+import type {FiscalRetirementProof,FiscalRetirementRecord,OfflineFiscalPaymentEvidence,OfflineAllocationRetirementApproval,OfflineMarkerSupervisorApproval} from './FiscalWorkflowV2Types';
 import {matchesPreparedRecovery,hasPreparedSalePermit} from './FiscalWorkflowCheckoutRecovery';
 import {hasFiscalWorkflowCapability,observeFiscalWorkflowCapability} from './FiscalWorkflowV2Capability';
-import type {Transaction} from '../../types';
+import type {PaymentEntry,Transaction} from '../../types';
+import {hasSameLocalCheckoutIdentity,localTenderSnapshot,recoverableLocalTenders,sameLocalTenderSnapshot} from './LocalOfflinePaymentEvidence';
 import {dbAdapter} from '../db';
 import {createUuid} from '../../utils/uuid';
 import {forgetStableCheckoutAttemptIdIfMatches,stableCheckoutAttemptId} from '../../utils/checkoutAttemptIdentity';
@@ -673,7 +674,39 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
   const p=data.permits[0] as FiscalWorkflowPermitV2;if(!contexts(p.scope,scopeOf(auth.descriptor))||p.operationKind!==operationKind||json(p.originalReference)!==json(originalReference)||p.authorityHash!==data.authorityHash)fail();
   auth.assertCurrent();await native.savePermits(operationKey,requestOperationId,[p]);const checkout=await native.reserveCheckout(scopeKey,cartIdentity,{operationKind,originalReference},operationId,{requirePermit:true,authorityHash:p.authorityHash});auth.assertCurrent();return checkout;
  },
- async recordPayment(checkout:FiscalWorkflowCheckoutV2,paymentId:string,evidence?:OfflineFiscalPaymentEvidence){const native=store();if(!native)fail();let markError:unknown;try{await native.markPaymentPossible(checkout.checkoutId,paymentId,evidence);}catch(error){if(error instanceof Error&&error.message==='OFFLINE_FISCAL_MANUAL_CASH_CHANGED')throw error;markError=error;}const durable=await native.readCheckout(checkout.checkoutId);if(!durable||durable.phase!=='EFFECT_POSSIBLE'||!durable.paymentIds.includes(paymentId)){if(markError)throw markError;fail('PAYMENT_INTENT_RECONCILIATION_REQUIRED');}if(!durable.manualCashPayment)delete checkout.manualCashPayment;Object.assign(checkout,durable);},
+ async prepareLocalPaymentConfirmation(checkout:FiscalWorkflowCheckoutV2,payments:readonly PaymentEntry[]):Promise<void>{
+  const native=store(),snapshot=localTenderSnapshot(payments);
+  if(!native?.stageLocalPaymentConfirmation||!snapshot)fail('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
+  let stageError:unknown;
+  try{await native.stageLocalPaymentConfirmation(checkout,snapshot);}catch(error){stageError=error;}
+  const durable=await native.readCheckout(checkout.checkoutId);
+  const staged=durable?.phase==='PREPARED'&&durable.localTenderDraft&&recoverableLocalTenders(durable,checkout.scopeKey,checkout.cartIdentity);
+  if(!durable||!hasSameLocalCheckoutIdentity(checkout,durable)||!staged||!sameLocalTenderSnapshot(snapshot,staged)){
+   if(stageError)throw stageError;
+   fail('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
+  }
+  Object.assign(checkout,durable);
+ },
+ async declineLocalPaymentConfirmation(checkout:FiscalWorkflowCheckoutV2,approval:OfflineMarkerSupervisorApproval):Promise<void>{
+  if(checkout.phase!=='PREPARED'||!checkout.localTenderDraft||approval.confirmedNoPayment!==true)
+   fail('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
+  await this.retirePendingAllocation(checkout,approval);
+ },
+ async recordLocalPayments(checkout:FiscalWorkflowCheckoutV2,payments:readonly PaymentEntry[]):Promise<void>{
+  const native=store(),snapshot=localTenderSnapshot(payments);
+  if(!native?.markLocalPaymentsPossible||!snapshot)fail('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
+  let markError:unknown;
+  try{await native.markLocalPaymentsPossible(checkout,snapshot);}catch(error){markError=error;}
+  const durable=await native.readCheckout(checkout.checkoutId);
+  const confirmed=durable?.localConfirmedPayments&&recoverableLocalTenders(durable,checkout.scopeKey,checkout.cartIdentity);
+  if(!durable||!hasSameLocalCheckoutIdentity(checkout,durable)||!confirmed||!sameLocalTenderSnapshot(snapshot,confirmed)){
+   if(markError)throw markError;
+   fail('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
+  }
+  if(!durable.localTenderDraft)delete checkout.localTenderDraft;
+  Object.assign(checkout,durable);
+ },
+ async recordPayment(checkout:FiscalWorkflowCheckoutV2,paymentId:string,evidence?:OfflineFiscalPaymentEvidence){const native=store();if(!native)fail();let markError:unknown;try{await native.markPaymentPossible(checkout.checkoutId,paymentId,evidence);}catch(error){if(error instanceof Error&&error.message==='OFFLINE_FISCAL_MANUAL_CASH_CHANGED')throw error;markError=error;}const durable=await native.readCheckout(checkout.checkoutId);if(!durable||durable.localConfirmedPayments||durable.localTenderDraft||durable.phase!=='EFFECT_POSSIBLE'||!durable.paymentIds.includes(paymentId)){if(markError)throw markError;fail('PAYMENT_INTENT_RECONCILIATION_REQUIRED');}if(!durable.manualCashPayment)delete checkout.manualCashPayment;Object.assign(checkout,durable);},
  async acknowledge(checkout:FiscalWorkflowCheckoutV2){await store()?.acknowledgeCheckout(checkout.checkoutId);},
  async cached(id:string){return await store()?.readState(id)||null;},
  async consult(id:string,signal?:AbortSignal,timeoutMs?:number):Promise<FiscalWorkflowStateV2>{
