@@ -1,3 +1,4 @@
+import { hasTicketRolePermission } from '../utils/ticketHistoryPermission';
 import { useCallback, useEffect, useState } from 'react';
 import { ArrowLeft, RefreshCw, ShieldCheck, ShieldAlert, Eraser, Loader2, ClipboardCopy } from 'lucide-react';
 import { clicConfirm, clicPrompt, clicAlert } from '../services/dialog/ClicDialogService';
@@ -39,7 +40,7 @@ const tone = (ok: boolean) => ok ? 'text-emerald-700 bg-emerald-50 border-emeral
  * Everything the fiscal checkout consults before charging, in one screen.
  * It is read-only except for the two recovery actions, which never touch a document.
  */
-export default function FiscalDiagnostics({ onClose, users = [], roles = [], currentUser = null }: { onClose: () => void; users?: User[]; roles?: RoleDefinition[]; currentUser?: User | null }) {
+export default function FiscalDiagnostics({ onClose, users = [], roles = [] }: { onClose: () => void; users?: User[]; roles?: RoleDefinition[]; currentUser?: User | null }) {
    const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
    const [busy, setBusy] = useState<'refresh' | 'prepare' | 'release' | 'session' | 'absolute-recovery' | null>(null);
    const [note, setNote] = useState('');
@@ -70,16 +71,15 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
    const requestSupervisor = async (localOnly?: 'ABSOLUTE' | 'ALLOCATION'): Promise<{ actorId: string; userId: string; pin: string } | null> => {
       const authorized = users.filter(user => {
          if (localOnly === 'ALLOCATION') return canAuthorizeOfflineFiscalRecovery(user, roles);
-         const role = roles.find(item => item.id === user.role);
-         return Array.isArray(role?.permissions) && role!.permissions.includes('POS_CHECKOUT' as any) && (!localOnly || user.isActive !== false);
+         return hasTicketRolePermission(user, roles, 'POS_CHECKOUT');
       });
-      const candidates = authorized.length ? authorized : !localOnly && currentUser ? [currentUser] : [];
+      const candidates = authorized;
       if (!candidates.length) { setNote('Ningún usuario de esta caja puede autorizar el cierre del intento.'); return null; }
       const prompt = localOnly === 'ALLOCATION'
-         ? 'Introduce el PIN de un supervisor con permisos de cobro y ajustes para registrar la liberación.'
+         ? 'Introduce el PIN de un administrador o supervisor con permisos de cobro y ajustes para registrar la liberación.'
          : localOnly
-            ? 'Introduce el PIN de un supervisor con permiso de cobro para registrar esta liberación local.'
-            : 'Este intento ya registró un cobro. Escribe el PIN de un supervisor con permiso de cobro para que el ERP confirme el cierre.';
+            ? 'Introduce el PIN de un administrador o supervisor con permiso de cobro para registrar esta liberación local.'
+            : 'Este intento ya registró un cobro. Escribe el PIN de un administrador o supervisor con permiso de cobro para que el ERP confirme el cierre.';
       const pin = await clicPrompt(prompt, { inputType: 'password', required: true });
       if (!pin) return null;
       const entered = String(pin).trim();
