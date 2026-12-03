@@ -2,7 +2,7 @@ import {assertDopFiscalSettlement,configuredFiscalBaseCurrency} from '../service
 import InteractionProgress,{yieldInteractionPaint,type InteractionProgressHandle} from './InteractionProgress';
 import {FiscalExpiredCheckoutAction} from './FiscalExpiredCheckoutAction';
 import type {FiscalRetirementRecord, OfflineFiscalPaymentEvidence} from '../services/fiscal/FiscalWorkflowV2Types';
-import { clicConfirm } from '../services/dialog/ClicDialogService';
+import { clicAlert, clicConfirm } from '../services/dialog/ClicDialogService';
 import { offlineManualCashEvidence } from '../services/fiscal/OfflineManualCashPayment';
 import { recordCheckoutDiagnostic } from '../services/CheckoutDiagnostics';
 import { allowsDefaultPaymentMethods } from '../utils/erpPaymentMethods';
@@ -77,7 +77,7 @@ import type { ReceiptEmailResult } from '../services/email/receiptEmailService';
 import { requestReceiptEmail } from '../services/email/fiscalReceiptEmailDelivery';
 import { setLargeMasterSyncV3CriticalOperation } from '../services/sync/LargeMasterSyncV3OperationGate';
 
-export type PaymentEffectsFence = (() => void|Promise<void>) & {completedTransaction?: Transaction;recordPaymentEffect?:(paymentId:string,evidence?:OfflineFiscalPaymentEvidence)=>Promise<void>;preparePaymentEffects?:(payments:PaymentEntry[])=>Promise<void>;recoveryPayments?:PaymentEntry[];futureCheckout?:{checkoutId:string;transactionId:string;operationId?:string};tablePart?:{ticketId:string;receiptId:string;operationId:string;planFingerprint:string}};
+export type PaymentEffectsFence = (() => void|Promise<void>) & {completedTransaction?: Transaction;releaseDeclinedAzulPayment?:(paymentId:string)=>Promise<boolean>;recordPaymentEffect?:(paymentId:string,evidence?:OfflineFiscalPaymentEvidence)=>Promise<void>;preparePaymentEffects?:(payments:PaymentEntry[])=>Promise<void>;recoveryPayments?:PaymentEntry[];futureCheckout?:{checkoutId:string;transactionId:string;operationId?:string};tablePart?:{ticketId:string;receiptId:string;operationId:string;planFingerprint:string}};
 
 export type ValidateCheckoutTenders = (retained?: PaymentEntry[], confirmReceivedCash?: boolean) => Promise<PaymentEntry[] | null>;
 
@@ -670,7 +670,7 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
    };
 
    const workflowPaymentFenceRef=useRef<PaymentEffectsFence|null>(null);
-   const authorizeIntegratedCardPayment = async (payment: PaymentEntry): Promise<PaymentEntry> => {
+   const authorizeIntegratedCardPayment = async (payment: PaymentEntry, singleTender: boolean): Promise<PaymentEntry> => {
       const method = resolvePaymentMethodForEntry(payment);
       const integration = resolveGatewayIntegrationForPayment(payment, method);
 
@@ -849,7 +849,9 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
          const ingenicoError = error instanceof IngenicoAzulWebApiError ? error : null;
          const normalized = gatewayError?.normalized || ingenicoError?.normalized;
          // No explicit decline means the card may have been charged: never retry blindly.
-         const unexplainedOutcome = !(normalized && normalized.approved === false);
+         const unexplainedOutcome = !(normalized && normalized.approved === false)
+            || Boolean(ingenicoError && (!normalized?.responseCode || normalized.authorizationCode
+               || /timeout|timed out|agot[oó].*tiempo|sin respuesta|unknown|inciert/i.test(ingenicoError.message)));
          if (intent) {
             await paymentIntentService.markFailed(intent.intentId, {
                declined: !unexplainedOutcome,
@@ -922,6 +924,17 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
             setFinalizeError(null);
             throw new CardOutcomeUnknownError(outcome);
          }
+         if (intent && singleTender && !isRefund && normalized?.responseCode && !normalized.authorizationCode
+            && !('referenceNumber' in normalized ? normalized.referenceNumber : 'transactionReference' in normalized && normalized.transactionReference)
+            && (integration.provider === 'AZUL' || integration.provider === 'INGENICO_AZUL_WEBAPI')) {
+            try {
+               if (await workflowPaymentFenceRef.current?.releaseDeclinedAzulPayment?.(payment.id)) {
+                  void clicAlert('AZUL rechazó el pago. El intento se liberó. Puedes cobrar con otra forma de pago.');
+               }
+            } catch (releaseError) {
+               console.warn('No se pudo liberar el intento rechazado por AZUL:', releaseError);
+            }
+         }
          throw error;
       } finally {
          setIsProcessingGateway(false);
@@ -946,7 +959,7 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
       const processedEntries: PaymentEntry[] = [];
       for (const entry of entries) {
          if (paymentRequiresGatewayAuthorization(entry)) {
-            processedEntries.push(await authorizeIntegratedCardPayment(entry));
+            processedEntries.push(await authorizeIntegratedCardPayment(entry, entries.length === 1));
          } else {
             processedEntries.push(entry);
          }

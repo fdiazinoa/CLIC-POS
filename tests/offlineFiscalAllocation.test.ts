@@ -1467,3 +1467,21 @@ test('sin recibos locales el marcador end+1 falla cerrado en vez de reemitir el 
   assert.equal(f.count('pos_fiscal_pending_numbers_v2'),0);
  }finally{f.sql.close();}
 });
+
+test('un rechazo de AZUL libera la asignación V2 sin consumir su e-NCF', async () => {
+ const f=await fixture();
+ try {
+  const client=f.client();
+  const checkout=await client.reserveOfflineCheckout(identity('azul'),uuid(901));
+  const paymentId=`${uuid(902)}:payment:0`;
+  await client.recordPayment(checkout,paymentId);
+  f.sql.prepare(`INSERT INTO payment_intents_v2
+   (intent_id,idempotency_key,payment_id,provider,amount,currency_code,status,response_code,created_at,updated_at,transaction_id)
+   VALUES ('azul',?,?,'INGENICO_AZUL_WEBAPI',100,'DOP','DECLINED','05','now','now',?)`).run(`pos-payment:${paymentId}`,paymentId,checkout.transactionId);
+  assert.equal(await client.releaseDeclinedAzulPayment(checkout,paymentId),true);
+  assert.equal(await f.store.isRetiredOfflineMarkerPayment(paymentId),true);
+  const next=await client.reserveOfflineCheckout(identity('azul'),uuid(903));
+  assert.equal(next.allocation?.ncf,checkout.allocation?.ncf);
+  assert.notEqual(next.checkoutId,checkout.checkoutId);
+ } finally { f.sql.close(); }
+});

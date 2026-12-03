@@ -255,3 +255,26 @@ for(const methods of [['CARD'],['CASH','CARD'],['CREDIT']])test(`existing V1 off
   assert.deepEqual(saved.payments,tx.payments);assert.equal(count(f,'sync_outbox_v2'),1);assert.equal(count(f,'pos_fiscal_permits_v2'),16);
  }finally{f.sql.close();}
 });
+
+test('un rechazo confirmado de AZUL libera la reserva V1 y conserva el intento como rechazado', async () => {
+ const f=await fixture(2);
+ try {
+  const paymentId=`${uuid(8,1)}:payment:0`;
+  const checkout=await f.client().reserveOfflineCheckout('cart-azul',uuid(8,2));
+  await f.store.markPaymentPossible(checkout.checkoutId,paymentId);
+  const insert=f.sql.prepare(`INSERT INTO payment_intents_v2
+   (intent_id,idempotency_key,payment_id,provider,amount,currency_code,status,response_code,created_at,updated_at,transaction_id)
+   VALUES ('azul',?,?,'INGENICO_AZUL_WEBAPI',100,'DOP','RECONCILIATION_REQUIRED',NULL,'now','now',?)`);
+  insert.run(`pos-payment:${paymentId}`,paymentId,checkout.transactionId);
+  await assert.rejects(f.client().releaseDeclinedAzulPayment(checkout,paymentId),/RETIREMENT/);
+  assert.ok(await f.store.currentCheckout(fiscalWorkflowScopeKey(scope)));
+  f.sql.exec("UPDATE payment_intents_v2 SET status='DECLINED',response_code='05' WHERE intent_id='azul'");
+  assert.equal(await f.client().releaseDeclinedAzulPayment(checkout,paymentId),true);
+  assert.equal(await f.store.currentCheckout(fiscalWorkflowScopeKey(scope)),null);
+  assert.equal(await f.store.isRetiredOfflineMarkerPayment(paymentId),true);
+  assert.equal(f.sql.prepare("SELECT status FROM payment_intents_v2 WHERE intent_id='azul'").get()?.status,'DECLINED');
+  assert.equal(f.requests(),0);
+  const next=await f.client().reserveOfflineCheckout('cart-azul',uuid(8,2));
+  assert.notEqual(next.checkoutId,checkout.checkoutId);
+ } finally { f.sql.close(); }
+});

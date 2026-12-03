@@ -50,6 +50,13 @@ async function original(sql:SQL,scopeKey:string,proof:FiscalRetirementProof):Pro
 export const RETIREMENT_SCAN_LIMITS={rows:512,encodedBytes:1048576,totalBytes:8388608,decodedBytes:1048576,nodes:50000,depth:64} as const;
 const relevantCollections=['v3RestoredTicketSources','recoveryOriginals','recoveryStage','recoveryState'];
 /** All replay stores are decoded under the writer. Unknown/oversized evidence is a hold. */
+export async function assertDeclinedAzulPayment(sql:SQL, checkout:FiscalWorkflowCheckoutV2, paymentId:string):Promise<void>{
+ if(checkout.phase!=='EFFECT_POSSIBLE'||checkout.paymentIds?.length!==1||checkout.paymentIds[0]!==paymentId||checkout.manualCashPayment)retirementFail();
+ const rows=(await sql.query('SELECT payment_id,provider,status,response_code,authorization_code,provider_reference FROM payment_intents_v2 WHERE transaction_id=? COLLATE NOCASE',[checkout.transactionId])).values||[];
+ const row=rows[0];
+ if(rows.length!==1||row.payment_id!==paymentId||!['AZUL','INGENICO_AZUL_WEBAPI'].includes(row.provider)
+  ||row.status!=='DECLINED'||!String(row.response_code||'').trim()||row.authorization_code||row.provider_reference)retirementFail();
+}
 export async function assertRetirementHasNoEffects(sql:SQL,p:Pick<FiscalRetirementProof,'transactionId'|'checkoutId'|'permitId'>,options:{targetedQueues?:boolean;releasedPayments?:string[];fiscalNumberAliases?:string[];paymentPrefix?:string}={}):Promise<void>{
  // A tender the provider declined (or the cashier confirmed as "no apareció en el voucher") never moved money,
  // so it cannot turn an unborn attempt into a possible effect. Anything else still blocks the release.

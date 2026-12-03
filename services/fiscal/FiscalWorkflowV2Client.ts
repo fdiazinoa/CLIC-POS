@@ -319,6 +319,22 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
    window.dispatchEvent(new CustomEvent('offlineFiscalReserveUpdated'));
   }
  },
+ async releaseDeclinedAzulPayment(checkout:FiscalWorkflowCheckoutV2,paymentId:string){
+  const native=store();
+  if(!native||(!checkout.permit?.leaseId&&!checkout.allocation))return false;
+  const current=await native.currentCheckout(checkout.scopeKey);
+  if(!current||current.checkoutId!==checkout.checkoutId||current.transactionId!==checkout.transactionId)return false;
+  if(current.allocation&&native.retireOfflineAllocation)await native.retireOfflineAllocation(current,undefined,paymentId);
+  else if(current.permit?.leaseId&&native.abandonPreparedWithoutEffects)await native.abandonPreparedWithoutEffects(current,{allowOfflineEffect:true,declinedAzulPaymentId:paymentId});
+  else return false;
+  forgetStableCheckoutAttemptIdIfMatches(current.cartIdentity,paymentId.replace(/:payment:[0-9]+$/,''));
+  if(typeof window!=='undefined'){
+   const {scopeKey,checkoutId,operationId,cartIdentity}=current;
+   window.dispatchEvent(new CustomEvent('offlineFiscalAttemptRetired',{detail:{scopeKey,checkoutId,operationId,cartIdentity,paymentId}}));
+   window.dispatchEvent(new CustomEvent('offlineFiscalReserveUpdated'));
+  }
+  return true;
+ },
  /** Read-only snapshot of the fiscal attempt held by this terminal. Never mutates state. */
  async pendingCheckoutInfo():Promise<{checkoutId:string;phase:string;operationId:string;cartIdentity:string;payments:number;permitExpiresAt:string|null;permitId:string|null;offlineBindingHash:string|null;localBindingHash:string|null;leaseId:string|null}|null>{
   try{const auth=readAuth(),native=store();if(!native)return null;const current=await native.currentCheckout(fiscalWorkflowScopeKey(scopeOf(auth.descriptor)));
