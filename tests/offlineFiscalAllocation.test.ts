@@ -1623,3 +1623,21 @@ test('un rechazo de AZUL libera la asignación V2 sin consumir su e-NCF', async 
   assert.notEqual(next.checkoutId,checkout.checkoutId);
  } finally { f.sql.close(); }
 });
+
+test('Ingenico incierto en asignación V2 conserva la conciliación activa y su número reservado', async () => {
+ const f=await fixture();
+ try {
+  const client=f.client(),checkout=await client.reserveOfflineCheckout(identity('azul-unknown'),uuid(904));
+  const paymentId=`${uuid(905)}:payment:0`;
+  await client.recordPayment(checkout,paymentId);
+  f.sql.prepare(`INSERT INTO payment_intents_v2
+   (intent_id,idempotency_key,payment_id,provider,amount,currency_code,status,last_error,created_at,updated_at,transaction_id)
+   VALUES ('azul',?,?,'INGENICO_AZUL_WEBAPI',100,'DOP','RECONCILIATION_REQUIRED','Socket closed while waiting for response','now','now',?)`).run(`pos-payment:${paymentId}`,paymentId,checkout.transactionId);
+  assert.ok(checkout.allocation);
+  assert.equal(await client.parkIngenicoPaymentForReview(checkout,paymentId),null);
+  assert.equal(await client.parkIngenicoPaymentForReview(),null);
+  assert.deepEqual(await f.store.currentCheckout(checkout.scopeKey),checkout);
+  assert.deepEqual(await f.store.intentStates!(checkout.transactionId),[{paymentId,status:'RECONCILIATION_REQUIRED'}]);
+  assert.equal(f.count('pos_ingenico_review_holds_v1'),0);
+ } finally { f.sql.close(); }
+});

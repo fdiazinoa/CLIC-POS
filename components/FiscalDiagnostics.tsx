@@ -15,7 +15,10 @@ type Snapshot = Awaited<ReturnType<typeof readSnapshot>>;
 const readSnapshot = async () => {
    const { fiscalWorkflowV2Client } = await import('../services/fiscal/FiscalWorkflowV2Client');
    const { needsTerminalReauthorization } = await import('../services/sync/TerminalReauthorizationService');
-   const diagnostics = await fiscalWorkflowV2Client.diagnostics();
+   const [diagnostics, ingenicoReviews] = await Promise.all([
+      fiscalWorkflowV2Client.diagnostics(),
+      fiscalWorkflowV2Client.parkedIngenicoPayments(),
+   ]);
    let reauthorization = { required: false, reason: '' } as { required: boolean; reason: string };
    try { reauthorization = needsTerminalReauthorization(); } catch (error) { reauthorization = { required: true, reason: error instanceof Error ? error.message : String(error) }; }
    let e32: { value: string; available: boolean } | null = null;
@@ -31,7 +34,7 @@ const readSnapshot = async () => {
          e32 = { value: code, available: false };
       }
    }
-   return { ...diagnostics, reauthorization, e32 };
+   return { ...diagnostics, reauthorization, e32, ingenicoReviews };
 };
 
 const tone = (ok: boolean) => ok ? 'text-emerald-700 bg-emerald-50 border-emerald-200' : 'text-rose-700 bg-rose-50 border-rose-200';
@@ -190,28 +193,31 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [] }: {
       finally { setBusy(null); }
    };
 
-   const releaseUnchargedIngenico = async () => {
+   const releaseUnchargedIngenico = async (parkedCheckoutId?: string) => {
       setBusy('release');
       try {
          const { fiscalWorkflowV2Client } = await import('../services/fiscal/FiscalWorkflowV2Client');
-         const checkout = await fiscalWorkflowV2Client.localCheckout();
-         if (!checkout?.permit?.leaseId || checkout.paymentIds.length !== 1) throw Error('El intento cambió. Actualiza el diagnóstico.');
+         const checkout = parkedCheckoutId ? null : await fiscalWorkflowV2Client.localCheckout();
+         if (!parkedCheckoutId && (!checkout?.permit?.leaseId || checkout.paymentIds.length !== 1)) {
+            throw Error('El intento cambió. Actualiza el diagnóstico.');
+         }
          const confirmed = await clicConfirm(
-            'Verifica en la bitácora de AZUL que el cobro de este intento no llegó al Ingenico y que nadie recibió un pago.',
+            'Verifica en AZUL que este intento no generó un cobro y que no se recibió otro pago para esta venta.',
             { title: 'Registrar intento de Ingenico sin cobro', confirmLabel: 'Confirmo que no se cobró', cancelLabel: 'Volver' },
          );
          if (!confirmed) return;
          const operator = await requestSupervisor('INGENICO');
          if (!operator) return;
-         if (!await fiscalWorkflowV2Client.releaseDeclinedAzulPayment(checkout, checkout.paymentIds[0], {
-            userId: operator.userId, pin: operator.pin, confirmedNoPayment: true,
-         })) throw Error('El intento cambió. Actualiza el diagnóstico.');
-         setNote('Intento de Ingenico liberado sin reintentar el cobro.');
+         const approval = { userId: operator.userId, pin: operator.pin, confirmedNoPayment: true as const };
+         const released = parkedCheckoutId
+            ? await fiscalWorkflowV2Client.resolveParkedIngenicoWithoutCharge(parkedCheckoutId, approval)
+            : checkout && await fiscalWorkflowV2Client.releaseDeclinedAzulPayment(checkout, checkout.paymentIds[0], approval);
+         if (!released) throw Error('El intento cambió. Actualiza el diagnóstico.');
+         setNote('Intento de Ingenico registrado sin cobro.');
          setReleaseOffered(false);
          setSnapshot(await readSnapshot());
-      } catch (error) {
-         setNote(error instanceof Error ? error.message : String(error));
-      } finally { setBusy(null); }
+      } catch (error) { setNote(error instanceof Error ? error.message : String(error)); }
+      finally { setBusy(null); }
    };
 
    /** Session-only handshake: renews the ERP session without re-pairing the device. */
@@ -283,6 +289,7 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [] }: {
          ...(snapshot.attemptAuthority ? [`Autoridad del intento: ${snapshot.attemptAuthority}`] : []),
          `Cobros ligados al intento: ${snapshot.payments || 'sin pagos'}`,
          `Payment intents: ${snapshot.paymentIntents || 'sin intentos de pago'}`,
+         ...snapshot.ingenicoReviews.map(attempt => `Ingenico por revisar: ${attempt.currencyCode} ${attempt.amount.toFixed(2)} · transacción ${attempt.transactionId} · ${attempt.createdAt}`),
          `Retiro fiscal en el ERP: ${snapshot.erpRetirement || 'sin consultar'}`,
          `Vinculación: ${snapshot.binding}${snapshot.bindingHash ? ` · hash ${snapshot.bindingHash}` : ''}${snapshot.recordBindingHash ? ` · registro ${snapshot.recordBindingHash}` : ''}`,
          `Sesión/transporte: ${snapshot.transport || 'sin verificar'}`,
@@ -354,6 +361,25 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [] }: {
                      {absoluteIdentity.deviceId && <><dt>Dispositivo</dt><dd>{absoluteIdentity.deviceId}</dd></>}
                   </dl>}
                   {absoluteIdentity && <button onClick={() => { void releaseAbsolute(absoluteIdentity); }} disabled={busy !== null} className="rounded-lg bg-rose-700 px-4 py-2 font-bold text-white disabled:opacity-40">Liberar el intento de Absolute tras la conciliación</button>}
+               </section>
+            )}
+            {Boolean(snapshot?.ingenicoReviews.length) && (
+               <section className="mt-3 space-y-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm">
+                  <h3 className="font-bold text-amber-900">Cobros de Ingenico por revisar</h3>
+                  <p className="text-xs text-amber-900">Verifica el resultado en AZUL. Si el cobro aparece aprobado, comparte el diagnóstico para conciliarlo.</p>
+                  {snapshot?.ingenicoReviews.map(attempt => (
+                     <div key={attempt.checkoutId} className="space-y-2 rounded-lg border border-amber-200 bg-white p-3">
+                        <p className="font-bold">
+                           {new Intl.NumberFormat('es-DO', { style: 'currency', currency: attempt.currencyCode }).format(attempt.amount)}
+                           {' · '}{new Date(attempt.createdAt).toLocaleString('es-DO')}
+                        </p>
+                        <p className="break-all text-xs text-gray-600">Transacción {attempt.transactionId}</p>
+                        <button onClick={() => { void releaseUnchargedIngenico(attempt.checkoutId); }} disabled={busy !== null}
+                           className="rounded-lg bg-amber-700 px-3 py-2 text-xs font-bold text-white disabled:opacity-40">
+                           Registrar sin cobro
+                        </button>
+                     </div>
+                  ))}
                </section>
             )}
             {snapshot?.attemptAuthority === 'V1_OFFLINE_LEASE' && /RECONCILIATION_REQUIRED/.test(snapshot.paymentIntents) && (

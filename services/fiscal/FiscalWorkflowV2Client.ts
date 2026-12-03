@@ -8,7 +8,7 @@ import { setModifierQuantitiesSupported } from '../../utils/modifierQuantitiesCa
 import type {OfflineFiscalAllocation} from './OfflineFiscalAllocation';
 import {cartDigest,isExpiredPrepared,retirementReason,validateRetirementReceipt} from './FiscalWorkflowRetirement';
 import {fiscalWorkflowScopeKey,offlineFiscalAllocationRefillKey} from './FiscalWorkflowV2Types';
-import type {FiscalRetirementProof,FiscalRetirementRecord,OfflineFiscalPaymentEvidence,OfflineAllocationRetirementApproval,OfflineMarkerSupervisorApproval} from './FiscalWorkflowV2Types';
+import type {FiscalRetirementProof,FiscalRetirementRecord,OfflineFiscalPaymentEvidence,OfflineAllocationRetirementApproval,OfflineMarkerSupervisorApproval,ParkedIngenicoPayment} from './FiscalWorkflowV2Types';
 import {matchesPreparedRecovery,hasPreparedSalePermit} from './FiscalWorkflowCheckoutRecovery';
 import {hasFiscalWorkflowCapability,observeFiscalWorkflowCapability} from './FiscalWorkflowV2Capability';
 import type {PaymentEntry,Transaction} from '../../types';
@@ -295,11 +295,12 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
  /** A stale UI/localStorage namespace can survive process death after native retirement commits. */
  async reconcileRetiredOfflinePaymentNamespace(cartIdentity:string,namespace:string):Promise<string>{
   const native=store();
-  if(!await native?.isRetiredOfflineMarkerPayment?.(`${namespace}:payment:0`))return namespace;
+  const paymentUnavailable=async(id:string)=>await native?.isParkedIngenicoPayment?.(id)||await native?.isRetiredOfflineMarkerPayment?.(id);
+  if(!await paymentUnavailable(`${namespace}:payment:0`))return namespace;
   forgetStableCheckoutAttemptIdIfMatches(cartIdentity,namespace);
   const next=stableCheckoutAttemptId(cartIdentity,createUuid);
   if(next!==namespace){
-   if(!await native.isRetiredOfflineMarkerPayment(`${next}:payment:0`))return next;
+   if(!await paymentUnavailable(`${next}:payment:0`))return next;
    forgetStableCheckoutAttemptIdIfMatches(cartIdentity,next);
   }
   // The cache can be read-only or have changed during the check. Never return another unchecked cache entry.
@@ -335,6 +336,35 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
    window.dispatchEvent(new CustomEvent('offlineFiscalReserveUpdated'));
   }
   return true;
+ },
+ /** Ordinary V1 Ingenico only. The native writer rechecks the current identity and ambiguous intent. */
+ async parkIngenicoPaymentForReview(checkout?:FiscalWorkflowCheckoutV2,paymentId?:string):Promise<ParkedIngenicoPayment|null>{
+  const native=store();
+  if(!native?.parkIngenicoPayment||checkout&&(!checkout.permit?.leaseId||!paymentId)||!checkout&&paymentId)return null;
+  const authority=await readOfflineAuthority().catch(()=>null);
+  if(!authority)return null;
+  const scopeKey=fiscalWorkflowScopeKey(authority.scope);
+  if(checkout&&checkout.scopeKey!==scopeKey)return null;
+  const parked=await native.parkIngenicoPayment(scopeKey,checkout,paymentId);
+  if(parked){
+   forgetStableCheckoutAttemptIdIfMatches(parked.cartIdentity,parked.paymentId.replace(/:payment:0$/,''));
+   if(typeof window!=='undefined')window.dispatchEvent(new CustomEvent('offlineFiscalReserveUpdated'));
+  }
+  return parked;
+ },
+ async parkedIngenicoPayments():Promise<ParkedIngenicoPayment[]>{
+  const native=store();
+  if(!native?.parkedIngenicoPayments)return [];
+  const authority=await readOfflineAuthority().catch(()=>null);
+  return authority?native.parkedIngenicoPayments(fiscalWorkflowScopeKey(authority.scope)):[];
+ },
+ async resolveParkedIngenicoWithoutCharge(checkoutId:string,approval:OfflineMarkerSupervisorApproval):Promise<boolean>{
+  const native=store();
+  if(!native?.resolveParkedIngenicoWithoutCharge)return false;
+  const authority=await readOfflineAuthority();
+  const resolved=await native.resolveParkedIngenicoWithoutCharge(fiscalWorkflowScopeKey(authority.scope),checkoutId,approval);
+  if(resolved&&typeof window!=='undefined')window.dispatchEvent(new CustomEvent('offlineFiscalReserveUpdated'));
+  return resolved;
  },
  /** Read-only snapshot of the fiscal attempt held by this terminal. Never mutates state. */
  async pendingCheckoutInfo():Promise<{checkoutId:string;phase:string;operationId:string;cartIdentity:string;payments:number;permitExpiresAt:string|null;permitId:string|null;offlineBindingHash:string|null;localBindingHash:string|null;leaseId:string|null}|null>{
@@ -706,7 +736,7 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
   if(!durable.localTenderDraft)delete checkout.localTenderDraft;
   Object.assign(checkout,durable);
  },
- async recordPayment(checkout:FiscalWorkflowCheckoutV2,paymentId:string,evidence?:OfflineFiscalPaymentEvidence){const native=store();if(!native)fail();let markError:unknown;try{await native.markPaymentPossible(checkout.checkoutId,paymentId,evidence);}catch(error){if(error instanceof Error&&error.message==='OFFLINE_FISCAL_MANUAL_CASH_CHANGED')throw error;markError=error;}const durable=await native.readCheckout(checkout.checkoutId);if(!durable||durable.localConfirmedPayments||durable.localTenderDraft||durable.phase!=='EFFECT_POSSIBLE'||!durable.paymentIds.includes(paymentId)){if(markError)throw markError;fail('PAYMENT_INTENT_RECONCILIATION_REQUIRED');}if(!durable.manualCashPayment)delete checkout.manualCashPayment;Object.assign(checkout,durable);},
+ async recordPayment(checkout:FiscalWorkflowCheckoutV2,paymentId:string,evidence?:OfflineFiscalPaymentEvidence){const native=store();if(!native)fail();let markError:unknown;try{await native.markPaymentPossible(checkout.checkoutId,paymentId,evidence);}catch(error){if(error instanceof Error&&['OFFLINE_FISCAL_MANUAL_CASH_CHANGED','INGENICO_PAYMENT_HELD_FOR_REVIEW'].includes(error.message))throw error;markError=error;}const durable=await native.readCheckout(checkout.checkoutId);if(!durable||durable.localConfirmedPayments||durable.localTenderDraft||durable.phase!=='EFFECT_POSSIBLE'||!durable.paymentIds.includes(paymentId)){if(markError)throw markError;fail('PAYMENT_INTENT_RECONCILIATION_REQUIRED');}if(!durable.manualCashPayment)delete checkout.manualCashPayment;Object.assign(checkout,durable);},
  async acknowledge(checkout:FiscalWorkflowCheckoutV2){await store()?.acknowledgeCheckout(checkout.checkoutId);},
  async cached(id:string){return await store()?.readState(id)||null;},
  async consult(id:string,signal?:AbortSignal,timeoutMs?:number):Promise<FiscalWorkflowStateV2>{

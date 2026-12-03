@@ -82,7 +82,7 @@ class IngenicoReturnToSales extends Error {}
 
 export type LocalPaymentConfirmation = (onAccepted: () => void) => Promise<boolean>;
 
-export type PaymentEffectsFence = (() => void|Promise<void>) & {confirmLocalPayment?:(draft: Transaction, confirm: LocalPaymentConfirmation)=>Promise<boolean>;reusesLocalPaymentSnapshot?:boolean;completedTransaction?: Transaction;releaseDeclinedAzulPayment?:(paymentId:string)=>Promise<boolean>;recordPaymentEffect?:(paymentId:string,evidence?:OfflineFiscalPaymentEvidence)=>Promise<void>;preparePaymentEffects?:(payments:PaymentEntry[])=>Promise<void>;recoveryPayments?:PaymentEntry[];futureCheckout?:{checkoutId:string;transactionId:string;operationId?:string};tablePart?:{ticketId:string;receiptId:string;operationId:string;planFingerprint:string}};
+export type PaymentEffectsFence = (() => void|Promise<void>) & {confirmLocalPayment?:(draft: Transaction, confirm: LocalPaymentConfirmation)=>Promise<boolean>;reusesLocalPaymentSnapshot?:boolean;completedTransaction?: Transaction;releaseDeclinedAzulPayment?:(paymentId:string)=>Promise<boolean>;parkIngenicoPaymentForReview?:(paymentId:string)=>Promise<boolean>;recordPaymentEffect?:(paymentId:string,evidence?:OfflineFiscalPaymentEvidence)=>Promise<void>;preparePaymentEffects?:(payments:PaymentEntry[])=>Promise<void>;recoveryPayments?:PaymentEntry[];futureCheckout?:{checkoutId:string;transactionId:string;operationId?:string};tablePart?:{ticketId:string;receiptId:string;operationId:string;planFingerprint:string}};
 
 export type ValidateCheckoutTenders = (retained?: PaymentEntry[], confirmReceivedCash?: boolean) => Promise<PaymentEntry[] | null>;
 
@@ -924,10 +924,16 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
          const isIngenico = integration.provider === 'INGENICO_AZUL_WEBAPI';
          const fence = workflowPaymentFenceRef.current;
          if (unexplainedOutcome) {
-            // A persisted single-tender checkout can reopen the same payment for reconciliation.
-            // The initial failure returns to sales; the existing-intent branch above handles recovery.
             if (isIngenico && intent && singleTender && fence?.futureCheckout && !fence.preparePaymentEffects && !fence.tablePart) {
-               throw new IngenicoReturnToSales('El Ingenico no confirmó el cobro. La venta sigue en revisión. Verifica el resultado antes de volver a cobrar.');
+               let parked = false;
+               try {
+                  parked = Boolean(await fence.parkIngenicoPaymentForReview?.(payment.id));
+               } catch (parkError) {
+                  console.warn('No se pudo separar el intento de Ingenico para revisión:', parkError);
+               }
+               throw new IngenicoReturnToSales(parked
+                  ? 'El Ingenico no confirmó el cobro. La venta quedó en Diagnóstico fiscal. Puedes atender al siguiente cliente.'
+                  : 'El Ingenico no confirmó el cobro. La venta sigue en revisión. Verifica el resultado antes de volver a cobrar.');
             }
             // Other payment flows retain the existing in-place reconciliation.
             const outcome = {

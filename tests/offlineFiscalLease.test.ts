@@ -6,6 +6,10 @@ import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {NativeFiscalWorkflowV2Store,FISCAL_WORKFLOW_V2_SCHEMA} from '../services/db/FiscalWorkflowV2Store';
 import {OFFLINE_FISCAL_ABANDON_WRITER_SCHEMA} from '../services/db/FiscalWorkflowRetirementStore';
+import {PARKED_INGENICO_WRITER_SCHEMA} from '../services/db/ParkedIngenicoPaymentStore';
+import {FISCAL_RETURN_SCHEMA} from '../services/db/NativeFiscalReturnStore';
+import {TRACKING_OPERATION_SCHEMA} from '../services/db/TrackingCheckoutOperation';
+import {TRACKING_ALLOCATION_SCHEMA} from '../services/db/TrackingAllocationStore';
 import {CapacitorSQLiteAdapter} from '../services/db/adapters/CapacitorSQLiteAdapter';
 import {DURABLE_OUTBOX_SCHEMA_SQL} from '../services/sync/DurableOutboxSchema';
 import {offlineFiscalAuthorityFromConfig} from '../services/fiscal/OfflineFiscalLeaseContext';
@@ -19,6 +23,7 @@ import {readFileSync} from 'node:fs';
 import ts from 'typescript';
 import {assertFiscalWorkflowCheckoutReplay,readFiscalWorkflowLocalScope} from '../services/fiscal/FiscalWorkflowCheckoutReplay';
 import {encodeOriginal} from '../services/recovery/OriginalCodec';
+import {PaymentIntentService} from '../services/payments/PaymentIntentService';
 const scope={tenantId:'tenant',companyId:'company',storeId:'store',terminalId:'00000000-0000-4000-8000-000000000001',deviceId:'device'};
 const uuid=(prefix:number,index:number)=>`${String(prefix).padStart(8,'0')}-0000-4000-8000-${String(index).padStart(12,'0')}`;
 const config:any={companyInfo:{rnc:'101010101'},terminals:[{id:'00000000-0000-4000-8000-000000000001',config:{isPrimaryNode:true,governedByMaster:false,syncConfig:{mode:'MASTER'},erpTerminalId:'00000000-0000-4000-8000-000000000001',currentDeviceId:'device',erpBinding:{tenantId:'tenant',companyId:'company',storeId:'store'},fiscal:{providerId:'MSELLER',mode:'ECF',enabled:true,environment:0,credentialKey:'101010101'}}}]};
@@ -34,7 +39,7 @@ async function fixture(capacity=16,download=true){
  const permits=Array.from({length:capacity},(_,i)=>({schemaVersion:2 as const,permitId:uuid(1,i+1),transactionId:uuid(2,i+1),nonce:'nonce-'+i,createdAt:new Date(now).toISOString(),expiresAt:lease.validUntil,scope,issuerRnc:lease.issuerRnc,environment:0 as const,authorityHash:lease.authorityHash,operationKind:'SALE' as const,state:'PERMIT',leaseId:lease.leaseId}));
  sql.prepare("INSERT INTO documents(collection_name,doc_id,data)VALUES('config','current',?)").run(JSON.stringify(config));
  for(let page=0;download&&page<permits.length;page+=16)await store.saveOfflineLeasePage!(lease,permits.slice(page,page+16),authority,new Date(now).toISOString());
- let requests=0;const client=()=>createFiscalWorkflowV2Client({store:()=>store,readOfflineAuthority:()=>offlineFiscalAuthorityFromConfig(config,credentials,'device'),readAuth:()=>{throw Error('EXPIRED_TRANSPORT_SESSION');},fetchImpl:async()=>{requests++;throw Error('OFFLINE');}} as any);
+ let requests=0;const client=(native=store)=>createFiscalWorkflowV2Client({store:()=>native,readOfflineAuthority:()=>offlineFiscalAuthorityFromConfig(config,credentials,'device'),readAuth:()=>{throw Error('EXPIRED_TRANSPORT_SESSION');},fetchImpl:async()=>{requests++;throw Error('OFFLINE');}} as any);
  return {sql,bridge,adapter,store,authority,lease,permits,entries,client,requests:()=>requests,setFault:(v:boolean)=>{fault=v;}};
 }
 const count=(f:any,table:string)=>Number(f.sql.prepare('SELECT count(*) n FROM '+table).get().n);
@@ -306,4 +311,109 @@ test('el administrador registra un Ingenico sin cobro y libera V1 sin reenviar l
   assert.match(String(audited?.last_error),/HTTP 500.*admin/);
   assert.equal(f.requests(),0);
  } finally { f.sql.close(); }
+});
+
+async function parkedIngenicoFixture(options:{table?:boolean;multiplePayments?:boolean;declined?:boolean}={}) {
+ const f=await fixture(3);
+ try {
+  f.sql.exec(FISCAL_RETURN_SCHEMA+TRACKING_OPERATION_SCHEMA+TRACKING_ALLOCATION_SCHEMA+PARKED_INGENICO_WRITER_SCHEMA);
+  const client=f.client();
+  const table=options.table?await tableSource(f):undefined;
+  const cartIdentity=JSON.stringify({items:[{id:'product',cartId:'original-line',quantity:1}],fiscalType:'E32'});
+  const checkout=await client.reserveOfflineCheckout(cartIdentity,uuid(8,41),table?.context);
+  const paymentId=`${uuid(8,42)}:payment:0`;
+  await client.recordPayment(checkout,paymentId);
+  if(options.multiplePayments)await client.recordPayment(checkout,`${uuid(8,42)}:payment:1`);
+  const intentService=new PaymentIntentService(f.adapter,()=>true);
+  const intentInput={paymentId,provider:'INGENICO_AZUL_WEBAPI',integrationId:'azul-main',amount:128,currencyCode:'DOP',futureCheckout:{checkoutId:checkout.checkoutId,transactionId:checkout.transactionId}};
+  const intent=await intentService.create(intentInput);
+  assert.ok(intent);
+  await intentService.markAuthorizing(intent.intentId,false,intentInput.futureCheckout);
+  await intentService.markFailed(intent.intentId,{declined:options.declined===true,error:'Socket closed while waiting for response',responseCode:options.declined?'05':undefined});
+  return {...f,checkout,paymentId,intentInput,intentService,intent};
+ }catch(error){f.sql.close();throw error;}
+}
+
+test('Ingenico incierto deja su comprobante reservado, se puede vender otro carrito y el original queda cercado después de reiniciar', async () => {
+ const f=await parkedIngenicoFixture();
+ try {
+  const key=fiscalWorkflowScopeKey(scope),client=f.client();
+  const uncertain=await f.store.readCheckout(f.checkout.checkoutId);
+  assert.equal(await f.store.offlineLeasePermitCount!(f.lease.leaseId,true),2);
+  const parked=await client.parkIngenicoPaymentForReview(f.checkout,f.paymentId);
+  assert.ok(parked);
+  assert.deepEqual(await f.store.readCheckout(f.checkout.checkoutId),uncertain);
+  assert.equal(await f.store.currentCheckout(key),null);
+  assert.equal(await f.store.offlineLeasePermitCount!(f.lease.leaseId,true),2);
+  assert.deepEqual(await f.store.intentStates!(f.checkout.transactionId),[{paymentId:f.paymentId,status:'RECONCILIATION_REQUIRED'}]);
+  await assert.rejects(f.store.markPaymentPossible(f.checkout.checkoutId,f.paymentId),/INGENICO|RECONCILIATION|ABANDONED/);
+  await assert.rejects(client.recordPayment(f.checkout,f.paymentId),/INGENICO|RECONCILIATION|ABANDONED/);
+  await assert.rejects(f.intentService.create(f.intentInput),/INGENICO_PAYMENT_HELD_FOR_REVIEW/);
+  await assert.rejects(f.intentService.markAuthorizing(f.intent.intentId,false,f.intentInput.futureCheckout),/RECONCILIATION_REQUIRED/);
+
+  const reopenedStore=new NativeFiscalWorkflowV2Store(()=>f.bridge,work=>work());
+  const restarted=f.client(reopenedStore);
+  const [listed]=await restarted.parkedIngenicoPayments();
+  assert.deepEqual(listed,parked);
+  assert.equal(listed.checkoutId,f.checkout.checkoutId);
+  assert.equal(listed.paymentId,f.paymentId);
+  assert.equal(listed.amount,128);
+  assert.equal(listed.currencyCode,'DOP');
+
+  const otherCart=JSON.stringify({items:[{id:'product',cartId:'other-line',quantity:1}],fiscalType:'E32'});
+  const editedCart=JSON.stringify({items:[{id:'product',cartId:'original-line',quantity:2}],customerId:'different-customer',fiscalType:'E32'});
+  await assert.rejects(restarted.reserveOfflineCheckout(f.checkout.cartIdentity,uuid(8,43)),/INGENICO|RECONCILIATION/);
+  await assert.rejects(restarted.reserveOfflineCheckout(editedCart,uuid(8,46)),/INGENICO|RECONCILIATION/);
+  await assert.rejects(restarted.reserveOfflineCheckout(otherCart,f.checkout.operationId),/INGENICO|RECONCILIATION/);
+  const next=await restarted.reserveOfflineCheckout(otherCart,uuid(8,44));
+  assert.notEqual(next.checkoutId,f.checkout.checkoutId);
+  assert.notEqual(next.transactionId,f.checkout.transactionId);
+  assert.notEqual(next.permit?.permitId,f.checkout.permit?.permitId);
+  assert.equal((await reopenedStore.currentCheckout(key))?.checkoutId,next.checkoutId);
+  await f.adapter.commitFinancialTransaction(commit(f,next) as any);
+  assert.equal(count(f,'sync_outbox_v2'),1);
+  assert.deepEqual(await f.store.intentStates!(f.checkout.transactionId),[{paymentId:f.paymentId,status:'RECONCILIATION_REQUIRED'}]);
+  assert.equal(f.requests(),0);
+ }finally{f.sql.close();}
+});
+
+test('conciliar un Ingenico aparcado exige autorización local y conserva intacto el cobro actual', async () => {
+ const f=await parkedIngenicoFixture();
+ try {
+  const client=f.client();
+  assert.ok(await client.parkIngenicoPaymentForReview(f.checkout,f.paymentId));
+  const active=await client.reserveOfflineCheckout('other cart',uuid(8,45));
+  const put=f.sql.prepare('INSERT INTO documents(collection_name,doc_id,data) VALUES(?,?,?)');
+  put.run('users','admin',JSON.stringify({id:'admin',name:'Fixture Admin',roleId:'admin-role',pin:'7654',syncSource:'ERP_SNAPSHOT',permissionContractVersion:2}));
+  put.run('roles','admin-role',JSON.stringify({id:'admin-role',permissions:['ALL'],syncSource:'ERP_SNAPSHOT',permissionContractVersion:2}));
+  const approval={userId:'admin',pin:'7654',confirmedNoPayment:true as const};
+  await assert.rejects(client.resolveParkedIngenicoWithoutCharge(f.checkout.checkoutId,{...approval,pin:'invalid'}),/INGENICO|ABANDON_NOT_SAFE|AUTH/);
+  assert.equal((await client.parkedIngenicoPayments()).length,1);
+  assert.deepEqual(await f.store.intentStates!(f.checkout.transactionId),[{paymentId:f.paymentId,status:'RECONCILIATION_REQUIRED'}]);
+  assert.equal(await client.resolveParkedIngenicoWithoutCharge(f.checkout.checkoutId,approval),true);
+  assert.deepEqual(await client.parkedIngenicoPayments(),[]);
+  assert.equal(await client.resolveParkedIngenicoWithoutCharge(f.checkout.checkoutId,approval),false);
+  assert.deepEqual(await f.store.currentCheckout(fiscalWorkflowScopeKey(scope)),active);
+  assert.equal(await f.store.isRetiredOfflineMarkerPayment(f.paymentId),true);
+  assert.equal(count(f,'pos_ingenico_review_holds_v1'),1);
+  assert.equal(count(f,'pos_ingenico_review_resolutions_v1'),1);
+  const resolution=f.sql.prepare('SELECT * FROM pos_ingenico_review_resolutions_v1').get();
+  assert.match(JSON.stringify(resolution),/admin/);
+  assert.doesNotMatch(JSON.stringify(resolution),/7654/);
+  assert.equal(f.sql.prepare('SELECT response_code FROM payment_intents_v2').get()?.response_code,'SUPERVISOR_NO_CHARGE');
+  assert.equal(count(f,'sync_outbox_v2'),0);
+  assert.equal(f.requests(),0);
+ }finally{f.sql.close();}
+});
+
+for(const [label,options] of [['mesa',{table:true}],['varios pagos',{multiplePayments:true}],['rechazo explícito',{declined:true}]] as const)test(`no se aparta un Ingenico de ${label}`,async()=>{
+ const f=await parkedIngenicoFixture(options);
+ try {
+  const key=fiscalWorkflowScopeKey(scope);
+  assert.equal(await f.client().parkIngenicoPaymentForReview(f.checkout,f.paymentId),null);
+  assert.equal((await f.store.currentCheckout(key))?.checkoutId,f.checkout.checkoutId);
+  assert.deepEqual(await f.client().parkedIngenicoPayments(),[]);
+  assert.equal(count(f,'pos_ingenico_review_holds_v1'),0);
+  assert.equal(f.requests(),0);
+ }finally{f.sql.close();}
 });

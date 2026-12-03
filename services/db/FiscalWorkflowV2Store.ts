@@ -21,6 +21,7 @@ import {localTenderSnapshot,sameLocalTenderSnapshot,hasSameLocalCheckoutIdentity
 import {resolvePaymentMethodTypeForRuntime} from '../../utils/creditRules';
 import {allowsDefaultPaymentMethods} from '../../utils/erpPaymentMethods';
 import {allocationRetirementTable,OFFLINE_ALLOCATION_RETIREMENT_SCHEMA,supportsOfflineCashRetirement,sameRetainedManualCash,isRetiredOfflineMarkerPayment,markerSupervisor,retireOfflineAllocation} from './OfflineFiscalAllocationRetirementStore';
+import { PARKED_INGENICO_IDENTITY_SCHEMA, parkIngenicoPayment, listParkedIngenicoPayments, resolveParkedIngenicoWithoutCharge, isParkedIngenicoOperation, isParkedIngenicoPayment } from './ParkedIngenicoPaymentStore';
 type Connection={execute(sql:string,transaction?:boolean):Promise<any>;run(sql:string,params?:any[],transaction?:boolean):Promise<any>;query(sql:string,params?:any[]):Promise<{values?:any[]}>};
 export const FISCAL_WORKFLOW_V2_SCHEMA=`
 CREATE TABLE IF NOT EXISTS pos_fiscal_permits_v2(permit_id TEXT PRIMARY KEY,transaction_id TEXT NOT NULL UNIQUE,scope_key TEXT NOT NULL,permit_json TEXT NOT NULL,expires_at TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('AVAILABLE','RESERVED','CONSUMED')),checkout_id TEXT UNIQUE);
@@ -41,7 +42,7 @@ CREATE TRIGGER IF NOT EXISTS pos_fiscal_permit_delete_v2 BEFORE DELETE ON pos_fi
 CREATE TRIGGER IF NOT EXISTS pos_fiscal_checkout_delete_v2 BEFORE DELETE ON pos_fiscal_checkouts_v2 BEGIN SELECT RAISE(ABORT,'FISCAL_WORKFLOW_DURABLE_IDENTITY');END;
 CREATE TRIGGER IF NOT EXISTS pos_fiscal_state_delete_v2 BEFORE DELETE ON pos_fiscal_state_v2 BEGIN SELECT RAISE(ABORT,'FISCAL_WORKFLOW_DURABLE_IDENTITY');END;
 DROP TRIGGER IF EXISTS pos_fiscal_state_identity_v2;
-CREATE TRIGGER pos_fiscal_state_identity_v2 BEFORE UPDATE ON pos_fiscal_state_v2 WHEN OLD.transaction_id IS NOT NEW.transaction_id OR OLD.scope_key IS NOT NEW.scope_key OR OLD.source_identity IS NOT NEW.source_identity OR OLD.source_original IS NOT NEW.source_original OR NEW.version<OLD.version OR NEW.version=OLD.version AND NOT (json_extract(OLD.state_json,'$.sourceKind')='RETURN_SOURCE_V1' AND json_extract(OLD.state_json,'$.mode')='PREPARED' AND json_extract(NEW.state_json,'$.sourceKind')='RETURN_SOURCE_V1' AND json_extract(NEW.state_json,'$.mode')='WORKFLOW') BEGIN SELECT RAISE(ABORT,'FISCAL_WORKFLOW_SIDECAR_CAS');END;`+FISCAL_RETIREMENT_IDENTITY_SCHEMA+OFFLINE_FISCAL_LEASE_SCHEMA+OFFLINE_FISCAL_ABANDON_SCHEMA+ABSOLUTE_FISCAL_RECOVERY_SCHEMA+OFFLINE_ALLOCATION_RETIREMENT_SCHEMA+OFFLINE_FISCAL_ALLOCATION_SCHEMA;
+CREATE TRIGGER pos_fiscal_state_identity_v2 BEFORE UPDATE ON pos_fiscal_state_v2 WHEN OLD.transaction_id IS NOT NEW.transaction_id OR OLD.scope_key IS NOT NEW.scope_key OR OLD.source_identity IS NOT NEW.source_identity OR OLD.source_original IS NOT NEW.source_original OR NEW.version<OLD.version OR NEW.version=OLD.version AND NOT (json_extract(OLD.state_json,'$.sourceKind')='RETURN_SOURCE_V1' AND json_extract(OLD.state_json,'$.mode')='PREPARED' AND json_extract(NEW.state_json,'$.sourceKind')='RETURN_SOURCE_V1' AND json_extract(NEW.state_json,'$.mode')='WORKFLOW') BEGIN SELECT RAISE(ABORT,'FISCAL_WORKFLOW_SIDECAR_CAS');END;`+FISCAL_RETIREMENT_IDENTITY_SCHEMA+OFFLINE_FISCAL_LEASE_SCHEMA+OFFLINE_FISCAL_ABANDON_SCHEMA+ABSOLUTE_FISCAL_RECOVERY_SCHEMA+OFFLINE_ALLOCATION_RETIREMENT_SCHEMA+OFFLINE_FISCAL_ALLOCATION_SCHEMA+PARKED_INGENICO_IDENTITY_SCHEMA;
 const fail=():never=>{throw Error('FISCAL_WORKFLOW_NATIVE_CONFLICT');};
 const one=(r:{values?:any[]})=>r.values?.[0];
 const parseJson=(value:unknown):any=>{try{return value===undefined||value===null?null:JSON.parse(String(value));}catch{return null;}};
@@ -125,6 +126,21 @@ export class NativeFiscalWorkflowV2Store implements FiscalWorkflowStore {
  }
  async readAbsoluteRecoveryCandidate(scope:FiscalWorkflowScope):Promise<AbsoluteFiscalRecoveryCandidate|null>{
   return absoluteFiscalRecoveryCandidate(await this.currentCheckout(fiscalWorkflowScopeKey(scope)),scope);
+ }
+ async parkIngenicoPayment(scopeKey:string,expected?:FiscalWorkflowCheckoutV2,paymentId?:string){
+  return this.transaction(sql=>parkIngenicoPayment(sql,scopeKey,expected,paymentId));
+ }
+ async parkedIngenicoPayments(scopeKey:string){
+  return this.lock(()=>listParkedIngenicoPayments(this.connection(),scopeKey));
+ }
+ async resolveParkedIngenicoWithoutCharge(scopeKey:string,checkoutId:string,approval:import('../fiscal/FiscalWorkflowV2Types').OfflineMarkerSupervisorApproval){
+  return this.transaction(sql=>resolveParkedIngenicoWithoutCharge(sql,scopeKey,checkoutId,approval));
+ }
+ async isParkedIngenicoOperation(scopeKey:string,operationId:string){
+  return this.lock(()=>isParkedIngenicoOperation(this.connection(),scopeKey,operationId));
+ }
+ async isParkedIngenicoPayment(paymentId:string){
+  return this.lock(()=>isParkedIngenicoPayment(this.connection(),paymentId));
  }
  async releaseAbsoluteRecovery(scope:FiscalWorkflowScope,expected:AbsoluteFiscalRecoveryCandidate,observedNcf:string,confirmation:string,actor:string){
   return this.transaction(sql=>releaseAbsoluteFiscalAttempt(sql,scope,expected,observedNcf,confirmation,actor,this.absoluteRecoveryTestPublicKey));
@@ -281,6 +297,7 @@ export class NativeFiscalWorkflowV2Store implements FiscalWorkflowStore {
  }
  async markPaymentPossible(checkoutId:string,paymentId:string,evidence?:OfflineFiscalPaymentEvidence):Promise<void>{
   await this.transaction(async sql=>{
+   await assertNotParkedIngenico(sql,checkoutId);
    await assertNotRetired(sql,checkoutId);
    await assertNotAbandoned(sql,checkoutId);
    if(await isRetiredOfflineMarkerPayment(sql,paymentId))throw Error('OFFLINE_FISCAL_ABANDONED');
@@ -330,6 +347,7 @@ if(old){const proof=JSON.parse(old.state_json) as FiscalWorkflowStateV2;if(old.v
 }
 /** Called on the financial writer's ALREADY OWNED connection/transaction; never BEGIN/COMMIT here. */
 export async function consumeFiscalWorkflowBirth(sql:Connection,input:{checkoutId:string;transactionId:string;birth:FiscalWorkflowBirthV2|null},source:Transaction,eventId?:string):Promise<void>{
+ await assertNotParkedIngenico(sql,input.checkoutId);
  await assertNotRetired(sql,input.checkoutId);await assertNotAbandoned(sql,input.checkoutId);
  const row=one(await sql.query('SELECT checkout_json FROM pos_fiscal_checkouts_v2 WHERE checkout_id=?',[input.checkoutId]));if(!row)fail();const checkout=JSON.parse(row.checkout_json) as FiscalWorkflowCheckoutV2;
  if(!['PREPARED','EFFECT_POSSIBLE'].includes(checkout.phase)||checkout.transactionId!==source.id||checkout.transactionId!==input.transactionId)fail();
@@ -366,9 +384,13 @@ async function assertOfflineCheckoutAuthority(sql:Connection,checkout:FiscalWork
 }
 
 async function assertNotAbandoned(sql:Connection,checkoutId:string){if((await sql.query(`SELECT 1 FROM pos_offline_fiscal_abandoned_v1 WHERE checkout_id=? COLLATE NOCASE UNION ALL SELECT 1 FROM pos_absolute_fiscal_recovery_audit_v4 WHERE checkout_id=? COLLATE NOCASE UNION ALL SELECT 1 FROM ${allocationRetirementTable} WHERE checkout_id=? COLLATE NOCASE`,[checkoutId,checkoutId,checkoutId])).values?.length)throw Error('OFFLINE_FISCAL_ABANDONED');}
+async function assertNotParkedIngenico(sql:Connection,checkoutId:string){
+ if(one(await sql.query('SELECT 1 FROM pos_ingenico_review_holds_v1 WHERE checkout_id=? COLLATE NOCASE',[checkoutId])))throw Error('INGENICO_PAYMENT_HELD_FOR_REVIEW');
+}
 
 /** Uses the caller-owned writer transaction. Never opens, commits or releases a transaction. */
 export async function reserveFiscalWorkflowCheckoutInTransaction(sql:Connection,scopeKey:string,cartIdentity:string,selection?:{operationKind:'RETURN'|'VOID';originalReference:NonNullable<FiscalWorkflowPermitV2['originalReference']>},operationId?:string,options?:FiscalWorkflowReserveOptions):Promise<FiscalWorkflowCheckoutV2>{
+ if(operationId&&await isParkedIngenicoOperation(sql,scopeKey,operationId))throw Error('INGENICO_PAYMENT_HELD_FOR_REVIEW');
  if(operationId&&(await sql.query('SELECT 1 FROM pos_offline_fiscal_abandoned_v1 WHERE scope_key=? AND operation_id=? COLLATE NOCASE',[scopeKey,operationId])).values?.length)throw Error('OFFLINE_FISCAL_ABANDONED');
  let legacyLeaseBinding=false;
  if(options?.offline){

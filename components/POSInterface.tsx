@@ -7501,6 +7501,56 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       window.addEventListener('offlineFiscalAttemptRetired', clearRetiredAttempt);
       return () => window.removeEventListener('offlineFiscalAttemptRetired', clearRetiredAttempt);
    }, []);
+   const parkedIngenicoMatchesCart = (cartIdentity: string, currentCart: CartItem[]) => {
+      if (!currentCart.length) return false;
+      try {
+         const original = JSON.parse(cartIdentity).items as CartItem[];
+         const lineIds = new Set(original.map(line => line.cartId));
+         return currentCart.length === original.length && currentCart.every(line => lineIds.has(line.cartId));
+      } catch {
+         return false;
+      }
+   };
+   const closeParkedIngenicoCart = (parked: Pick<FiscalWorkflowCheckoutV2, 'checkoutId' | 'scopeKey' | 'operationId' | 'cartIdentity'>) => {
+      const ui = fiscalRetirementUIRef.current;
+      if (fiscalWorkflowScopeKey(readFiscalWorkflowLocalScope(ui.terminalConfig, ui.terminalId)) !== parked.scopeKey) return;
+      if (fiscalCheckoutRef.current?.checkoutId === parked.checkoutId) fiscalCheckoutRef.current = null;
+      if (fiscalCheckoutOperationRef.current === parked.operationId) fiscalCheckoutOperationRef.current = null;
+      if (paymentAttemptRef.current?.cartKey === parked.cartIdentity) paymentAttemptRef.current = null;
+      if (!parkedIngenicoMatchesCart(parked.cartIdentity, ui.cart)) return;
+      ui.onUpdateCart(current => parkedIngenicoMatchesCart(parked.cartIdentity, current) ? [] : current);
+      resetCompletedSaleDiscount(setGlobalDiscount);
+      setRedeemedCoupon(null);
+      setCouponCode('');
+      onSelectCustomer(null);
+      setRetainedOfflineCash(null);
+      setShowPaymentModal(false);
+   };
+   const closeParkedIngenicoCartRef = useRef(closeParkedIngenicoCart);
+   closeParkedIngenicoCartRef.current = closeParkedIngenicoCart;
+   const [parkedIngenicoCarts, setParkedIngenicoCarts] = useState<Awaited<ReturnType<typeof fiscalWorkflowV2Client.parkedIngenicoPayments>>>([]);
+   useEffect(() => {
+      if (!cart.length) return;
+      const hold = parkedIngenicoCarts.find(item => parkedIngenicoMatchesCart(item.cartIdentity, cart));
+      if (hold) closeParkedIngenicoCartRef.current(hold);
+   }, [cart, parkedIngenicoCarts]);
+   const recoverIngenicoReviewOnEntry = Boolean(v3Operational) && fiscalCompliance.mode === 'ECF';
+   useEffect(() => {
+      if (!recoverIngenicoReviewOnEntry) return;
+      let active = true;
+      void (async () => {
+         const parked = await fiscalWorkflowV2Client.parkIngenicoPaymentForReview();
+         if (!active) return;
+         if (parked) {
+            closeParkedIngenicoCartRef.current(parked);
+            setErrorToast('El intento anterior de Ingenico quedó en Diagnóstico fiscal. Puedes seguir vendiendo.');
+         }
+         const holds = await fiscalWorkflowV2Client.parkedIngenicoPayments();
+         if (active) setParkedIngenicoCarts(holds);
+      })().catch(error => console.warn('No se pudo revisar el intento anterior de Ingenico:', error));
+      return () => { active = false; };
+   }, [recoverIngenicoReviewOnEntry, terminalId]);
+
    const onFiscalAttemptClosed = (record:import('../services/fiscal/FiscalWorkflowV2Types').FiscalRetirementRecord) => {
       if(record.phase!=='CLOSED'||!record.receipt||fiscalWorkflowScopeKey(readFiscalWorkflowLocalScope(fiscalRetirementUIRef.current.terminalConfig,fiscalRetirementUIRef.current.terminalId))!==record.scopeKey)throw Error('FISCAL_WORKFLOW_RETIREMENT_RECONCILIATION_REQUIRED');
       if(fiscalCheckoutRef.current?.checkoutId===record.checkoutId)fiscalCheckoutRef.current=null;
@@ -7836,6 +7886,17 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
           setLargeMasterSyncV3CriticalOperation('PAYMENT', false);
         }
       },{
+         parkIngenicoPaymentForReview: async (paymentId: string) => {
+            const checkout = fiscalCheckoutRef.current;
+            if (!checkout || dispatchCheckout || trackingSelections.length || tablePart || activeTable
+               || activeDirectV3TicketId || activePaymentFraction || hasV3ReservationCart || activeRecoveredReservation) return false;
+            const parked = await fiscalWorkflowV2Client.parkIngenicoPaymentForReview(checkout, paymentId);
+            if (!parked) return false;
+            offlineTablePaymentFenceRef.current = false;
+            closeParkedIngenicoCartRef.current(parked);
+            setParkedIngenicoCarts(current => current.some(item => item.checkoutId === parked.checkoutId) ? current : [...current, parked]);
+            return true;
+         },
          releaseDeclinedAzulPayment: async (paymentId:string) => {
             const checkout = fiscalCheckoutRef.current;
             if (!checkout || dispatchCheckout || trackingSelections.length || tablePart || activeTable) return false;
