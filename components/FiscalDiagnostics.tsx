@@ -68,14 +68,14 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [] }: {
    };
 
    /** Ask a supervisor with checkout permission to authorize recovery. */
-   const requestSupervisor = async (localOnly?: 'ABSOLUTE' | 'ALLOCATION'): Promise<{ actorId: string; userId: string; pin: string } | null> => {
+   const requestSupervisor = async (localOnly?: 'ABSOLUTE' | 'ALLOCATION' | 'INGENICO'): Promise<{ actorId: string; userId: string; pin: string } | null> => {
       const authorized = users.filter(user => {
-         if (localOnly === 'ALLOCATION') return canAuthorizeOfflineFiscalRecovery(user, roles);
+         if (localOnly === 'ALLOCATION' || localOnly === 'INGENICO') return canAuthorizeOfflineFiscalRecovery(user, roles);
          return hasTicketRolePermission(user, roles, 'POS_CHECKOUT');
       });
       const candidates = authorized;
       if (!candidates.length) { setNote('Ningún usuario de esta caja puede autorizar el cierre del intento.'); return null; }
-      const prompt = localOnly === 'ALLOCATION'
+      const prompt = localOnly === 'ALLOCATION' || localOnly === 'INGENICO'
          ? 'Introduce el PIN de un administrador o supervisor con permisos de cobro y ajustes para registrar la liberación.'
          : localOnly
             ? 'Introduce el PIN de un administrador o supervisor con permiso de cobro para registrar esta liberación local.'
@@ -188,6 +188,30 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [] }: {
          if (outcome.released) await clicAlert('Caja liberada. No se emitió ni anuló ningún comprobante. Verifica en el ERP que el intento no tenga documento antes de volver a cobrar.');
       } catch (error) { setNote(error instanceof Error ? error.message : String(error)); }
       finally { setBusy(null); }
+   };
+
+   const releaseUnchargedIngenico = async () => {
+      setBusy('release');
+      try {
+         const { fiscalWorkflowV2Client } = await import('../services/fiscal/FiscalWorkflowV2Client');
+         const checkout = await fiscalWorkflowV2Client.localCheckout();
+         if (!checkout?.permit?.leaseId || checkout.paymentIds.length !== 1) throw Error('El intento cambió. Actualiza el diagnóstico.');
+         const confirmed = await clicConfirm(
+            'Verifica en la bitácora de AZUL que el cobro de este intento no llegó al Ingenico y que nadie recibió un pago.',
+            { title: 'Registrar intento de Ingenico sin cobro', confirmLabel: 'Confirmo que no se cobró', cancelLabel: 'Volver' },
+         );
+         if (!confirmed) return;
+         const operator = await requestSupervisor('INGENICO');
+         if (!operator) return;
+         if (!await fiscalWorkflowV2Client.releaseDeclinedAzulPayment(checkout, checkout.paymentIds[0], {
+            userId: operator.userId, pin: operator.pin, confirmedNoPayment: true,
+         })) throw Error('El intento cambió. Actualiza el diagnóstico.');
+         setNote('Intento de Ingenico liberado sin reintentar el cobro.');
+         setReleaseOffered(false);
+         setSnapshot(await readSnapshot());
+      } catch (error) {
+         setNote(error instanceof Error ? error.message : String(error));
+      } finally { setBusy(null); }
    };
 
    /** Session-only handshake: renews the ERP session without re-pairing the device. */
@@ -331,6 +355,12 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [] }: {
                   </dl>}
                   {absoluteIdentity && <button onClick={() => { void releaseAbsolute(absoluteIdentity); }} disabled={busy !== null} className="rounded-lg bg-rose-700 px-4 py-2 font-bold text-white disabled:opacity-40">Liberar el intento de Absolute tras la conciliación</button>}
                </section>
+            )}
+            {snapshot.attemptAuthority === 'V1_OFFLINE_LEASE' && /RECONCILIATION_REQUIRED/.test(snapshot.paymentIntents) && (
+               <button onClick={() => { void releaseUnchargedIngenico(); }} disabled={busy !== null}
+                  className="mt-3 rounded-lg bg-amber-700 px-4 py-2 text-sm font-bold text-white disabled:opacity-40">
+                  Registrar Ingenico sin cobro
+               </button>
             )}
             {releaseOffered && (
                <div className="mt-3 rounded-xl border border-rose-300 bg-rose-50 px-4 py-3">

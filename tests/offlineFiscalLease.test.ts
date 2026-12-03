@@ -278,3 +278,32 @@ test('un rechazo confirmado de AZUL libera la reserva V1 y conserva el intento c
   assert.notEqual(next.checkoutId,checkout.checkoutId);
  } finally { f.sql.close(); }
 });
+
+test('el administrador registra un Ingenico sin cobro y libera V1 sin reenviar la venta', async () => {
+ const f=await fixture(2);
+ try {
+  const checkout=await f.client().reserveOfflineCheckout('cart-ingenico',uuid(8,21));
+  const paymentId=`${uuid(8,22)}:payment:0`;
+  await f.store.markPaymentPossible(checkout.checkoutId,paymentId);
+  const put=f.sql.prepare('INSERT INTO documents(collection_name,doc_id,data) VALUES(?,?,?)');
+  put.run('users','admin',JSON.stringify({id:'admin',name:'Fixture Admin',roleId:'admin-role',pin:'7654',syncSource:'ERP_SNAPSHOT',permissionContractVersion:2}));
+  put.run('roles','admin-role',JSON.stringify({id:'admin-role',permissions:['ALL'],syncSource:'ERP_SNAPSHOT',permissionContractVersion:2}));
+  f.sql.prepare(`INSERT INTO payment_intents_v2
+   (intent_id,idempotency_key,payment_id,provider,amount,currency_code,status,last_error,created_at,updated_at,transaction_id)
+   VALUES ('ingenico',?,?,'INGENICO_AZUL_WEBAPI',128,'DOP','RECONCILIATION_REQUIRED','Ingenico respondió HTTP 500.','now','now',?)`)
+   .run(`pos-payment:${paymentId}`,paymentId,checkout.transactionId);
+  const approval={userId:'admin',pin:'7654',confirmedNoPayment:true as const};
+  await assert.rejects(f.client().releaseDeclinedAzulPayment(checkout,paymentId,{...approval,pin:'incorrecto'}),/ABANDON_NOT_SAFE/);
+  f.sql.exec("UPDATE payment_intents_v2 SET authorization_code='confirmed'");
+  await assert.rejects(f.client().releaseDeclinedAzulPayment(checkout,paymentId,approval),/INGENICO_NO_CHARGE_NOT_ELIGIBLE/);
+  f.sql.exec('UPDATE payment_intents_v2 SET authorization_code=NULL');
+  assert.equal(await f.client().releaseDeclinedAzulPayment(checkout,paymentId,approval),true);
+  assert.equal(await f.store.currentCheckout(fiscalWorkflowScopeKey(scope)),null);
+  assert.equal(await f.store.isRetiredOfflineMarkerPayment(paymentId),true);
+  const audited=f.sql.prepare('SELECT status,response_code,last_error FROM payment_intents_v2').get();
+  assert.equal(audited?.status,'DECLINED');
+  assert.equal(audited?.response_code,'SUPERVISOR_NO_CHARGE');
+  assert.match(String(audited?.last_error),/HTTP 500.*admin/);
+  assert.equal(f.requests(),0);
+ } finally { f.sql.close(); }
+});

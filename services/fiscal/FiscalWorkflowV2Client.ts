@@ -320,13 +320,13 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
    window.dispatchEvent(new CustomEvent('offlineFiscalReserveUpdated'));
   }
  },
- async releaseDeclinedAzulPayment(checkout:FiscalWorkflowCheckoutV2,paymentId:string){
+ async releaseDeclinedAzulPayment(checkout:FiscalWorkflowCheckoutV2,paymentId:string,ingenicoApproval?:import('./FiscalWorkflowV2Types').OfflineMarkerSupervisorApproval){
   const native=store();
-  if(!native||(!checkout.permit?.leaseId&&!checkout.allocation))return false;
+  if(!native||(!checkout.permit?.leaseId&&!checkout.allocation)||(ingenicoApproval&&!checkout.permit?.leaseId))return false;
   const current=await native.currentCheckout(checkout.scopeKey);
   if(!current||current.checkoutId!==checkout.checkoutId||current.transactionId!==checkout.transactionId)return false;
   if(current.allocation&&native.retireOfflineAllocation)await native.retireOfflineAllocation(current,undefined,paymentId);
-  else if(current.permit?.leaseId&&native.abandonPreparedWithoutEffects)await native.abandonPreparedWithoutEffects(current,{allowOfflineEffect:true,declinedAzulPaymentId:paymentId});
+  else if(current.permit?.leaseId&&native.abandonPreparedWithoutEffects)await native.abandonPreparedWithoutEffects(current,{allowOfflineEffect:true,declinedAzulPaymentId:paymentId,ingenicoApproval});
   else return false;
   forgetStableCheckoutAttemptIdIfMatches(current.cartIdentity,paymentId.replace(/:payment:[0-9]+$/,''));
   if(typeof window!=='undefined'){

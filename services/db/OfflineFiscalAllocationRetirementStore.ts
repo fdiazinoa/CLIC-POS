@@ -182,7 +182,7 @@ async function abandonLinkedPreparations(sql: SQL, checkout: FiscalWorkflowCheck
     }
 }
 
-async function markerSupervisor(sql: SQL, approval: OfflineMarkerSupervisorApproval) {
+export async function markerSupervisor(sql: SQL, approval: OfflineMarkerSupervisorApproval) {
     if (approval.confirmedNoPayment !== true || typeof approval.userId !== 'string'
         || !approval.userId.trim() || approval.userId.length > 256 || typeof approval.pin !== 'string'
         || !approval.pin.trim() || approval.pin.length > 120) reject();

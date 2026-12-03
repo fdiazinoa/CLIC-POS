@@ -31,7 +31,7 @@ export interface FiscalWorkflowStore {
  isRetiredOfflineMarkerPayment?(paymentId:string):Promise<boolean>;
  retireOfflineAllocation?(expected:FiscalWorkflowCheckoutV2,approval?:OfflineAllocationRetirementApproval,declinedAzulPaymentId?:string):Promise<void|OfflineAllocationRetirementResult>;
  abandonOfflinePrepared?(expected:FiscalWorkflowCheckoutV2):Promise<void>;
- abandonPreparedWithoutEffects?(expected:FiscalWorkflowCheckoutV2,options?:{allowOfflineEffect?:boolean;declinedAzulPaymentId?:string}):Promise<void>;
+ abandonPreparedWithoutEffects?(expected:FiscalWorkflowCheckoutV2,options?:{allowOfflineEffect?:boolean;declinedAzulPaymentId?:string;ingenicoApproval?:OfflineMarkerSupervisorApproval}):Promise<void>;
  releaseAttemptWithoutErp?(expected:FiscalWorkflowCheckoutV2,actor:string,options?:{releasedPayments?:string[]}):Promise<void>;
  saveOfflineLeasePage?(lease:import('./OfflineFiscalLease').OfflineFiscalLease,permits:FiscalWorkflowPermitV2[],authority:import('./OfflineFiscalLease').OfflineFiscalLocalAuthority,serverTime:string):Promise<void>;
  offlineLease?(authority:import('./OfflineFiscalLease').OfflineFiscalLocalAuthority,allowExpired?:boolean,leaseId?:string):Promise<import('./OfflineFiscalLease').OfflineFiscalLease|null>;

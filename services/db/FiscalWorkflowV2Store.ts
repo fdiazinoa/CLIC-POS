@@ -20,7 +20,7 @@ import { assertDeclinedAzulPayment } from './FiscalWorkflowRetirementStore';
 import {localTenderSnapshot,sameLocalTenderSnapshot,hasSameLocalCheckoutIdentity} from '../fiscal/LocalOfflinePaymentEvidence';
 import {resolvePaymentMethodTypeForRuntime} from '../../utils/creditRules';
 import {allowsDefaultPaymentMethods} from '../../utils/erpPaymentMethods';
-import {allocationRetirementTable,OFFLINE_ALLOCATION_RETIREMENT_SCHEMA,supportsOfflineCashRetirement,sameRetainedManualCash,isRetiredOfflineMarkerPayment,retireOfflineAllocation} from './OfflineFiscalAllocationRetirementStore';
+import {allocationRetirementTable,OFFLINE_ALLOCATION_RETIREMENT_SCHEMA,supportsOfflineCashRetirement,sameRetainedManualCash,isRetiredOfflineMarkerPayment,markerSupervisor,retireOfflineAllocation} from './OfflineFiscalAllocationRetirementStore';
 type Connection={execute(sql:string,transaction?:boolean):Promise<any>;run(sql:string,params?:any[],transaction?:boolean):Promise<any>;query(sql:string,params?:any[]):Promise<{values?:any[]}>};
 export const FISCAL_WORKFLOW_V2_SCHEMA=`
 CREATE TABLE IF NOT EXISTS pos_fiscal_permits_v2(permit_id TEXT PRIMARY KEY,transaction_id TEXT NOT NULL UNIQUE,scope_key TEXT NOT NULL,permit_json TEXT NOT NULL,expires_at TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('AVAILABLE','RESERVED','CONSUMED')),checkout_id TEXT UNIQUE);
@@ -129,13 +129,28 @@ export class NativeFiscalWorkflowV2Store implements FiscalWorkflowStore {
  async releaseAbsoluteRecovery(scope:FiscalWorkflowScope,expected:AbsoluteFiscalRecoveryCandidate,observedNcf:string,confirmation:string,actor:string){
   return this.transaction(sql=>releaseAbsoluteFiscalAttempt(sql,scope,expected,observedNcf,confirmation,actor,this.absoluteRecoveryTestPublicKey));
  }
- async abandonPreparedWithoutEffects(expected:FiscalWorkflowCheckoutV2,options:{allowOfflineEffect?:boolean;declinedAzulPaymentId?:string}={}):Promise<void>{await this.transaction(async sql=>{
+ async abandonPreparedWithoutEffects(expected:FiscalWorkflowCheckoutV2,options:{allowOfflineEffect?:boolean;declinedAzulPaymentId?:string;ingenicoApproval?:import('../fiscal/FiscalWorkflowV2Types').OfflineMarkerSupervisorApproval}={}):Promise<void>{await this.transaction(async sql=>{
   const proof=(await sql.query('SELECT original_identity FROM pos_offline_fiscal_abandoned_v1 WHERE checkout_id=?',[expected.checkoutId])).values?.[0];if(proof){if(proof.original_identity!==JSON.stringify(expected))throw Error('OFFLINE_FISCAL_ABANDON_NOT_SAFE');return;}
   const row=(await sql.query('SELECT c.checkout_json FROM pos_fiscal_checkout_current_v2 p JOIN pos_fiscal_checkouts_v2 c ON c.checkout_id=p.checkout_id AND c.scope_key=p.scope_key WHERE p.scope_key=? AND p.checkout_id=?',[expected.scopeKey,expected.checkoutId])).values?.[0];
   // An offline-lease attempt never leaves this device: its number is only consumed by the local
   // financial commit, so a payment marked as possible without local effects is still discardable.
   const offlineEffect=options.allowOfflineEffect===true&&expected.phase==='EFFECT_POSSIBLE'&&Boolean(expected.permit?.leaseId);
   if(!row||row.checkout_json!==JSON.stringify(expected)||!expected.permit?.permitId||(expected.phase!=='PREPARED'&&!offlineEffect)||!Array.isArray(expected.paymentIds)||(expected.paymentIds.length&&!offlineEffect))throw Error('OFFLINE_FISCAL_ABANDON_NOT_SAFE');
+  if(options.ingenicoApproval){
+   const paymentId=options.declinedAzulPaymentId;
+   if(!offlineEffect||!paymentId||expected.paymentIds.length!==1||expected.paymentIds[0]!==paymentId
+    ||expected.manualCashPayment||expected.localTenderDraft||expected.localConfirmedPayments||expected.fiscalSaleContext)
+    throw Error('OFFLINE_FISCAL_ABANDON_NOT_SAFE');
+   const {userId}=await markerSupervisor(sql,options.ingenicoApproval);
+   await sql.run(`UPDATE payment_intents_v2 SET status='DECLINED', response_code='SUPERVISOR_NO_CHARGE',
+     last_error=last_error || ' | Confirmado sin cobro por ' || ?, updated_at=?
+     WHERE transaction_id=? AND payment_id=? AND provider='INGENICO_AZUL_WEBAPI'
+       AND status='RECONCILIATION_REQUIRED' AND last_error='Ingenico respondió HTTP 500.'
+       AND coalesce(authorization_code,'')='' AND coalesce(provider_reference,'')=''
+       AND (SELECT count(*) FROM payment_intents_v2 WHERE transaction_id=?)=1`,
+    [userId,new Date().toISOString(),expected.transactionId,paymentId,expected.transactionId],false);
+   if(Number((await sql.query('SELECT changes() n')).values?.[0]?.n)!==1)throw Error('INGENICO_NO_CHARGE_NOT_ELIGIBLE');
+  }
   if(options.declinedAzulPaymentId){
    if(!offlineEffect)throw Error('OFFLINE_FISCAL_ABANDON_NOT_SAFE');
    await assertDeclinedAzulPayment(sql,expected,options.declinedAzulPaymentId);
