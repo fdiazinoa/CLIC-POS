@@ -38,6 +38,7 @@ export interface SyncState {
 
 class BackgroundSyncManager {
     private readonly operationalCollections = ['customerMutations', 'posUserMutations', 'inventoryLedger', 'cashMovements', 'zReports', 'transactions', 'wallet_transactions', 'loyalty_events', 'posAuditEvents', 'invoiceAuditEvents'];
+    private readonly closingZReports = new Set<string>();
     private auditPendingCount = 0;
     private isProcessing = false;
     private interval: any = null;
@@ -319,6 +320,7 @@ class BackgroundSyncManager {
 
     private isOperationalSyncPending(item: any, collectionName: string): boolean {
         if (isRecoveredOperation(item)) return false;
+        if (collectionName === 'zReports' && this.closingZReports.has(item?.id)) return false;
         const retryAfter = Date.parse(String(item?.syncRetryAfter || ''));
         if (Number.isFinite(retryAfter) && retryAfter > Date.now()) {
             const delay = Math.max(1000, retryAfter - Date.now());
@@ -940,8 +942,15 @@ class BackgroundSyncManager {
         this.scheduleSync(0);
     }
 
+    /** The close operation owns the report until its Ingenico result and first send finish. */
+    holdZReportDuringClose(id: string): () => void {
+        this.closingZReports.add(id);
+        return () => { this.closingZReports.delete(id); };
+    }
+
     /** Send only the selected Z, without draining unrelated operational queues. */
     async retryZReport(id: string): Promise<void> {
+        if (this.closingZReports.has(id)) throw new Error('El cierre Z sigue en curso.');
         if (this.isProcessing) throw new Error('Hay un envío en curso. Espera a que termine antes de reintentar.');
         this.isProcessing = true;
         try {

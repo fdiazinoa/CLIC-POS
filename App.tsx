@@ -12893,6 +12893,7 @@ const AppContent: React.FC = () => {
     zCloseInProgress.current = true;
     let reservedCloseTransactionIds: string[] = [];
     let closeMembershipPersisted = false;
+    let releaseZReportSync: (() => void) | undefined;
 
     try {
       console.log(`📊 Z-Report: Starting closure for terminal ${terminalId} (Device: ${deviceId})`);
@@ -13132,6 +13133,9 @@ const AppContent: React.FC = () => {
         } : {})
       };
 
+      if (ingenicoIntegrations.length) {
+        releaseZReportSync = backgroundSyncManager.holdZReportDuringClose(newZReport.id);
+      }
       console.log("💾 Saving Z-Report:", newZReport);
       await db.saveDocument('zReports', newZReport);
       closeMembershipPersisted = true;
@@ -13277,6 +13281,7 @@ const AppContent: React.FC = () => {
         alert('El cierre terminó con incidencias de sincronización. Se volverá al POS y el reporte quedará en cola para sincronizar.');
       }
     } finally {
+      releaseZReportSync?.();
       zCloseInProgress.current = false;
       setCurrentView('POS');
       backgroundSyncManager.triggerSync().catch(console.error);

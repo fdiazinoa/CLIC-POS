@@ -72,6 +72,29 @@ test('background sync never requeues historical Z reports automatically', () => 
   assert.doesNotMatch(source, /sync_replay_recent_z_reports_v2_/);
 });
 
+test('the Z remains durable while its live close owns the Ingenico result and first send', async () => {
+  const { backgroundSyncManager } = await import('../services/sync/BackgroundSyncManager');
+  const { isOperationalSyncPending } = backgroundSyncManager as unknown as {
+    isOperationalSyncPending(report: { id: string; syncStatus: string }, collection: string): boolean;
+  };
+  const pending = isOperationalSyncPending.bind(backgroundSyncManager);
+  const report = { id: 'z-awaiting-ingenico', syncStatus: 'PENDING' };
+  const release = backgroundSyncManager.holdZReportDuringClose(report.id);
+  try {
+    assert.equal(pending(report, 'zReports'), false);
+    assert.equal(pending({ ...report, id: 'another-z' }, 'zReports'), true);
+    await assert.rejects(backgroundSyncManager.retryZReport(report.id), /cierre Z sigue en curso/);
+  } finally {
+    release();
+  }
+  assert.equal(pending(report, 'zReports'), true);
+
+  const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
+  const start = app.indexOf('const handleZReport = ');
+  const flow = app.slice(start, app.indexOf('// --- VIEW RENDERING LOGIC', start));
+  assert.match(flow, /holdZReportDuringClose\(newZReport\.id\)[\s\S]*?saveDocument\('zReports', newZReport\)[\s\S]*?map\(closeIngenicoBatch\)[\s\S]*?syncManager\.pushZReport\(newZReport\)[\s\S]*?finally\s*\{\s*releaseZReportSync\?\.\(\)/);
+});
+
 test('production startup does not run bulk transaction or retained recovery', () => {
   const backgroundSource = readFileSync(
     new URL('../services/sync/BackgroundSyncManager.ts', import.meta.url),
