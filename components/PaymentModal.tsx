@@ -78,6 +78,8 @@ import type { ReceiptEmailResult } from '../services/email/receiptEmailService';
 import { requestReceiptEmail } from '../services/email/fiscalReceiptEmailDelivery';
 import { setLargeMasterSyncV3CriticalOperation } from '../services/sync/LargeMasterSyncV3OperationGate';
 
+class IngenicoReturnToSales extends Error {}
+
 export type LocalPaymentConfirmation = (onAccepted: () => void) => Promise<boolean>;
 
 export type PaymentEffectsFence = (() => void|Promise<void>) & {confirmLocalPayment?:(draft: Transaction, confirm: LocalPaymentConfirmation)=>Promise<boolean>;reusesLocalPaymentSnapshot?:boolean;completedTransaction?: Transaction;releaseDeclinedAzulPayment?:(paymentId:string)=>Promise<boolean>;recordPaymentEffect?:(paymentId:string,evidence?:OfflineFiscalPaymentEvidence)=>Promise<void>;preparePaymentEffects?:(payments:PaymentEntry[])=>Promise<void>;recoveryPayments?:PaymentEntry[];futureCheckout?:{checkoutId:string;transactionId:string;operationId?:string};tablePart?:{ticketId:string;receiptId:string;operationId:string;planFingerprint:string}};
@@ -99,6 +101,7 @@ interface PaymentModalProps {
    currencySymbol: string;
    config?: BusinessConfig;
    onClose: () => void;
+   onIngenicoFailure: (message: string) => void;
    onConfirm: (payments: PaymentEntry[], voluntaryTip?: number, confirmLocalPayment?: (draft: Transaction) => Promise<boolean>) => Promise<Transaction | null>;
    paymentOperationId?: string;
    /** Stable namespace for the payment ids of this checkout attempt (manual payments retry safely). */
@@ -300,7 +303,7 @@ type GatewayProgressOverlayState = {
 
 import SupervisorAuthModal from './SupervisorAuthModal';
 
-const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = false, openingTrace, receiptOnlyInitialTransaction, retainedPaymentIntent, retainedOfflineCash, recoverCommittedReceipt, total, items, taxAmount = 0, currencySymbol, config, onClose, onConfirm, paymentOperationId, paymentOperationDate, onFiscalAttemptClosed, offlineFiscalReserve, fiscalReserveWarning, amountChangeNotice, beforePaymentEffects, validatePaymentAuthority, themeColor, customer, isDelinquent, users, isMaster, currentUser, roles, isRestaurantMode, isInstallmentPayment = false, paymentIdNamespace }) => {
+const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = false, openingTrace, receiptOnlyInitialTransaction, retainedPaymentIntent, retainedOfflineCash, recoverCommittedReceipt, total, items, taxAmount = 0, currencySymbol, config, onClose, onIngenicoFailure, onConfirm, paymentOperationId, paymentOperationDate, onFiscalAttemptClosed, offlineFiscalReserve, fiscalReserveWarning, amountChangeNotice, beforePaymentEffects, validatePaymentAuthority, themeColor, customer, isDelinquent, users, isMaster, currentUser, roles, isRestaurantMode, isInstallmentPayment = false, paymentIdNamespace }) => {
    const receiptOnly=Boolean(receiptOnlyInitialTransaction);
    markRenderStart('PAYMENT_MODAL');
    useLayoutEffect(() => markRenderEnd('PAYMENT_MODAL'));
@@ -918,8 +921,15 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
             // A failed audit never hides the provider outcome from the cashier.
             console.error('No se pudo auditar el resultado del cobro:', auditFailure);
          }
+         const isIngenico = integration.provider === 'INGENICO_AZUL_WEBAPI';
+         const fence = workflowPaymentFenceRef.current;
          if (unexplainedOutcome) {
-            // Audited as FAILED above; on screen it is one line plus the two supervised exits.
+            // A persisted single-tender checkout can reopen the same payment for reconciliation.
+            // The initial failure returns to sales; the existing-intent branch above handles recovery.
+            if (isIngenico && intent && singleTender && fence?.futureCheckout && !fence.preparePaymentEffects && !fence.tablePart) {
+               throw new IngenicoReturnToSales('El Ingenico no confirmó el cobro. La venta sigue en revisión. Verifica el resultado antes de volver a cobrar.');
+            }
+            // Other payment flows retain the existing in-place reconciliation.
             const outcome = {
                paymentId: payment.id, payment, intentId: intent?.intentId, amountBase: amountInBase,
                providerLabel: resolveGatewayDisplayName(integration, integration.provider),
@@ -928,18 +938,25 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
             setFinalizeError(null);
             throw new CardOutcomeUnknownError(outcome);
          }
+         let released = false;
          if (intent && singleTender && !isRefund && normalized?.responseCode && !normalized.authorizationCode
             && !('referenceNumber' in normalized ? normalized.referenceNumber : 'transactionReference' in normalized && normalized.transactionReference)
             && (integration.provider === 'AZUL' || integration.provider === 'INGENICO_AZUL_WEBAPI')) {
             try {
-               if (await workflowPaymentFenceRef.current?.releaseDeclinedAzulPayment?.(payment.id)) {
-                  void clicAlert(normalized.responseCode === 'DEVICE_CONNECT_FAILED'
-                     ? 'AZUL no pudo conectarse al terminal. El intento se liberó. Puedes cobrar con otra forma de pago.'
-                     : 'AZUL rechazó el pago. El intento se liberó. Puedes cobrar con otra forma de pago.');
+               released = Boolean(await fence?.releaseDeclinedAzulPayment?.(payment.id));
+               if (released && !isIngenico) {
+                  void clicAlert('AZUL rechazó el pago. El intento se liberó. Puedes cobrar con otra forma de pago.');
                }
             } catch (releaseError) {
                console.warn('No se pudo liberar el intento rechazado por AZUL:', releaseError);
             }
+         }
+         if (isIngenico && singleTender) {
+            const reason = normalized?.responseCode === 'DEVICE_CONNECT_FAILED'
+               ? 'AZUL no pudo conectarse al terminal.' : 'AZUL rechazó el pago.';
+            const nextStep = released || !fence?.futureCheckout && !fence?.tablePart
+               ? 'Puedes cobrar con otra forma de pago.' : 'Revisa el intento guardado en Diagnóstico fiscal.';
+            throw new IngenicoReturnToSales(`${reason} ${nextStep}`);
          }
          throw error;
       } finally {
@@ -1523,7 +1540,9 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
          }
       } catch (error) {
          console.error('❌ Payment finalization failed:', error);
-         if (isCardOutcomeUnknownError(error)) {
+         if (error instanceof IngenicoReturnToSales) {
+            throw error;
+         } else if (isCardOutcomeUnknownError(error)) {
             // The exception block owns the message; never replace it with a raw gateway string.
             setFinalizeError(null);
          } else {
@@ -1541,7 +1560,11 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
          setIsFinalizing(false);
          if (trace.stages.HANDLER_END === undefined) markInteractionStage(trace, 'HANDLER_END');
       }
-      }catch(error){if(isCardOutcomeUnknownError(error)){setFinalizeError(null);}else{setFinalizeError(error instanceof Error?error.message:String(error));}}
+      }catch(error){
+         if(error instanceof IngenicoReturnToSales) onIngenicoFailure(error.message);
+         else if(isCardOutcomeUnknownError(error)) setFinalizeError(null);
+         else setFinalizeError(error instanceof Error?error.message:String(error));
+      }
       finally{finalizationSubmissionRef.current=false;finalizationProgressRef.current?.hide();}
    };
 

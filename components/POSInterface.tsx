@@ -10899,7 +10899,15 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
             />
          )}
          <InteractionProgress ref={checkoutProgressRef}/>
-         {showPaymentModal && <UnifiedPaymentModal compactHandheld={isCompactHandheld} retainedPaymentIntent={retainedDispatchPayment} retainedOfflineCash={retainedOfflineCash} receiptOnlyInitialTransaction={receiptOnlyInitialTransaction} recoverCommittedReceipt={completeCommittedFiscalReceipt} openingTrace={paymentModalTraceRef.current} total={amountDueNow} items={cart} taxAmount={nextPaymentFractionPart && cartTotal > 0 ? cartTax * (amountDueNow / cartTotal) : cartTax} currencySymbol={baseCurrency.symbol} config={config} onClose={() => {
+         {showPaymentModal && <UnifiedPaymentModal compactHandheld={isCompactHandheld} retainedPaymentIntent={retainedDispatchPayment} retainedOfflineCash={retainedOfflineCash} receiptOnlyInitialTransaction={receiptOnlyInitialTransaction} recoverCommittedReceipt={completeCommittedFiscalReceipt} openingTrace={paymentModalTraceRef.current} total={amountDueNow} items={cart} taxAmount={nextPaymentFractionPart && cartTotal > 0 ? cartTax * (amountDueNow / cartTotal) : cartTax} currencySymbol={baseCurrency.symbol} config={config} onIngenicoFailure={message => {
+            finishInteraction(paymentModalTraceRef.current, 'cancelled');
+            recordCheckoutDiagnostic('PAYMENT_CLOSE');
+            paymentFinalizationInFlightRef.current = false;
+            paymentFinalizationStartedAtRef.current = 0;
+            setReturnToTableMapAfterPayment(false);
+            setShowPaymentModal(false);
+            setErrorToast(message);
+         }} onClose={() => {
             finishInteraction(paymentModalTraceRef.current, 'cancelled');
             recordCheckoutDiagnostic('PAYMENT_CLOSE');
             // Closing the charge screen abandons the attempt: never keep the box locked on it.
