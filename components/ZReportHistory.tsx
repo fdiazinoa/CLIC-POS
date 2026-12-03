@@ -1,3 +1,4 @@
+import { printIngenicoSettlement } from '../services/payments/ZReportIngenicoSettlement';
 import React, { useState, useEffect } from 'react';
 import {
     ArrowLeft, Calendar, Clock, DollarSign, FileText,
@@ -382,6 +383,22 @@ const ZReportHistory: React.FC<ZReportHistoryProps> = ({ config, currentUser, ro
                 <div className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain touch-pan-y p-6">
                     <div className="max-w-3xl mx-auto space-y-6">
 
+                        {r.ingenicoSettlements?.map(settlement => (
+                            <section key={settlement.integrationId} className="rounded-xl border border-gray-200 bg-white p-4">
+                                <h3 className="font-bold">{settlement.name}</h3>
+                                <p className="text-sm text-gray-600">
+                                    {settlement.status === 'CLOSED' ? `Lote cerrado${settlement.batchNumber ? ` · ${settlement.batchNumber}` : ''}`
+                                        : settlement.status === 'REJECTED' ? 'Cierre rechazado por AZUL' : 'Resultado del lote por verificar'}
+                                </p>
+                                {settlement.message && <p className="text-sm text-gray-600">{settlement.message}</p>}
+                                {canRepeatZReport && settlement.status === 'CLOSED' && settlement.voucherText && (
+                                    <button className="mt-2 text-sm font-bold text-blue-700" onClick={async () => {
+                                        const printed = await printIngenicoSettlement(config, r, settlement).catch(() => false);
+                                        if (!printed) alert('No se pudo imprimir la coletilla de AZUL. Verifica la impresora.');
+                                    }}>Reimprimir coletilla AZUL</button>
+                                )}
+                            </section>
+                        ))}
                         {/* Summary Cards */}
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                             <div className="bg-white p-4 rounded-xl border border-gray-200 shadow-sm">
