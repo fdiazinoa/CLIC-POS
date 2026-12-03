@@ -932,8 +932,8 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
                   console.warn('No se pudo separar el intento de Ingenico para revisión:', parkError);
                }
                throw new IngenicoReturnToSales(parked
-                  ? 'El Ingenico no confirmó el cobro. La venta quedó en Diagnóstico fiscal. Puedes atender al siguiente cliente.'
-                  : 'El Ingenico no confirmó el cobro. La venta sigue en revisión. Verifica el resultado antes de volver a cobrar.');
+                  ? 'El ticket sigue abierto en Ventas. Revisa el pago de Ingenico en Diagnóstico fiscal antes de cobrarlo de nuevo.'
+                  : 'El ticket sigue abierto en Ventas. Confirma el resultado del pago de Ingenico antes de volver a cobrarlo.');
             }
             // Other payment flows retain the existing in-place reconciliation.
             const outcome = {
