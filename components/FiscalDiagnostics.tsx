@@ -356,7 +356,7 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [] }: {
                   {absoluteIdentity && <button onClick={() => { void releaseAbsolute(absoluteIdentity); }} disabled={busy !== null} className="rounded-lg bg-rose-700 px-4 py-2 font-bold text-white disabled:opacity-40">Liberar el intento de Absolute tras la conciliación</button>}
                </section>
             )}
-            {snapshot.attemptAuthority === 'V1_OFFLINE_LEASE' && /RECONCILIATION_REQUIRED/.test(snapshot.paymentIntents) && (
+            {snapshot?.attemptAuthority === 'V1_OFFLINE_LEASE' && /RECONCILIATION_REQUIRED/.test(snapshot.paymentIntents) && (
                <button onClick={() => { void releaseUnchargedIngenico(); }} disabled={busy !== null}
                   className="mt-3 rounded-lg bg-amber-700 px-4 py-2 text-sm font-bold text-white disabled:opacity-40">
                   Registrar Ingenico sin cobro
