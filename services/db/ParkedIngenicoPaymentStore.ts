@@ -1,5 +1,6 @@
 import { fiscalWorkflowScopeKey } from '../fiscal/FiscalWorkflowV2Types';
 import type { FiscalWorkflowCheckoutV2, OfflineMarkerSupervisorApproval, ParkedIngenicoPayment } from '../fiscal/FiscalWorkflowV2Types';
+import { validateOfflineFiscalPermit } from '../fiscal/OfflineFiscalLease';
 import { assertDeclinedAzulPayment, assertRetirementHasNoEffects, FISCAL_RETIREMENT_WRITER_SCHEMA } from './FiscalWorkflowRetirementStore';
 import { markerSupervisor } from './OfflineFiscalAllocationRetirementStore';
 
@@ -99,8 +100,16 @@ async function readIntent(sql: SQL, checkout: FiscalWorkflowCheckoutV2) {
 
 async function hasReservedPermit(sql: SQL, checkout: FiscalWorkflowCheckoutV2 & { permit: NonNullable<FiscalWorkflowCheckoutV2['permit']> }) {
     const permit = await row(sql, 'SELECT * FROM pos_fiscal_permits_v2 WHERE permit_id=?', [checkout.permit.permitId]);
-    return permit?.state === 'RESERVED' && permit.checkout_id === checkout.checkoutId && permit.transaction_id === checkout.transactionId
-        && permit.scope_key === checkout.scopeKey && permit.expires_at === checkout.permit.expiresAt && permit.permit_json === JSON.stringify(checkout.permit);
+    if (permit?.state !== 'RESERVED' || permit.checkout_id !== checkout.checkoutId || permit.transaction_id !== checkout.transactionId
+        || permit.scope_key !== checkout.scopeKey || permit.expires_at !== checkout.permit.expiresAt || permit.permit_json !== JSON.stringify(checkout.permit)) return false;
+    const grant = await row(sql, 'SELECT lease_json FROM pos_offline_fiscal_leases_v1 WHERE lease_id=? AND scope_key=?',
+        [checkout.permit.leaseId,checkout.scopeKey]);
+    const lease = grant && parse(grant.lease_json);
+    if (!lease || lease.authorizationKind !== 'OFFLINE_FISCAL_LEASE_V1') return false;
+    try { validateOfflineFiscalPermit(checkout.permit, lease); } catch { return false; }
+    // The original effect had to begin under this grant. Expiry or revocation since then is irrelevant to parking.
+    const effectAt = Date.parse(checkout.offlineEffectAt || '');
+    return effectAt >= Date.parse(lease.issuedAt) && effectAt < Date.parse(lease.validUntil);
 }
 
 /** Saves the evidence and detaches it from the register in the caller's writer transaction. */
