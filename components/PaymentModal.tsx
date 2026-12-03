@@ -933,7 +933,9 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
             && (integration.provider === 'AZUL' || integration.provider === 'INGENICO_AZUL_WEBAPI')) {
             try {
                if (await workflowPaymentFenceRef.current?.releaseDeclinedAzulPayment?.(payment.id)) {
-                  void clicAlert('AZUL rechazó el pago. El intento se liberó. Puedes cobrar con otra forma de pago.');
+                  void clicAlert(normalized.responseCode === 'DEVICE_CONNECT_FAILED'
+                     ? 'AZUL no pudo conectarse al terminal. El intento se liberó. Puedes cobrar con otra forma de pago.'
+                     : 'AZUL rechazó el pago. El intento se liberó. Puedes cobrar con otra forma de pago.');
                }
             } catch (releaseError) {
                console.warn('No se pudo liberar el intento rechazado por AZUL:', releaseError);
