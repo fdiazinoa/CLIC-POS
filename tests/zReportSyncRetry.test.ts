@@ -319,6 +319,15 @@ test('new 409 rejection stays blocked with the original Z identity', async () =>
   }
 });
 
+test('a later manual resend cannot undo a verified ERP acknowledgement', async t => {
+  const { backgroundSyncManager } = await import('../services/sync/BackgroundSyncManager');
+  t.mock.method(db, 'getDocument', async () => ({ id: 'z-already-confirmed', syncStatus: 'APPLIED_ERP' }));
+  const save = t.mock.method(db, 'saveDocument', async () => undefined);
+  t.mock.method(apiSyncAdapter, 'pushZReport', async () => { throw new Error('409 Z_SEQUENCE_IDEMPOTENCY_CONFLICT'); });
+  await assert.rejects(backgroundSyncManager.retryZReport('z-already-confirmed'), /original ya aplicado/);
+  assert.equal(save.mock.calls.length, 0);
+});
+
 test('explicit Z retry remains available while interaction pauses background sync', async () => {
   const { backgroundSyncManager } = await import('../services/sync/BackgroundSyncManager');
   const { db } = await import('../utils/db');

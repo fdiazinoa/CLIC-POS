@@ -995,6 +995,9 @@ class BackgroundSyncManager {
                 await completeLegacyMutationAfterDurableAck(mutationResult, `BackgroundSyncManager:retryZReport:${id}`);
                 return completed;
             } catch (error: any) {
+                if (report.syncStatus === 'APPLIED_ERP' && error?.message?.includes('Z_SEQUENCE_IDEMPOTENCY_CONFLICT')) {
+                    throw new Error('El ERP conservó el cierre original ya aplicado. El resultado local de AZUL sigue disponible.');
+                }
                 await db.saveDocument('zReports', {
                     ...report,
                     syncStatus: this.isFunctionalSyncError(error) ? 'BLOCKED_FUNCTIONAL' : 'ERROR',
