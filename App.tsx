@@ -1,3 +1,4 @@
+import { clicAlert } from './services/dialog/ClicDialogService';
 import { beginSettingsReturnQa } from './settingsReturnQaTrace';
 import { persistTerminalAssignmentRepair } from './services/identity/configRepairPersistence';
 import { isErpLoyaltyManaged, saveLocalConfigPreservingErpLoyalty } from './utils/loyaltyConfigAuthority';
@@ -507,6 +508,7 @@ import {
 } from './utils/fiscal/fiscalHelpers';
 import { getFiscalDocumentStatus, issueFiscalDocument } from './services/fiscal/fiscalService';
 import { azulMcmService } from './services/payments/AzulMcmService';
+import { closeIngenicoBatch, ingenicoIntegrationsForClose, pendingIngenicoSettlement, printIngenicoSettlement } from './services/payments/ZReportIngenicoSettlement';
 import { ingenicoAzulWebApiService } from './services/payments/IngenicoAzulWebApiService';
 import { couponService, persistKioskCouponTicketReference } from './utils/couponService';
 
@@ -4713,6 +4715,7 @@ const AppContent: React.FC = () => {
   const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
   const [cashMovements, setCashMovements] = useState<CashMovement[]>([]);
   const [zReports, setZReports] = useState<ZReport[]>([]);
+  const zCloseInProgress = useRef(false);
   const [closedHistoryIds,setClosedHistoryIds] = useState<Set<string>>(()=>new Set());
   const durableClosedMembershipIds=useMemo(()=>new Set([...closedHistoryIds,...collectClosedTransactionIds([],zReports)]),[closedHistoryIds,zReports]);
   const closedFiscalPublicationIds=useRef(new Set<string>());
@@ -12886,8 +12889,11 @@ const AppContent: React.FC = () => {
       return;
     }
 
+    if (zCloseInProgress.current) return;
+    zCloseInProgress.current = true;
     let reservedCloseTransactionIds: string[] = [];
     let closeMembershipPersisted = false;
+    let releaseZReportSync: (() => void) | undefined;
 
     try {
       console.log(`📊 Z-Report: Starting closure for terminal ${terminalId} (Device: ${deviceId})`);
@@ -13092,8 +13098,17 @@ const AppContent: React.FC = () => {
         sequenceNumber = `Z-${nextSeqNum}`;
       }
 
+      const ingenicoIntegrations = replacementReportId ? [] : ingenicoIntegrationsForClose(config, terminalTransactions);
+      const previousIngenicoSettlements = replacementReportId
+        ? (((await db.get('zReports')) as ZReport[]) || []).find(report => report.id === replacementReportId)?.ingenicoSettlements
+        : undefined;
+      const ingenicoSettlements: ZReport['ingenicoSettlements'] = ingenicoIntegrations.length
+        ? ingenicoIntegrations.map(integration => pendingIngenicoSettlement(integration.id, integration.name))
+        : previousIngenicoSettlements;
+
       const newZReport: ZReport & Record<string, any> = {
         ...nativeZContent,
+        ...(ingenicoSettlements ? { ingenicoSettlements } : {}),
         recoveryMemberIds: {
           transactions: terminalTransactions.map(t => t.id),
           cashMovements: terminalCashMovements.map(m => m.id),
@@ -13113,6 +13128,9 @@ const AppContent: React.FC = () => {
         } : {})
       };
 
+      if (ingenicoIntegrations.length) {
+        releaseZReportSync = backgroundSyncManager.holdZReportDuringClose(newZReport.id);
+      }
       console.log("💾 Saving Z-Report:", newZReport);
       await db.saveDocument('zReports', newZReport);
       closeMembershipPersisted = true;
@@ -13143,6 +13161,32 @@ const AppContent: React.FC = () => {
           }
         } catch (printError) {
           console.error(`❌ No se pudo imprimir automáticamente el Cierre Z ${newZReport.sequenceNumber}:`, printError);
+        }
+      }
+
+      if (ingenicoIntegrations.length) {
+        try {
+          const settlements = await Promise.all(ingenicoIntegrations.map(closeIngenicoBatch));
+          await db.saveDocument('zReports', { ...newZReport, ingenicoSettlements: settlements });
+          newZReport.ingenicoSettlements = settlements;
+          setZReports(prev => prev.map(report => report.id === newZReport.id ? { ...newZReport } : report));
+          const notices: string[] = [];
+          for (const settlement of settlements) {
+            if (settlement.status !== 'CLOSED') {
+              notices.push(`${settlement.name}: verifica el lote en el historial del Z.`);
+              continue;
+            }
+            try {
+              if (await printIngenicoSettlement(config, newZReport, settlement)) continue;
+            } catch (error) {
+              console.warn('No se pudo imprimir el cierre de lote de AZUL:', error);
+            }
+            notices.push(`${settlement.name}: reimprime la coletilla desde el historial del Z.`);
+          }
+          if (notices.length) void clicAlert(notices.join('\n'));
+        } catch (error) {
+          console.warn('No se pudo registrar la respuesta del cierre de AZUL:', error);
+          void clicAlert('El Z se guardó. Verifica el lote de AZUL antes de volver a solicitar su cierre.');
         }
       }
 
@@ -13232,6 +13276,8 @@ const AppContent: React.FC = () => {
         alert('El cierre terminó con incidencias de sincronización. Se volverá al POS y el reporte quedará en cola para sincronizar.');
       }
     } finally {
+      releaseZReportSync?.();
+      zCloseInProgress.current = false;
       setCurrentView('POS');
       backgroundSyncManager.triggerSync().catch(console.error);
     }

@@ -3365,6 +3365,7 @@ export class ApiSyncAdapter {
             includeHttpStatus?: boolean;
             reauthenticateOn401?: boolean;
             expectedRecoveryScope?: string;
+            expectedErpZSource?: string;
             recoveryOriginal?: { document: any; collection: string };
             responseValidator?: { reference: string; validate: (payload: any) => void };
             operationCorrelationId?: string;
@@ -3373,6 +3374,13 @@ export class ApiSyncAdapter {
         } = {},
     ): Promise<any> {
         const target = await this.authenticateOperationalTarget(false, 'sales', 'PUSH_OPERATIONS');
+        if (options.expectedErpZSource) {
+            const credentials = readTerminalCredentialsSync();
+            const terminal = requireCanonicalErpTerminalId(credentials.erpTerminalId || credentials.terminalId);
+            if (target.kind !== 'ERP_ACTIVE' || target.terminalId !== terminal || !originalProvenance().terminalIds.includes(options.expectedErpZSource)) {
+                throw new Error('El cierre pertenece a otra terminal ERP.');
+            }
+        }
         if (options.expectedRecoveryScope && originalProvenance().key !== options.expectedRecoveryScope) {
             throw new Error('RECOVERY_SCOPE_CHANGED');
         }
@@ -6181,6 +6189,32 @@ export class ApiSyncAdapter {
             this.isOnline = false;
             throw error;
         }
+    }
+
+    async confirmPreviouslyAppliedZ(report: Parameters<typeof buildErpZReportPayload>[0], inboxId: string): Promise<any> {
+        if (isRecoveredOperation(report) || !report.terminalId || !report.id) {
+            throw new Error('El cierre no tiene la identidad ERP original.');
+        }
+        const normalized = buildErpZReportPayload(report);
+        const validate = (data: any) => {
+            this.assertOperationalResponseObject(data);
+            assertOperationalAcknowledgement(data, report.id, 'Z_REPORT');
+            const event = data.eventResults?.[0];
+            if (data.success !== true || data.code !== 'ACCEPTED_FOR_ERP_ACTIVE' || data.eventCount !== 1
+                || data.addedCount !== 0 || data.duplicateCount !== 1 || data.eventResults?.length !== 1
+                || event?.eventType !== 'CASH_CLOSE_POSTED' || event.duplicate !== true
+                || event.inboxStatus !== 'APPLIED' || event.disposition !== 'ALREADY_APPLIED'
+                || event.applied !== true || event.alreadyApplied !== true || event.retryable !== false || event.syncId !== inboxId) {
+                throw new Error('El ERP no confirmó el registro previo de este cierre.');
+            }
+        };
+        const acknowledgement = await this.postOperationalPayload('/z-reports', { items: [normalized] }, {
+            expectedErpZSource: report.terminalId,
+            reauthenticateOn401: false,
+            responseValidator: { reference: `confirmPreviouslyAppliedZ:${report.id}`, validate },
+        });
+        validate(acknowledgement);
+        return acknowledgement;
     }
 
     /**

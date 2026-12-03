@@ -220,6 +220,34 @@ const parseJsonBody = (
   throw new Error(`Ingenico devolvió una respuesta vacía para ${action}.`);
 };
 
+function ingenicoHttpError(status: number, body: unknown, action: IngenicoAzulWebApiAction): Error {
+  if (status === 500 && action === 'SALE') {
+    // This specific exception originates from opening the terminal socket, before a sale is written.
+    // The companion uses the same HTTP status and overall code for failures after sending a sale.
+    try {
+      const response = parseJsonBody(body, action);
+      if (response?.TransactionOverallStatus === '01' && response.TerminalResponse === ''
+        && typeof response.HostResponse === 'string'
+        && /^\[Errno (?:101|111|113)\] Connect call failed \(('[A-Za-z0-9.:%_-]+'|"[A-Za-z0-9.:%_-]+"), \d{1,5}\)$/.test(response.HostResponse)
+        && !isApprovedResponse(response)) {
+        const normalized = normalizeResult(response);
+        if (!normalized.authorizationCode && !normalized.transactionReference && !normalized.receiptMerchant && !normalized.receiptClient) {
+          const message = 'AZUL no pudo conectarse al terminal. El cobro no se envió.';
+          return new IngenicoAzulWebApiError({
+            action,
+            message,
+            response,
+            normalized: { ...normalized, responseCode: 'DEVICE_CONNECT_FAILED', responseMessage: message },
+          });
+        }
+      }
+    } catch {
+      // Without a confirmed pre-send failure, retain the unresolved outcome.
+    }
+  }
+  return new Error(`Ingenico respondió HTTP ${status}.`);
+}
+
 const getJson = async (
   integration: PaymentIntegrationDefinition,
   action: IngenicoAzulWebApiAction,
@@ -244,7 +272,7 @@ const getJson = async (
       );
 
       if (response.status < 200 || response.status >= 300) {
-        throw new Error(`Ingenico respondió HTTP ${response.status}.`);
+        throw ingenicoHttpError(response.status, response.data, action);
       }
 
       return parseJsonBody(response.data, action);
@@ -265,7 +293,7 @@ const getJson = async (
 
       const bodyText = await response.text();
       if (!response.ok) {
-        throw new Error(`Ingenico respondió HTTP ${response.status}.`);
+        throw ingenicoHttpError(response.status, bodyText, action);
       }
 
       return parseJsonBody(bodyText, action);

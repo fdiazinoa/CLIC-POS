@@ -50,12 +50,22 @@ async function original(sql:SQL,scopeKey:string,proof:FiscalRetirementProof):Pro
 export const RETIREMENT_SCAN_LIMITS={rows:512,encodedBytes:1048576,totalBytes:8388608,decodedBytes:1048576,nodes:50000,depth:64} as const;
 const relevantCollections=['v3RestoredTicketSources','recoveryOriginals','recoveryStage','recoveryState'];
 /** All replay stores are decoded under the writer. Unknown/oversized evidence is a hold. */
-export async function assertRetirementHasNoEffects(sql:SQL,p:Pick<FiscalRetirementProof,'transactionId'|'checkoutId'|'permitId'>,options:{targetedQueues?:boolean;releasedPayments?:string[];fiscalNumberAliases?:string[];paymentPrefix?:string}={}):Promise<void>{
+export async function assertDeclinedAzulPayment(sql:SQL, checkout:FiscalWorkflowCheckoutV2, paymentId:string):Promise<void>{
+ if(checkout.phase!=='EFFECT_POSSIBLE'||checkout.paymentIds?.length!==1||checkout.paymentIds[0]!==paymentId||checkout.manualCashPayment||checkout.localTenderDraft||checkout.localConfirmedPayments)retirementFail();
+ const rows=(await sql.query('SELECT payment_id,provider,status,response_code,authorization_code,provider_reference FROM payment_intents_v2 WHERE transaction_id=? COLLATE NOCASE',[checkout.transactionId])).values||[];
+ const row=rows[0];
+ if(rows.length!==1||row.payment_id!==paymentId||!['AZUL','INGENICO_AZUL_WEBAPI'].includes(row.provider)
+  ||row.status!=='DECLINED'||!String(row.response_code||'').trim()||row.authorization_code||row.provider_reference)retirementFail();
+}
+export async function assertRetirementHasNoEffects(sql:SQL,p:Pick<FiscalRetirementProof,'transactionId'|'checkoutId'|'permitId'>,options:{targetedQueues?:boolean;releasedPayments?:string[];pendingIngenicoPaymentId?:string;fiscalNumberAliases?:string[];paymentPrefix?:string}={}):Promise<void>{
  // A tender the provider declined (or the cashier confirmed as "no apareció en el voucher") never moved money,
  // so it cannot turn an unborn attempt into a possible effect. Anything else still blocks the release.
  const released=new Set((options.releasedPayments||[]).map(id=>String(id||'').trim()).filter(Boolean));
  const intents=(await sql.query('SELECT payment_id,status FROM payment_intents_v2 WHERE transaction_id=? COLLATE NOCASE',[p.transactionId])).values||[];
- if(intents.length&&!(released.size&&intents.every(row=>released.has(String(row.payment_id||''))&&String(row.status||'').toUpperCase()==='DECLINED')))retirementFail();
+ if(options.pendingIngenicoPaymentId){
+  // Parking alone preserves the uncertain bank intent. Verify that there are no other local effects.
+  if(released.size||intents.length!==1||intents[0].payment_id!==options.pendingIngenicoPaymentId||intents[0].status!=='RECONCILIATION_REQUIRED')retirementFail();
+ }else if(intents.length&&!(released.size&&intents.every(row=>released.has(String(row.payment_id||''))&&String(row.status||'').toUpperCase()==='DECLINED')))retirementFail();
  for(const table of ['pos_fiscal_watch_v2','pos_fiscal_state_v2'])if(await one(sql,`SELECT 1 FROM ${table} WHERE transaction_id=? COLLATE NOCASE LIMIT 1`,[p.transactionId]))retirementFail();
  const identities=[p.transactionId,p.checkoutId,p.permitId];
  const aliases=options.fiscalNumberAliases??[];
@@ -177,6 +187,7 @@ export async function assertRetirementRecoveryPromotion(sql:SQL,mutations:import
  const promoted=mutations.filter(row=>row.recoveryOriginal!==undefined);
  if(!promoted.length)return;
  const abandonedExists=(await sql.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pos_offline_fiscal_abandoned_v1'")).values?.length;
+ const parkedExists=(await sql.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pos_ingenico_review_holds_v1'")).values?.length;
  const absoluteExists=(await sql.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pos_absolute_fiscal_recovery_v2'")).values?.length;
  const absoluteFollowupExists=(await sql.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pos_absolute_fiscal_recovery_73896d01_v3'")).values?.length;
  const absolute28260de7Exists=(await sql.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pos_absolute_fiscal_recovery_28260de7_v4'")).values?.length;
@@ -184,10 +195,15 @@ export async function assertRetirementRecoveryPromotion(sql:SQL,mutations:import
  const markerTable='pos_offline_allocation_marker_attestations_v1';
  const hasMarkerTable=(await sql.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",[markerTable])).values?.length;
  const hasMarkerRetirements=hasMarkerTable&&(await sql.query(`SELECT 1 FROM ${markerTable} LIMIT 1`)).values?.length;
- if(!retired.length&&!hasMarkerRetirements)return;
+ const hasParkedHolds=parkedExists&&(await sql.query('SELECT 1 FROM pos_ingenico_review_holds_v1 LIMIT 1')).values?.length;
+ if(!retired.length&&!hasMarkerRetirements&&!hasParkedHolds)return;
  if(retired.length>RETIREMENT_SCAN_LIMITS.rows)retirementFail();
  const markerCandidates=new Set<string>();
- const recordMarkerCandidate=(value:unknown)=>{
+ const parkedCandidates=new Set<string>();
+ const recordCandidates=(value:unknown)=>{
+  if(hasParkedHolds&&typeof value==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?::payment:0)?$/i.test(value)){
+   parkedCandidates.add(value);
+  }
   if(hasMarkerRetirements&&typeof value==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?:$|:payment:)/i.test(value)){
    markerCandidates.add(value.toLowerCase().slice(0,45));
   }
@@ -198,7 +214,7 @@ export async function assertRetirementRecoveryPromotion(sql:SQL,mutations:import
   if(++nodes>RETIREMENT_SCAN_LIMITS.nodes||depth>64||wrappers>8)retirementFail();
   if(typeof value==='string'){
    if(ids.has(uuidIdentity(value))||paymentPrefix&&value.toLowerCase().startsWith(paymentPrefix))throw Error('FISCAL_WORKFLOW_RETIREMENT_FENCED');
-   recordMarkerCandidate(value);
+   recordCandidates(value);
    if(['document','original','producerInput','configuration','item','body','requestBody','expectedDocument','declarationBody','capture'].includes(key))scan(decode(value),0,wrappers+1);
    else if(typedOriginalText(value)){retirementFail();
    }else if(['submissionBody','packetJson','requestJson','sourceExpected'].includes(key)){let parsed;try{parsed=JSON.parse(value);}catch{return retirementFail();}scan(parsed,0,wrappers+1);}
@@ -208,8 +224,8 @@ export async function assertRetirementRecoveryPromotion(sql:SQL,mutations:import
  if(promoted.length>RETIREMENT_SCAN_LIMITS.rows)retirementFail();
  for(const mutation of promoted){
   const r=mutation.recoveryOriginal!;
-  recordMarkerCandidate(mutation.document.id);
-  recordMarkerCandidate(r.originalId);
+  recordCandidates(mutation.document.id);
+  recordCandidates(r.originalId);
   if(r.encoding!=='pos.original.typed-json.v1'||r.version!==1||typeof r.bodyBase64!=='string'||r.bodyBase64.length>RETIREMENT_SCAN_LIMITS.encodedBytes)retirementFail();
   let bytes:Uint8Array;try{bytes=decodeBase64(r.bodyBase64);}catch{return retirementFail();}total+=bytes.length;
   if(bytes.length!==r.byteLength||total>RETIREMENT_SCAN_LIMITS.totalBytes||await originalDigest(bytes)!==r.bodySha256)retirementFail();
@@ -225,6 +241,15 @@ export async function assertRetirementRecoveryPromotion(sql:SQL,mutations:import
    SELECT 1 FROM incoming i WHERE EXISTS(SELECT 1 FROM ${markerTable} a
     WHERE a.checkout_id=i.value OR a.transaction_id=i.value OR a.operation_id=i.value OR a.payment_prefix=i.value) LIMIT 1`,batch)){
    throw Error('FISCAL_WORKFLOW_RETIREMENT_FENCED');
+  }
+ }
+ const parked=[...parkedCandidates];
+ for(let start=0;start<parked.length;start+=128){
+  const batch=parked.slice(start,start+128);
+  if(await one(sql,`WITH incoming(value) AS (VALUES ${batch.map(()=>'(?)').join(',')})
+   SELECT 1 FROM incoming i WHERE EXISTS(SELECT 1 FROM pos_ingenico_review_holds_v1 h
+    WHERE i.value COLLATE NOCASE IN (h.checkout_id,h.transaction_id,h.permit_id,h.operation_id,h.payment_id)) LIMIT 1`,batch)){
+   throw Error('INGENICO_PAYMENT_HELD_FOR_REVIEW');
   }
  }
 }

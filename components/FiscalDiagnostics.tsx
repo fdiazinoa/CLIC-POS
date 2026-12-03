@@ -1,3 +1,4 @@
+import { hasTicketRolePermission } from '../utils/ticketHistoryPermission';
 import { useCallback, useEffect, useState } from 'react';
 import { ArrowLeft, RefreshCw, ShieldCheck, ShieldAlert, Eraser, Loader2, ClipboardCopy } from 'lucide-react';
 import { clicConfirm, clicPrompt, clicAlert } from '../services/dialog/ClicDialogService';
@@ -14,7 +15,10 @@ type Snapshot = Awaited<ReturnType<typeof readSnapshot>>;
 const readSnapshot = async () => {
    const { fiscalWorkflowV2Client } = await import('../services/fiscal/FiscalWorkflowV2Client');
    const { needsTerminalReauthorization } = await import('../services/sync/TerminalReauthorizationService');
-   const diagnostics = await fiscalWorkflowV2Client.diagnostics();
+   const [diagnostics, ingenicoReviews] = await Promise.all([
+      fiscalWorkflowV2Client.diagnostics(),
+      fiscalWorkflowV2Client.parkedIngenicoPayments(),
+   ]);
    let reauthorization = { required: false, reason: '' } as { required: boolean; reason: string };
    try { reauthorization = needsTerminalReauthorization(); } catch (error) { reauthorization = { required: true, reason: error instanceof Error ? error.message : String(error) }; }
    let e32: { value: string; available: boolean } | null = null;
@@ -30,7 +34,7 @@ const readSnapshot = async () => {
          e32 = { value: code, available: false };
       }
    }
-   return { ...diagnostics, reauthorization, e32 };
+   return { ...diagnostics, reauthorization, e32, ingenicoReviews };
 };
 
 const tone = (ok: boolean) => ok ? 'text-emerald-700 bg-emerald-50 border-emerald-200' : 'text-rose-700 bg-rose-50 border-rose-200';
@@ -39,7 +43,7 @@ const tone = (ok: boolean) => ok ? 'text-emerald-700 bg-emerald-50 border-emeral
  * Everything the fiscal checkout consults before charging, in one screen.
  * It is read-only except for the two recovery actions, which never touch a document.
  */
-export default function FiscalDiagnostics({ onClose, users = [], roles = [], currentUser = null }: { onClose: () => void; users?: User[]; roles?: RoleDefinition[]; currentUser?: User | null }) {
+export default function FiscalDiagnostics({ onClose, users = [], roles = [] }: { onClose: () => void; users?: User[]; roles?: RoleDefinition[]; currentUser?: User | null }) {
    const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
    const [busy, setBusy] = useState<'refresh' | 'prepare' | 'release' | 'session' | 'absolute-recovery' | null>(null);
    const [note, setNote] = useState('');
@@ -67,19 +71,18 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
    };
 
    /** Ask a supervisor with checkout permission to authorize recovery. */
-   const requestSupervisor = async (localOnly?: 'ABSOLUTE' | 'ALLOCATION'): Promise<{ actorId: string; userId: string; pin: string } | null> => {
+   const requestSupervisor = async (localOnly?: 'ABSOLUTE' | 'ALLOCATION' | 'INGENICO'): Promise<{ actorId: string; userId: string; pin: string } | null> => {
       const authorized = users.filter(user => {
-         if (localOnly === 'ALLOCATION') return canAuthorizeOfflineFiscalRecovery(user, roles);
-         const role = roles.find(item => item.id === user.role);
-         return Array.isArray(role?.permissions) && role!.permissions.includes('POS_CHECKOUT' as any) && (!localOnly || user.isActive !== false);
+         if (localOnly === 'ALLOCATION' || localOnly === 'INGENICO') return canAuthorizeOfflineFiscalRecovery(user, roles);
+         return hasTicketRolePermission(user, roles, 'POS_CHECKOUT');
       });
-      const candidates = authorized.length ? authorized : !localOnly && currentUser ? [currentUser] : [];
+      const candidates = authorized;
       if (!candidates.length) { setNote('Ningún usuario de esta caja puede autorizar el cierre del intento.'); return null; }
-      const prompt = localOnly === 'ALLOCATION'
-         ? 'Introduce el PIN de un supervisor con permisos de cobro y ajustes para registrar la liberación.'
+      const prompt = localOnly === 'ALLOCATION' || localOnly === 'INGENICO'
+         ? 'Introduce el PIN de un administrador o supervisor con permisos de cobro y ajustes para registrar la liberación.'
          : localOnly
-            ? 'Introduce el PIN de un supervisor con permiso de cobro para registrar esta liberación local.'
-            : 'Este intento ya registró un cobro. Escribe el PIN de un supervisor con permiso de cobro para que el ERP confirme el cierre.';
+            ? 'Introduce el PIN de un administrador o supervisor con permiso de cobro para registrar esta liberación local.'
+            : 'Este intento ya registró un cobro. Escribe el PIN de un administrador o supervisor con permiso de cobro para que el ERP confirme el cierre.';
       const pin = await clicPrompt(prompt, { inputType: 'password', required: true });
       if (!pin) return null;
       const entered = String(pin).trim();
@@ -108,6 +111,26 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
          }
          if (local?.allocation && (local.phase === 'PREPARED' || local.phase === 'EFFECT_POSSIBLE')) {
             const ncf = local.allocation.ncf;
+            if (local.localConfirmedPayments) {
+               setNote('El pago de este intento está confirmado. Abre el mismo carrito y recupera la venta sin volver a cobrar.');
+               return;
+            }
+            if (local.phase === 'PREPARED' && local.localTenderDraft) {
+               const operator = await requestSupervisor('ALLOCATION');
+               if (!operator) return;
+               const declined = await clicConfirm(`Confirma que no se recibió ningún pago del intento ${ncf}. Si hubo un pago o tienes dudas, consérvalo para recuperar la misma venta.`, {
+                  title: 'Cerrar sin pago recibido',
+                  confirmLabel: 'No se recibió el pago',
+                  cancelLabel: 'Volver',
+               });
+               if (!declined) return;
+               await fiscalWorkflowV2Client.declineLocalPaymentConfirmation(local, {
+                  userId: operator.userId, pin: operator.pin, confirmedNoPayment: true,
+               });
+               setNote(`Se cerró el intento. El e-NCF ${ncf} queda disponible si la reserva fiscal sigue vigente.`);
+               setSnapshot(await readSnapshot());
+               return;
+            }
             const markerOnly = offlineMarkerOnlyPaymentId(local);
             const paidPossible = local.phase === 'EFFECT_POSSIBLE';
             if (paidPossible && !local.manualCashPayment && !markerOnly) {
@@ -166,6 +189,33 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
          setReleaseOffered(false);
          setSnapshot(await readSnapshot());
          if (outcome.released) await clicAlert('Caja liberada. No se emitió ni anuló ningún comprobante. Verifica en el ERP que el intento no tenga documento antes de volver a cobrar.');
+      } catch (error) { setNote(error instanceof Error ? error.message : String(error)); }
+      finally { setBusy(null); }
+   };
+
+   const releaseUnchargedIngenico = async (parkedCheckoutId?: string) => {
+      setBusy('release');
+      try {
+         const { fiscalWorkflowV2Client } = await import('../services/fiscal/FiscalWorkflowV2Client');
+         const checkout = parkedCheckoutId ? null : await fiscalWorkflowV2Client.localCheckout();
+         if (!parkedCheckoutId && (!checkout?.permit?.leaseId || checkout.paymentIds.length !== 1)) {
+            throw Error('El intento cambió. Actualiza el diagnóstico.');
+         }
+         const confirmed = await clicConfirm(
+            'Verifica en AZUL que este intento no generó un cobro y que no se recibió otro pago para esta venta.',
+            { title: 'Registrar intento de Ingenico sin cobro', confirmLabel: 'Confirmo que no se cobró', cancelLabel: 'Volver' },
+         );
+         if (!confirmed) return;
+         const operator = await requestSupervisor('INGENICO');
+         if (!operator) return;
+         const approval = { userId: operator.userId, pin: operator.pin, confirmedNoPayment: true as const };
+         const released = parkedCheckoutId
+            ? await fiscalWorkflowV2Client.resolveParkedIngenicoWithoutCharge(parkedCheckoutId, approval)
+            : checkout && await fiscalWorkflowV2Client.releaseDeclinedAzulPayment(checkout, checkout.paymentIds[0], approval);
+         if (!released) throw Error('El intento cambió. Actualiza el diagnóstico.');
+         setNote('Intento de Ingenico registrado sin cobro.');
+         setReleaseOffered(false);
+         setSnapshot(await readSnapshot());
       } catch (error) { setNote(error instanceof Error ? error.message : String(error)); }
       finally { setBusy(null); }
    };
@@ -239,6 +289,7 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
          ...(snapshot.attemptAuthority ? [`Autoridad del intento: ${snapshot.attemptAuthority}`] : []),
          `Cobros ligados al intento: ${snapshot.payments || 'sin pagos'}`,
          `Payment intents: ${snapshot.paymentIntents || 'sin intentos de pago'}`,
+         ...snapshot.ingenicoReviews.map(attempt => `Ingenico por revisar: ${attempt.currencyCode} ${attempt.amount.toFixed(2)} · transacción ${attempt.transactionId} · ${attempt.createdAt}`),
          `Retiro fiscal en el ERP: ${snapshot.erpRetirement || 'sin consultar'}`,
          `Vinculación: ${snapshot.binding}${snapshot.bindingHash ? ` · hash ${snapshot.bindingHash}` : ''}${snapshot.recordBindingHash ? ` · registro ${snapshot.recordBindingHash}` : ''}`,
          `Sesión/transporte: ${snapshot.transport || 'sin verificar'}`,
@@ -312,6 +363,31 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
                   {absoluteIdentity && <button onClick={() => { void releaseAbsolute(absoluteIdentity); }} disabled={busy !== null} className="rounded-lg bg-rose-700 px-4 py-2 font-bold text-white disabled:opacity-40">Liberar el intento de Absolute tras la conciliación</button>}
                </section>
             )}
+            {Boolean(snapshot?.ingenicoReviews.length) && (
+               <section className="mt-3 space-y-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm">
+                  <h3 className="font-bold text-amber-900">Cobros de Ingenico por revisar</h3>
+                  <p className="text-xs text-amber-900">Verifica el resultado en AZUL. Si el cobro aparece aprobado, comparte el diagnóstico para conciliarlo.</p>
+                  {snapshot?.ingenicoReviews.map(attempt => (
+                     <div key={attempt.checkoutId} className="space-y-2 rounded-lg border border-amber-200 bg-white p-3">
+                        <p className="font-bold">
+                           {new Intl.NumberFormat('es-DO', { style: 'currency', currency: attempt.currencyCode }).format(attempt.amount)}
+                           {' · '}{new Date(attempt.createdAt).toLocaleString('es-DO')}
+                        </p>
+                        <p className="break-all text-xs text-gray-600">Transacción {attempt.transactionId}</p>
+                        <button onClick={() => { void releaseUnchargedIngenico(attempt.checkoutId); }} disabled={busy !== null}
+                           className="rounded-lg bg-amber-700 px-3 py-2 text-xs font-bold text-white disabled:opacity-40">
+                           Registrar sin cobro
+                        </button>
+                     </div>
+                  ))}
+               </section>
+            )}
+            {snapshot?.attemptAuthority === 'V1_OFFLINE_LEASE' && /RECONCILIATION_REQUIRED/.test(snapshot.paymentIntents) && (
+               <button onClick={() => { void releaseUnchargedIngenico(); }} disabled={busy !== null}
+                  className="mt-3 rounded-lg bg-amber-700 px-4 py-2 text-sm font-bold text-white disabled:opacity-40">
+                  Registrar Ingenico sin cobro
+               </button>
+            )}
             {releaseOffered && (
                <div className="mt-3 rounded-xl border border-rose-300 bg-rose-50 px-4 py-3">
                   <p className="text-xs font-bold leading-relaxed text-rose-900">El ERP no puede confirmar ni retirar el intento (servicio deshabilitado). Si verificaste que no hay comprobante, un supervisor puede liberar la caja; queda registrado con su nombre.</p>
@@ -326,7 +402,7 @@ export default function FiscalDiagnostics({ onClose, users = [], roles = [], cur
             </div>
             <p className="mt-3 flex items-start gap-2 rounded-xl border border-gray-200 bg-white px-4 py-3 text-[11px] font-medium leading-relaxed text-gray-500">
                <ShieldAlert size={14} className="mt-0.5 shrink-0 text-gray-400" />
-               «Cerrar intento pendiente» verifica si el intento dejó efectos. En esta caja, un supervisor puede confirmar que no se recibió efectivo para cerrar una reserva local. Los demás intentos con posible cobro requieren conciliación. Este botón conserva el historial fiscal.
+               «Cerrar intento pendiente» verifica si el intento dejó efectos. En esta caja, un supervisor puede confirmar que no se recibió el pago para cerrar una reserva local. Los demás intentos con posible cobro requieren conciliación. Este botón conserva el historial fiscal.
             </p>
          </div>
       </div>

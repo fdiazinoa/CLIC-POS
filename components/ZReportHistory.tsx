@@ -1,3 +1,4 @@
+import { printIngenicoSettlement } from '../services/payments/ZReportIngenicoSettlement';
 import React, { useState, useEffect } from 'react';
 import {
     ArrowLeft, Calendar, Clock, DollarSign, FileText,
@@ -8,7 +9,7 @@ import { ZReport, BusinessConfig, User, RoleDefinition, Transaction } from '../t
 import { db } from '../utils/db';
 import { ThermalPrinterService } from '../services/printer/ThermalPrinterService';
 import { sendZReportEmailViaErp } from '../services/email/zReportEmailService';
-import { syncManager } from '../services/sync/SyncManager';
+import { backgroundSyncManager } from '../services/sync/BackgroundSyncManager';
 import { ALL_CLOSE_REPORT_SECTIONS, buildCloseReportDetails, resolveCloseReportSections } from '../utils/closeReportOptions';
 import { getZReportPaymentMethodSummary, paymentMethodSummaryTotal } from '../utils/zReportPaymentSummary';
 
@@ -247,33 +248,24 @@ const ZReportHistory: React.FC<ZReportHistoryProps> = ({ config, currentUser, ro
     const handleSendZReport = async (report: ZReport) => {
         if (sendingReportId) return;
         setSendingReportId(report.id);
-        const pendingReport: ZReport = {
-            ...report,
-            syncStatus: 'PENDING',
-            syncError: undefined,
-        };
         try {
-            await db.saveDocument('zReports', pendingReport);
-            await syncManager.pushZReport(pendingReport);
-            const sentReport: ZReport = {
-                ...pendingReport,
-                syncStatus: syncManager.isUsingErpOperationalTarget() ? 'APPLIED_ERP' : 'COMPLETED',
-                syncError: undefined,
-            };
-            await db.saveDocument('zReports', sentReport);
+            let inboxId: string | undefined;
+            if (report.ingenicoSettlements?.length && report.syncError?.includes('Z_SEQUENCE_IDEMPOTENCY_CONFLICT')) {
+                inboxId = (await clicPrompt(`ID del registro de ${report.sequenceNumber} ya aplicado en el ERP`, { required: true }))?.trim();
+                if (!inboxId) return;
+            }
+            const sentReport = await backgroundSyncManager.retryZReport(report.id, inboxId);
             setReports(current => current.map(item => item.id === sentReport.id ? sentReport : item));
             setSelectedReport(sentReport);
-            alert(`Cierre ${sentReport.sequenceNumber} recibido por el servidor.`);
+            alert(inboxId ? `El ERP confirmó el cierre ${sentReport.sequenceNumber} que ya estaba aplicado.`
+                : `Cierre ${sentReport.sequenceNumber} recibido por el servidor.`);
         } catch (error) {
-            const failedReport: ZReport = {
-                ...pendingReport,
-                syncStatus: 'RETRY_WAIT',
-                syncError: error instanceof Error ? error.message : String(error || 'No se pudo enviar el cierre Z'),
-            };
-            await db.saveDocument('zReports', failedReport);
-            setReports(current => current.map(item => item.id === failedReport.id ? failedReport : item));
-            setSelectedReport(failedReport);
-            alert(`No se pudo enviar ${failedReport.sequenceNumber}. Quedó guardado para reintento.\n\n${failedReport.syncError}`);
+            const latest = await db.getDocument('zReports', report.id).catch(() => null) as ZReport | null;
+            if (latest) {
+                setReports(current => current.map(item => item.id === latest.id ? latest : item));
+                setSelectedReport(latest);
+            }
+            alert(`No se pudo confirmar ${report.sequenceNumber}.\n\n${error instanceof Error ? error.message : String(error)}`);
         } finally {
             setSendingReportId(null);
         }
@@ -322,7 +314,7 @@ const ZReportHistory: React.FC<ZReportHistoryProps> = ({ config, currentUser, ro
                             title="Enviar este mismo cierre al ERP de forma idempotente"
                         >
                             <UploadCloud size={18} className={sendingReportId === r.id ? 'animate-pulse' : ''} />
-                            <span className="hidden sm:inline">{sendingReportId === r.id ? 'Enviando...' : 'Enviar a ERP'}</span>
+                            <span className="hidden sm:inline">{sendingReportId === r.id ? 'Confirmando...' : r.ingenicoSettlements?.length && r.syncError?.includes('Z_SEQUENCE_IDEMPOTENCY_CONFLICT') ? 'Conciliar envío' : 'Enviar a ERP'}</span>
                         </button>
                         {canRepeatZReport && (
                             <button
@@ -382,6 +374,22 @@ const ZReportHistory: React.FC<ZReportHistoryProps> = ({ config, currentUser, ro
                 <div className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain touch-pan-y p-6">
                     <div className="max-w-3xl mx-auto space-y-6">
 
+                        {r.ingenicoSettlements?.map(settlement => (
+                            <section key={settlement.integrationId} className="rounded-xl border border-gray-200 bg-white p-4">
+                                <h3 className="font-bold">{settlement.name}</h3>
+                                <p className="text-sm text-gray-600">
+                                    {settlement.status === 'CLOSED' ? `Lote cerrado${settlement.batchNumber ? ` · ${settlement.batchNumber}` : ''}`
+                                        : settlement.status === 'REJECTED' ? 'Cierre rechazado por AZUL' : 'Resultado del lote por verificar'}
+                                </p>
+                                {settlement.message && <p className="text-sm text-gray-600">{settlement.message}</p>}
+                                {canRepeatZReport && settlement.status === 'CLOSED' && settlement.voucherText && (
+                                    <button className="mt-2 text-sm font-bold text-blue-700" onClick={async () => {
+                                        const printed = await printIngenicoSettlement(config, r, settlement).catch(() => false);
+                                        if (!printed) alert('No se pudo imprimir la coletilla de AZUL. Verifica la impresora.');
+                                    }}>Reimprimir coletilla AZUL</button>
+                                )}
+                            </section>
+                        ))}
                         {/* Summary Cards */}
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                             <div className="bg-white p-4 rounded-xl border border-gray-200 shadow-sm">

@@ -5,6 +5,7 @@ import {canonicalDispatchJSON} from './CompanyDispatchEscrowStore';
 import {assertDopFiscalSettlement,configuredFiscalBaseCurrency} from '../fiscal/DopFiscalSettlement';
 import {assertDirectFiscalCharge} from '../fiscal/OfflineFiscalCharge';
 import {assertOfflineFiscalPaymentReceipts} from './OfflineFiscalPaymentAuthority';
+import {sameLocalTenderSnapshot} from '../fiscal/LocalOfflinePaymentEvidence';
 import {allocationRetirementTable,retireOfflineAllocation,sameRetainedManualCash} from './OfflineFiscalAllocationRetirementStore';
 import type {BusinessConfig,FiscalAllocation,FiscalRangeDGII,LocalFiscalBuffer,Transaction} from '../../types';
 import type {FiscalWorkflowCheckoutV2} from '../fiscal/FiscalWorkflowV2Types';
@@ -42,16 +43,23 @@ CREATE INDEX IF NOT EXISTS pos_fiscal_pending_buffer_v2 ON pos_fiscal_pending_nu
 DROP TRIGGER IF EXISTS pos_pending_number_identity_v2;
 CREATE TRIGGER pos_pending_number_identity_v2 BEFORE UPDATE ON pos_fiscal_pending_numbers_v2 WHEN OLD.checkout_id IS NOT NEW.checkout_id OR OLD.transaction_id IS NOT NEW.transaction_id OR OLD.authorization_id IS NOT NEW.authorization_id OR OLD.account_key IS NOT NEW.account_key OR OLD.issuer_rnc IS NOT NEW.issuer_rnc OR OLD.environment IS NOT NEW.environment OR OLD.buffer_id IS NOT NEW.buffer_id OR OLD.allocation_id IS NOT NEW.allocation_id OR OLD.ncf IS NOT NEW.ncf OR OLD.sequence IS NOT NEW.sequence OR OLD.state IN('CONSUMED','ABANDONED') AND NEW.state<>OLD.state OR OLD.state='EFFECT_POSSIBLE' AND NEW.state NOT IN('EFFECT_POSSIBLE','CONSUMED') AND NOT (NEW.state='ABANDONED' AND OLD.account_key IS NULL AND (EXISTS(
  SELECT 1 FROM ${allocationRetirementTable} r JOIN pos_fiscal_checkouts_v2 c ON c.checkout_id=r.checkout_id AND c.checkout_json=r.original_identity AND c.scope_key=r.scope_key AND c.phase='EFFECT_POSSIBLE' JOIN pos_fiscal_checkout_current_v2 p ON p.checkout_id=c.checkout_id AND p.scope_key=c.scope_key
- WHERE r.reason='SUPERVISOR_CONFIRMED_UNPAID' AND r.checkout_id=OLD.checkout_id AND r.transaction_id=OLD.transaction_id AND r.ncf=OLD.ncf
+ WHERE r.checkout_id=OLD.checkout_id AND r.transaction_id=OLD.transaction_id AND r.ncf=OLD.ncf
  AND c.transaction_id=OLD.transaction_id AND r.operation_id=json_extract(c.checkout_json,'$.operationId')
  AND json_extract(c.checkout_json,'$.allocation.authorizationId')=OLD.authorization_id AND json_extract(c.checkout_json,'$.allocation.allocationId')=OLD.allocation_id
  AND json_extract(c.checkout_json,'$.allocation.bufferId')=OLD.buffer_id AND json_extract(c.checkout_json,'$.allocation.sequence')=OLD.sequence
- AND (json_extract(c.checkout_json,'$.manualCashPayment.id')=json_extract(c.checkout_json,'$.paymentIds[0]')
+ AND ((r.reason='SUPERVISOR_CONFIRMED_UNPAID' AND (json_extract(c.checkout_json,'$.manualCashPayment.id')=json_extract(c.checkout_json,'$.paymentIds[0]')
   OR (json_extract(c.checkout_json,'$.manualCashPayment') IS NULL AND json_array_length(c.checkout_json,'$.paymentIds')=1
    AND EXISTS(SELECT 1 FROM pos_offline_allocation_marker_attestations_v1 m WHERE m.checkout_id=r.checkout_id AND m.scope_key=r.scope_key
     AND m.transaction_id=r.transaction_id AND m.operation_id=r.operation_id AND m.ncf=r.ncf
     AND m.authorization_id=OLD.authorization_id AND m.authority_hash=json_extract(c.checkout_json,'$.allocation.authorityHash')
-    AND m.device_id=json_extract(r.scope_key,'$.deviceId') AND m.payment_id=json_extract(c.checkout_json,'$.paymentIds[0]') AND m.payment_prefix=r.payment_prefix)))
+    AND m.device_id=json_extract(r.scope_key,'$.deviceId') AND m.payment_id=json_extract(c.checkout_json,'$.paymentIds[0]') AND m.payment_prefix=r.payment_prefix))))
+ OR (r.reason='PREPARED_WITHOUT_EFFECTS' AND json_extract(c.checkout_json,'$.manualCashPayment') IS NULL
+  AND json_array_length(c.checkout_json,'$.paymentIds')=1
+  AND (SELECT count(*) FROM payment_intents_v2 i WHERE i.transaction_id=c.transaction_id COLLATE NOCASE)=1
+  AND EXISTS(SELECT 1 FROM payment_intents_v2 i WHERE i.transaction_id=c.transaction_id COLLATE NOCASE
+   AND i.payment_id=json_extract(c.checkout_json,'$.paymentIds[0]') AND i.status='DECLINED'
+   AND i.provider IN ('AZUL','INGENICO_AZUL_WEBAPI') AND length(trim(i.response_code))>0
+   AND coalesce(i.authorization_code,'')='' AND coalesce(i.provider_reference,'')='')))
  ) OR EXISTS(
  SELECT 1 FROM pos_absolute_fiscal_recovery_audit_v4 r JOIN pos_fiscal_checkouts_v2 c ON c.checkout_id=r.checkout_id AND c.checkout_json=r.checkout_json AND c.scope_key=r.scope_key AND c.phase='EFFECT_POSSIBLE' JOIN pos_fiscal_checkout_current_v2 p ON p.checkout_id=c.checkout_id AND p.scope_key=c.scope_key
  WHERE r.checkout_id=OLD.checkout_id AND r.transaction_id=OLD.transaction_id AND c.transaction_id=r.transaction_id AND r.operation_id=json_extract(c.checkout_json,'$.operationId') AND r.payment_id=json_extract(c.checkout_json,'$.paymentIds[0]') AND r.authority_hash=json_extract(c.checkout_json,'$.allocation.authorityHash') AND r.authorization_id=OLD.authorization_id AND r.issuer_rnc=OLD.issuer_rnc AND r.environment=OLD.environment AND r.buffer_id=OLD.buffer_id AND r.allocation_id=OLD.allocation_id AND r.ncf=OLD.ncf AND r.sequence=OLD.sequence
@@ -257,7 +265,7 @@ export async function prepareAllocationCheckout(sql:SQL,local:OfflineFiscalLocal
   if(saved.phase==='COMMITTED'||saved.phase==='ACKNOWLEDGED'&&saved.operationId===operationId)return saved;
   if(saved.phase==='ACKNOWLEDGED'){await sql.run('DELETE FROM pos_fiscal_checkout_current_v2 WHERE scope_key=?',[key],false);}
   else if(saved.cartIdentity===cartIdentity&&saved.operationId===operationId&&saved.allocation){await assertAllocationCheckout(sql,saved,saved.phase==='EFFECT_POSSIBLE',true);return saved;}
-  else if(saved.allocation&&saved.phase==='PREPARED'&&!saved.paymentIds.length){
+  else if(saved.allocation&&saved.phase==='PREPARED'&&!saved.paymentIds.length&&!saved.localTenderDraft){
    if(JSON.parse(saved.cartIdentity).fiscalType==='E34')allocationFail('FISCAL_RETURN_RECOVERY_REQUIRED');
    await retireOfflineAllocation(sql,saved);
    operationId=createUuid();
@@ -351,6 +359,7 @@ export async function consumeAllocationNumber(sql:SQL,checkout:FiscalWorkflowChe
  const sourcePaymentIds=new Set(source.payments.map(p=>p.id)),currentPaymentIds=new Set(checkout.paymentIds),priorPartPaymentIds=new Set<string>();
  const accountId=checkout.fiscalSaleContext?.accountId||source.restaurantOrderId;
  if(accountId){const ticketRows=(await sql.query("SELECT data FROM documents WHERE collection_name='parkedTickets' AND doc_id=?",[accountId])).values||[];const ticket=ticketRows[0]&&(ticketRows[0] as {data?:unknown}).data?JSON.parse(String((ticketRows[0] as {data:unknown}).data)):null;for(const part of ticket?.paymentFraction?.parts||[])if(part.status==='PAID'&&part.receiptId)for(const paymentId of part.paymentIDs||[])priorPartPaymentIds.add(String(paymentId));}
+ if(checkout.localConfirmedPayments&&!sameLocalTenderSnapshot(checkout.localConfirmedPayments,source.payments))allocationFail('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
  if(checkout.manualCashPayment&&!sameRetainedManualCash(checkout.manualCashPayment,source.payments.find(payment=>payment.id===checkout.manualCashPayment!.id)))allocationFail('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
  const paymentSetOk=sourcePaymentIds.size===source.payments.length&&source.payments.every(p=>currentPaymentIds.has(p.id)||priorPartPaymentIds.has(p.id))&&[...new Set([...currentPaymentIds,...priorPartPaymentIds])].every(id=>sourcePaymentIds.has(id));
 
@@ -437,6 +446,7 @@ export async function allocationCommitPreconditions(sql:SQL,checkout:FiscalWorkf
 export async function assertCommittedAllocationReceipt(sql:SQL,checkout:FiscalWorkflowCheckoutV2):Promise<void>{
  if(!checkout.allocation||!['COMMITTED','ACKNOWLEDGED'].includes(checkout.phase))return;
  const source=await document<Transaction>(sql,'transactionHistory',checkout.transactionId);
+ if(checkout.localConfirmedPayments&&(!source||!sameLocalTenderSnapshot(checkout.localConfirmedPayments,source.payments)))allocationFail('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
  const receipts=(await sql.query("SELECT data FROM documents WHERE collection_name='nativeFiscalReservations' AND json_extract(data,'$.transactionId')=?",[checkout.transactionId])).values||[];
  if(receipts.length!==1)allocationFail('OFFLINE_FISCAL_COMMITTED_RECEIPT_REQUIRED');const receipt=JSON.parse(receipts[0].data);
  if(receipt.ncf!==checkout.allocation.ncf||receipt.allocationId!==checkout.allocation.allocationId||receipt.fiscalRangeId!==checkout.allocation.fiscalRangeId||source.fiscalWorkflowCheckoutId!==checkout.checkoutId||source.ncf!==receipt.ncf||source.fiscalAllocationAuthorizationId!==checkout.allocation.authorizationId||JSON.stringify(source.fiscalIssuance)!==JSON.stringify(checkout.allocationIssuance)||JSON.stringify(checkout.committedNumbering)!==JSON.stringify({displayId:source.displayId,globalSequence:source.globalSequence,seriesNumber:source.seriesNumber}))allocationFail('OFFLINE_FISCAL_COMMITTED_RECEIPT_REQUIRED');

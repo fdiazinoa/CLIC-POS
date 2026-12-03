@@ -200,7 +200,7 @@ test('el cierre de un intento con cobros pide autorización de supervisor al ERP
   assert.match(panel, /setReleaseOffered\(!outcome\.cancelled && !documented\)/);
   assert.match(panel, /const operator = hasPayments \? await requestSupervisor\(\) : null;/);
   assert.match(panel, /cancelUnreconcilableAttempt\(operator \? \{ operator \} : \{\}\)/);
-  assert.match(panel, /permissions\.includes\('POS_CHECKOUT' as any\)/);
+  assert.match(panel, /hasTicketRolePermission\(user, roles, 'POS_CHECKOUT'\)/);
   // El break-glass reutiliza el mismo PIN y distingue PIN inválido de permiso faltante.
   assert.match(panel, /El PIN corresponde a \$\{known\.name\}, que no tiene permiso de cobro/);
 });
@@ -497,4 +497,66 @@ test('la reautorización diferida conserva el motivo accionable en la tarjeta y 
   assert.match(handler, /setReauthorizationHint\(reauthorizationHintText\(result, needsTerminalReauthorization\(\)\)\)/);
   assert.doesNotMatch(handler, /Tokens vigentes · renovar solo si el cobro fiscal falla/);
   assert.equal((handler.match(/setReauthorizationHint\(/g) || []).length, 1, 'the hint is set exactly once per attempt');
+});
+
+test('a fresh Ingenico failure exits to sales after recording and unwinding the attempt', () => {
+  const modal = source('components/PaymentModal.tsx');
+  const sales = source('components/POSInterface.tsx');
+  assert.match(modal, /await paymentIntentService\.markFailed[\s\S]*throw new IngenicoReturnToSales/);
+  assert.match(modal, /await releasePaymentFence\?\.\(\)[\s\S]*onIngenicoFailure\(error\.message\)/);
+  assert.match(sales, /onIngenicoFailure=\{message => \{[\s\S]*?setShowPaymentModal\(false\);\s*setErrorToast\(message\);/);
+});
+
+test('una conciliación de Ingenico devuelve a Ventas con el mismo ticket, incluso tras recuperar el intento', () => {
+  const sales = pos();
+  const preserveTicket = (handler: string) => {
+    assert.doesNotMatch(handler, /(?:onUpdateCart|onSelectCustomer|resetCompletedSaleDiscount|setGlobalDiscount|setRedeemedCoupon|setCouponCode)\(/);
+  };
+  const detach = sales.match(/const (?:closeParkedIngenicoCart|detachParkedIngenicoCheckout) = ([\s\S]*?)\n\s*const \w+Ref = useRef\(/)?.[1];
+  assert.ok(detach, 'ruta común que desvincula el intento sin modificar el ticket');
+  assert.match(detach, /fiscalCheckoutRef\.current = null/);
+  preserveTicket(detach);
+
+  const park = sales.match(/parkIngenicoPaymentForReview: async \(paymentId: string\) => \{([\s\S]*?)\n\s*\},\n\s*releaseDeclinedAzulPayment:/)?.[1];
+  assert.ok(park, 'ruta que aparta un pago incierto desde el cobro');
+  assert.match(park, /await fiscalWorkflowV2Client\.parkIngenicoPaymentForReview\(checkout, paymentId\)/);
+  assert.match(park, /if \(!parked\) return false/);
+  assert.match(park, /detachParkedIngenicoCheckoutRef\.current\(parked\)/);
+  assert.match(park, /setParkedIngenicoCarts\(/);
+  preserveTicket(park);
+
+  const recovery = sales.match(/const recoverIngenicoReviewOnEntry = ([\s\S]*?)\n\s*const onFiscalAttemptClosed =/)?.[1];
+  assert.ok(recovery, 'ruta que vuelve a cargar los intentos durables');
+  assert.match(recovery, /await fiscalWorkflowV2Client\.parkIngenicoPaymentForReview\(\)/);
+  assert.match(recovery, /detachParkedIngenicoCheckoutRef\.current\(parked\)/);
+  assert.match(recovery, /await fiscalWorkflowV2Client\.parkedIngenicoPayments\(\)/);
+  preserveTicket(recovery);
+
+  const failure = sales.match(/onIngenicoFailure=\{message => \{([\s\S]*?)\}\} onClose=/)?.[1];
+  assert.ok(failure, 'ruta que cierra el modal y devuelve al ticket');
+  assert.match(failure, /setShowPaymentModal\(false\)/);
+  preserveTicket(failure);
+  assert.match(source('components/PaymentModal.tsx'), /El ticket sigue abierto en Ventas\./);
+});
+
+test('un ticket con una línea retenida permite un pago manual sin volver a enviar el pago a Ingenico', () => {
+  const sales = pos();
+  const admissionStart = sales.indexOf('const proceedToCheckout =');
+  const firstModal = sales.indexOf('setShowPaymentModal(true)', admissionStart);
+  assert.ok(admissionStart >= 0 && firstModal > admissionStart);
+  const beforeModal = sales.slice(admissionStart, firstModal);
+  assert.match(beforeModal, /await fiscalWorkflowV2Client\.parkedIngenicoPayments\(\)/);
+  assert.doesNotMatch(beforeModal, /if\s*\(pending\.some\(hold => parkedIngenicoMatchesCart\(hold\.cartIdentity, cart\)\)\)\s*\{[\s\S]*?return;/);
+  assert.match(sales, /ingenicoAlternativePayment=\{Boolean\(parkedIngenicoCarts\?\.some\(hold => parkedIngenicoMatchesCart\(hold\.cartIdentity, cart\)\)\)\}/);
+  // Los cambios de cantidad o cliente no convierten el ticket retenido en una venta distinta.
+  assert.match(sales, /return currentCart\.some\(line => lineIds\.has\(line\.cartId\)\)/);
+  assert.match(sales, /matchingIngenicoHold\.cartIdentity !== alternativeCartIdentity/);
+  assert.match(sales, /alternativePayments = localTenderSnapshot\(validated\)/);
+  assert.match(sales, /await fiscalWorkflowV2Client\.parkedIngenicoPayments\?\.\(\)/);
+  assert.match(sales, /reserveIngenicoAlternativeCheckout\(alternativeHoldId, alternativeCartIdentity, attemptOperationId, alternativePayments\)/);
+  const modal = source('components/PaymentModal.tsx');
+  assert.match(modal, /if \(!ingenicoAlternativePayment\) return methods;[\s\S]*?method\.definition\?\.integrationMode !== 'INTEGRATED'/);
+  const durable = source('services/db/ParkedIngenicoPaymentStore.ts');
+  assert.match(durable, /RECONCILIATION_REQUIRED/);
+  assert.match(durable, /pos_ingenico_review_checkout_insert_v2[\s\S]*?matchesHeldCart/);
 });

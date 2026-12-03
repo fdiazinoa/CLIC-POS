@@ -4,6 +4,7 @@ import { isFormatOwnedDocument } from '../articleFormats/activation';
 import { isRecoveredOperation } from '../recovery/PendingOperationsRecovery';
 import { db } from '../../utils/db';
 import { dbAdapter } from '../db';
+import { pendingIngenicoSettlement } from '../payments/ZReportIngenicoSettlement';
 import { apiSyncAdapter } from './ApiSyncAdapter';
 import { completeLegacyMutationAfterDurableAck } from './LegacyMutationJournal';
 import { permissionService } from './PermissionService';
@@ -38,6 +39,7 @@ export interface SyncState {
 
 class BackgroundSyncManager {
     private readonly operationalCollections = ['customerMutations', 'posUserMutations', 'inventoryLedger', 'cashMovements', 'zReports', 'transactions', 'wallet_transactions', 'loyalty_events', 'posAuditEvents', 'invoiceAuditEvents'];
+    private readonly closingZReports = new Set<string>();
     private auditPendingCount = 0;
     private isProcessing = false;
     private interval: any = null;
@@ -319,6 +321,7 @@ class BackgroundSyncManager {
 
     private isOperationalSyncPending(item: any, collectionName: string): boolean {
         if (isRecoveredOperation(item)) return false;
+        if (collectionName === 'zReports' && this.closingZReports.has(item?.id)) return false;
         const retryAfter = Date.parse(String(item?.syncRetryAfter || ''));
         if (Number.isFinite(retryAfter) && retryAfter > Date.now()) {
             const delay = Math.max(1000, retryAfter - Date.now());
@@ -940,29 +943,61 @@ class BackgroundSyncManager {
         this.scheduleSync(0);
     }
 
+    /** The close operation owns the report until its Ingenico result and first send finish. */
+    holdZReportDuringClose(id: string): () => void {
+        this.closingZReports.add(id);
+        return () => { this.closingZReports.delete(id); };
+    }
+
     /** Send only the selected Z, without draining unrelated operational queues. */
-    async retryZReport(id: string): Promise<void> {
+    async retryZReport(id: string, reconciliationInboxId?: string): Promise<ZReport> {
+        if (this.closingZReports.has(id)) throw new Error('El cierre Z sigue en curso.');
         if (this.isProcessing) throw new Error('Hay un envío en curso. Espera a que termine antes de reintentar.');
         this.isProcessing = true;
         try {
-            const report = await db.getDocument('zReports', id) as any;
+            const report = await db.getDocument('zReports', id) as ZReport | null;
             if (!report) throw new Error('No se encontró el cierre Z local.');
-            if (String(report.syncError || '').includes('Z_SEQUENCE_IDEMPOTENCY_CONFLICT')) {
+            const hasConflict = String(report.syncError || '').includes('Z_SEQUENCE_IDEMPOTENCY_CONFLICT');
+            if (hasConflict && !reconciliationInboxId) {
                 throw new Error('Conflicto de identidad del cierre Z. Debe conciliarse con el servidor antes de reenviar; se conserva la secuencia original.');
+            }
+            if (reconciliationInboxId) {
+                const settlements = report.ingenicoSettlements;
+                if (!hasConflict || !settlements?.length || !settlements.every(settlement => settlement.integrationId && settlement.name)
+                    || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(reconciliationInboxId)) {
+                    throw new Error('Se requiere el ID del registro ERP ya aplicado y un cierre AZUL con conflicto de identidad.');
+                }
+                const provisionalReport = {
+                    ...report,
+                    ingenicoSettlements: settlements.map(settlement => pendingIngenicoSettlement(settlement.integrationId, settlement.name)),
+                };
+                const result = await apiSyncAdapter.confirmPreviouslyAppliedZ(provisionalReport, reconciliationInboxId.toLowerCase());
+                const reconciled: ZReport = {
+                    ...report, syncStatus: 'APPLIED_ERP', syncError: undefined,
+                    ...{ syncBlockedReason: undefined, syncBlockedAt: undefined, syncStartedAt: undefined, syncRetryAfter: undefined },
+                };
+                await db.saveDocument('zReports', reconciled);
+                await completeLegacyMutationAfterDurableAck(result, `BackgroundSyncManager:reconcileZReport:${id}`);
+                return reconciled;
             }
             try {
                 const mutationResult = await apiSyncAdapter.pushZReport(report);
-                await db.saveDocument('zReports', {
+                const completed = {
                     ...report,
-                    syncStatus: 'COMPLETED',
+                    syncStatus: apiSyncAdapter.isUsingErpOperationalTarget() ? 'APPLIED_ERP' as const : 'COMPLETED' as const,
                     syncError: undefined,
                     syncBlockedReason: undefined,
                     syncBlockedAt: undefined,
                     syncStartedAt: undefined,
                     syncRetryAfter: undefined,
-                });
+                };
+                await db.saveDocument('zReports', completed);
                 await completeLegacyMutationAfterDurableAck(mutationResult, `BackgroundSyncManager:retryZReport:${id}`);
+                return completed;
             } catch (error: any) {
+                if (report.syncStatus === 'APPLIED_ERP' && error?.message?.includes('Z_SEQUENCE_IDEMPOTENCY_CONFLICT')) {
+                    throw new Error('El ERP conservó el cierre original ya aplicado. El resultado local de AZUL sigue disponible.');
+                }
                 await db.saveDocument('zReports', {
                     ...report,
                     syncStatus: this.isFunctionalSyncError(error) ? 'BLOCKED_FUNCTIONAL' : 'ERROR',

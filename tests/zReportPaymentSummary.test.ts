@@ -79,3 +79,32 @@ test('la terminal permite elegir las formas que se declaran manualmente', () => 
   assert.match(dashboard, /paymentMethodDeclarations/);
   assert.match(dashboard, /Declara el monto contado de cada forma de pago configurada/);
 });
+
+test('el cierre Z agrupa RD$820 y RD$560 con el identificador de Tarjeta del ERP', () => {
+  const erpCardId = '00000000-0000-4000-8000-000000000001';
+  const cardMethod = { ...config.paymentMethods![1], id: erpCardId };
+  const erpConfig = { ...config, paymentMethods: [cardMethod] };
+  const sales = [820, 560].map((amount, index) => ({
+    ...transaction,
+    id: `venta-${index}`,
+    payments: [{ ...transaction.payments![1], amount, appliedAmount: amount }],
+  }));
+  const original = structuredClone(sales);
+  const expected = [{ methodId: erpCardId, methodType: 'CARD', name: 'Tarjeta', amount: 1380, isPending: false }];
+  assert.deepEqual(buildZReportPaymentMethodSummary(sales, erpConfig), expected);
+  assert.deepEqual(sales, original);
+
+  sales[1].payments[0].methodId = erpCardId;
+  assert.deepEqual(buildZReportPaymentMethodSummary(sales, erpConfig), expected);
+  assert.equal(buildZReportPaymentMethodSummary(sales, erpConfig, { resolveLegacyCard: false }).length, 2);
+
+  const variants = [
+    [cardMethod, { ...cardMethod, id: 'otra-tarjeta' }],
+    [cardMethod, config.paymentMethods![1]],
+    [{ ...cardMethod, isEnabled: false }],
+  ];
+  for (const paymentMethods of variants) {
+    const summary = buildZReportPaymentMethodSummary([sales[0]], { ...config, paymentMethods });
+    assert.equal(summary[0].methodId, 'card');
+  }
+});

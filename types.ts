@@ -3175,6 +3175,15 @@ export interface ZReportCashMovementLine {
 }
 
 export interface ZReport {
+  ingenicoSettlements?: {
+    integrationId: string;
+    name: string;
+    status: 'UNKNOWN' | 'REJECTED' | 'CLOSED';
+    batchNumber?: string;
+    terminalId?: string;
+    voucherText?: string;
+    message?: string;
+  }[];
   id: string;
   terminalId: string;
   sequenceNumber: string; // e.g., Z-0001
