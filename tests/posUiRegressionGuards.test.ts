@@ -200,7 +200,7 @@ test('el cierre de un intento con cobros pide autorización de supervisor al ERP
   assert.match(panel, /setReleaseOffered\(!outcome\.cancelled && !documented\)/);
   assert.match(panel, /const operator = hasPayments \? await requestSupervisor\(\) : null;/);
   assert.match(panel, /cancelUnreconcilableAttempt\(operator \? \{ operator \} : \{\}\)/);
-  assert.match(panel, /permissions\.includes\('POS_CHECKOUT' as any\)/);
+  assert.match(panel, /hasTicketRolePermission\(user, roles, 'POS_CHECKOUT'\)/);
   // El break-glass reutiliza el mismo PIN y distingue PIN inválido de permiso faltante.
   assert.match(panel, /El PIN corresponde a \$\{known\.name\}, que no tiene permiso de cobro/);
 });
@@ -497,4 +497,12 @@ test('la reautorización diferida conserva el motivo accionable en la tarjeta y 
   assert.match(handler, /setReauthorizationHint\(reauthorizationHintText\(result, needsTerminalReauthorization\(\)\)\)/);
   assert.doesNotMatch(handler, /Tokens vigentes · renovar solo si el cobro fiscal falla/);
   assert.equal((handler.match(/setReauthorizationHint\(/g) || []).length, 1, 'the hint is set exactly once per attempt');
+});
+
+test('a fresh Ingenico failure exits to sales after recording and unwinding the attempt', () => {
+  const modal = source('components/PaymentModal.tsx');
+  const sales = source('components/POSInterface.tsx');
+  assert.match(modal, /await paymentIntentService\.markFailed[\s\S]*throw new IngenicoReturnToSales/);
+  assert.match(modal, /await releasePaymentFence\?\.\(\)[\s\S]*onIngenicoFailure\(error\.message\)/);
+  assert.match(sales, /onIngenicoFailure=\{message => \{[\s\S]*?setShowPaymentModal\(false\);\s*setErrorToast\(message\);/);
 });
