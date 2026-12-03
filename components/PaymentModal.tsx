@@ -102,6 +102,7 @@ interface PaymentModalProps {
    config?: BusinessConfig;
    onClose: () => void;
    onIngenicoFailure: (message: string) => void;
+   ingenicoAlternativePayment?: boolean;
    onConfirm: (payments: PaymentEntry[], voluntaryTip?: number, confirmLocalPayment?: (draft: Transaction) => Promise<boolean>) => Promise<Transaction | null>;
    paymentOperationId?: string;
    /** Stable namespace for the payment ids of this checkout attempt (manual payments retry safely). */
@@ -303,7 +304,7 @@ type GatewayProgressOverlayState = {
 
 import SupervisorAuthModal from './SupervisorAuthModal';
 
-const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = false, openingTrace, receiptOnlyInitialTransaction, retainedPaymentIntent, retainedOfflineCash, recoverCommittedReceipt, total, items, taxAmount = 0, currencySymbol, config, onClose, onIngenicoFailure, onConfirm, paymentOperationId, paymentOperationDate, onFiscalAttemptClosed, offlineFiscalReserve, fiscalReserveWarning, amountChangeNotice, beforePaymentEffects, validatePaymentAuthority, themeColor, customer, isDelinquent, users, isMaster, currentUser, roles, isRestaurantMode, isInstallmentPayment = false, paymentIdNamespace }) => {
+const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = false, openingTrace, receiptOnlyInitialTransaction, retainedPaymentIntent, retainedOfflineCash, recoverCommittedReceipt, total, items, taxAmount = 0, currencySymbol, config, onClose, onIngenicoFailure, ingenicoAlternativePayment = false, onConfirm, paymentOperationId, paymentOperationDate, onFiscalAttemptClosed, offlineFiscalReserve, fiscalReserveWarning, amountChangeNotice, beforePaymentEffects, validatePaymentAuthority, themeColor, customer, isDelinquent, users, isMaster, currentUser, roles, isRestaurantMode, isInstallmentPayment = false, paymentIdNamespace }) => {
    const receiptOnly=Boolean(receiptOnlyInitialTransaction);
    markRenderStart('PAYMENT_MODAL');
    useLayoutEffect(() => markRenderEnd('PAYMENT_MODAL'));
@@ -451,8 +452,14 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
          });
       }
 
-      return methods;
-   }, [config?.paymentMethods, config?.paymentMethodsSource, config?.integrations, customer?.wallet]);
+      if (!ingenicoAlternativePayment) return methods;
+      return methods.filter(method => {
+         const type = resolvePaymentMethodTypeForRuntime(method.type, method.label, method.id);
+         return ['CASH', 'CARD', 'QR', 'OTHER'].includes(type)
+            && !method.integration && !method.definition?.integrationId && method.definition?.integrationMode !== 'INTEGRATED'
+            && !isLoyaltyRedeemMethod(method.type, method.label, method.id);
+      });
+   }, [config?.paymentMethods, config?.paymentMethodsSource, config?.integrations, customer?.wallet, ingenicoAlternativePayment]);
 
    const selectPaymentMethod = useCallback((method: ResolvedPaymentMethod) => {
       setActiveMethodKey(method.key);
@@ -932,7 +939,7 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
                   console.warn('No se pudo separar el intento de Ingenico para revisión:', parkError);
                }
                throw new IngenicoReturnToSales(parked
-                  ? 'El ticket sigue abierto en Ventas. Revisa el pago de Ingenico en Diagnóstico fiscal antes de cobrarlo de nuevo.'
+                  ? 'El ticket sigue abierto. Pulsa Cobrar y elige otra forma de pago. El intento de Ingenico quedó en revisión.'
                   : 'El ticket sigue abierto en Ventas. Confirma el resultado del pago de Ingenico antes de volver a cobrarlo.');
             }
             // Other payment flows retain the existing in-place reconciliation.
@@ -1306,6 +1313,10 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
                paymentsToConfirm = [...payments, autoPayment];
             }
 
+            if (ingenicoAlternativePayment && !paymentsToConfirm.every(localTenderAuthorityRef.current)) {
+               setFinalizeError('Elige efectivo u otra forma de pago manual para este ticket.');
+               return null;
+            }
             const totalCreditCommitted = sumCreditPaymentsBase(paymentsToConfirm);
             if (totalCreditCommitted > 0) {
                if (!enforceCreditRules(totalCreditCommitted)) {
@@ -2082,6 +2093,11 @@ const UnifiedPaymentModal: React.FC<PaymentModalProps> = ({ compactHandheld = fa
                            </button>
                         </div>
                      </div>
+                  )}
+                  {ingenicoAlternativePayment && (
+                     <p role="status" className="mb-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                        El cobro anterior de Ingenico sigue en revisión. Puedes completar este ticket con un medio manual.
+                     </p>
                   )}
                   {finalizeError && (
                      <div className="mb-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-bold text-red-600">

@@ -358,6 +358,14 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
   const authority=await readOfflineAuthority().catch(()=>null);
   return authority?native.parkedIngenicoPayments(fiscalWorkflowScopeKey(authority.scope)):[];
  },
+ async reserveIngenicoAlternativeCheckout(heldCheckoutId:string,cartIdentity:string,operationId:string,payments:readonly PaymentEntry[]):Promise<FiscalWorkflowCheckoutV2>{
+  const native=store();
+  if(!native?.reserveIngenicoAlternativeCheckout)fail('OFFLINE_FISCAL_NATIVE_REQUIRED');
+  const authority=await readOfflineAuthority();
+  const checkout=await native.reserveIngenicoAlternativeCheckout(authority,heldCheckoutId,cartIdentity,operationId,payments);
+  if(JSON.stringify(await readOfflineAuthority())!==JSON.stringify(authority))fail('OFFLINE_FISCAL_BINDING_CHANGED');
+  return checkout;
+ },
  async resolveParkedIngenicoWithoutCharge(checkoutId:string,approval:OfflineMarkerSupervisorApproval):Promise<boolean>{
   const native=store();
   if(!native?.resolveParkedIngenicoWithoutCharge)return false;

@@ -539,17 +539,24 @@ test('una conciliación de Ingenico devuelve a Ventas con el mismo ticket, inclu
   assert.match(source('components/PaymentModal.tsx'), /El ticket sigue abierto en Ventas\./);
 });
 
-test('un ticket abierto con una línea retenida pide conciliación antes de volver a cobrar', () => {
+test('un ticket con una línea retenida permite un pago manual sin volver a enviar el pago a Ingenico', () => {
   const sales = pos();
   const admissionStart = sales.indexOf('const proceedToCheckout =');
   const firstModal = sales.indexOf('setShowPaymentModal(true)', admissionStart);
   assert.ok(admissionStart >= 0 && firstModal > admissionStart);
   const beforeModal = sales.slice(admissionStart, firstModal);
   assert.match(beforeModal, /await fiscalWorkflowV2Client\.parkedIngenicoPayments\(\)/);
-  assert.match(beforeModal, /if \(pending\.some\(hold => parkedIngenicoMatchesCart\(hold\.cartIdentity, cart\)\)\) \{\s*setErrorToast\([^\n]*Diagnóstico fiscal[^\n]*\);\s*return;/);
-  // Un cambio de cantidad, cliente u otras líneas no habilita volver a cobrar una línea retenida.
+  assert.doesNotMatch(beforeModal, /if\s*\(pending\.some\(hold => parkedIngenicoMatchesCart\(hold\.cartIdentity, cart\)\)\)\s*\{[\s\S]*?return;/);
+  assert.match(sales, /ingenicoAlternativePayment=\{Boolean\(parkedIngenicoCarts\?\.some\(hold => parkedIngenicoMatchesCart\(hold\.cartIdentity, cart\)\)\)\}/);
+  // Los cambios de cantidad o cliente no convierten el ticket retenido en una venta distinta.
   assert.match(sales, /return currentCart\.some\(line => lineIds\.has\(line\.cartId\)\)/);
+  assert.match(sales, /matchingIngenicoHold\.cartIdentity !== alternativeCartIdentity/);
+  assert.match(sales, /alternativePayments = localTenderSnapshot\(validated\)/);
+  assert.match(sales, /await fiscalWorkflowV2Client\.parkedIngenicoPayments\?\.\(\)/);
+  assert.match(sales, /reserveIngenicoAlternativeCheckout\(alternativeHoldId, alternativeCartIdentity, attemptOperationId, alternativePayments\)/);
+  const modal = source('components/PaymentModal.tsx');
+  assert.match(modal, /if \(!ingenicoAlternativePayment\) return methods;[\s\S]*?method\.definition\?\.integrationMode !== 'INTEGRATED'/);
   const durable = source('services/db/ParkedIngenicoPaymentStore.ts');
   assert.match(durable, /RECONCILIATION_REQUIRED/);
-  assert.match(durable, /pos_ingenico_review_checkout_insert_v1[\s\S]*?matchesUnresolvedCart/);
+  assert.match(durable, /pos_ingenico_review_checkout_insert_v2[\s\S]*?matchesHeldCart/);
 });

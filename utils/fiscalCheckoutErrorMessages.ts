@@ -60,6 +60,12 @@ export const describeFiscalCheckoutFailure = (message: string | null | undefined
   if (PERMIT_REQUIRED.test(text)) {
     return 'No hay autorización fiscal disponible para esta venta. No se realizó ningún pago: espera la sincronización y vuelve a cobrar.';
   }
+  if (text.includes('INGENICO_ALTERNATIVE_TENDER_CHANGED')) {
+    return 'Este ticket ya tiene un intento con otra forma de pago. Revisa el medio y el importe del intento anterior.';
+  }
+  if (text.includes('INGENICO_ALTERNATIVE_TENDER_REQUIRED')) {
+    return 'Elige un medio de pago manual habilitado para cubrir el total de este ticket.';
+  }
   if (text.includes('INGENICO_PAYMENT_HELD_FOR_REVIEW')) {
     return 'Esta venta tiene un cobro de Ingenico por revisar. Consulta Diagnóstico fiscal. Puedes abrir una venta nueva para el siguiente cliente.';
   }

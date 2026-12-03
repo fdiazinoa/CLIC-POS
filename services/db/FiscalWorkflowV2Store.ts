@@ -12,7 +12,7 @@ import {fiscalWorkflowScopeKey} from '../fiscal/FiscalWorkflowV2Types';
 import {createUuid} from '../../utils/uuid';
 import {financialIdentity} from './LargeMasterSyncV3FinancialRetention';
 import type {PaymentEntry,Transaction} from '../../types';
-import type {FiscalWorkflowCheckoutV2,FiscalWorkflowPermitV2,FiscalWorkflowStateV2,FiscalWorkflowStore,FiscalWorkflowBirthV2,FiscalWorkflowReserveOptions} from '../fiscal/FiscalWorkflowV2Types';
+import type {FiscalWorkflowCheckoutV2,FiscalWorkflowPermitV2,FiscalWorkflowStateV2,FiscalWorkflowStore,FiscalWorkflowBirthV2,FiscalWorkflowReserveOptions,IngenicoAlternativeTenders} from '../fiscal/FiscalWorkflowV2Types';
 import {ABSOLUTE_FISCAL_RECOVERY_SCHEMA,absoluteFiscalRecoveryCandidate,releaseAbsoluteFiscalAttempt,type AbsoluteFiscalRecoveryCandidate} from './AbsoluteFiscalRecoveryStore';
 import type {FiscalWorkflowScope,OfflineFiscalPaymentEvidence} from '../fiscal/FiscalWorkflowV2Types';
 import {isRecoverableManualCash} from '../fiscal/OfflineManualCashPayment';
@@ -21,7 +21,7 @@ import {localTenderSnapshot,sameLocalTenderSnapshot,hasSameLocalCheckoutIdentity
 import {resolvePaymentMethodTypeForRuntime} from '../../utils/creditRules';
 import {allowsDefaultPaymentMethods} from '../../utils/erpPaymentMethods';
 import {allocationRetirementTable,OFFLINE_ALLOCATION_RETIREMENT_SCHEMA,supportsOfflineCashRetirement,sameRetainedManualCash,isRetiredOfflineMarkerPayment,markerSupervisor,retireOfflineAllocation} from './OfflineFiscalAllocationRetirementStore';
-import { PARKED_INGENICO_IDENTITY_SCHEMA, parkIngenicoPayment, listParkedIngenicoPayments, resolveParkedIngenicoWithoutCharge, isParkedIngenicoOperation, isParkedIngenicoPayment } from './ParkedIngenicoPaymentStore';
+import { PARKED_INGENICO_IDENTITY_SCHEMA, parkIngenicoPayment, listParkedIngenicoPayments, resolveParkedIngenicoWithoutCharge, isParkedIngenicoOperation, isParkedIngenicoPayment, planIngenicoAlternativeSale, bindIngenicoAlternativeSale, assertIngenicoAlternativeMarker, assertIngenicoAlternativeCommit } from './ParkedIngenicoPaymentStore';
 type Connection={execute(sql:string,transaction?:boolean):Promise<any>;run(sql:string,params?:any[],transaction?:boolean):Promise<any>;query(sql:string,params?:any[]):Promise<{values?:any[]}>};
 export const FISCAL_WORKFLOW_V2_SCHEMA=`
 CREATE TABLE IF NOT EXISTS pos_fiscal_permits_v2(permit_id TEXT PRIMARY KEY,transaction_id TEXT NOT NULL UNIQUE,scope_key TEXT NOT NULL,permit_json TEXT NOT NULL,expires_at TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('AVAILABLE','RESERVED','CONSUMED')),checkout_id TEXT UNIQUE);
@@ -141,6 +141,19 @@ export class NativeFiscalWorkflowV2Store implements FiscalWorkflowStore {
  }
  async isParkedIngenicoPayment(paymentId:string){
   return this.lock(()=>isParkedIngenicoPayment(this.connection(),paymentId));
+ }
+ async reserveIngenicoAlternativeCheckout(authority:import('../fiscal/OfflineFiscalLease').OfflineFiscalLocalAuthority,heldCheckoutId:string,cartIdentity:string,operationId:string,payments:readonly PaymentEntry[]){
+  return this.transaction(async sql=>{
+   const scopeKey=fiscalWorkflowScopeKey(authority.scope);
+   const plan=await planIngenicoAlternativeSale(sql,scopeKey,heldCheckoutId,cartIdentity,operationId,payments);
+   if('existing' in plan)return plan.existing;
+   const lease=await readOfflineLease(sql,authority);
+   if(!lease)throw Error('OFFLINE_FISCAL_LEASE_REQUIRED');
+   const checkout=await reserveFiscalWorkflowCheckoutInTransaction(sql,scopeKey,cartIdentity,undefined,operationId,
+    {requirePermit:true,authorityHash:lease.authorityHash,offline:{authority,leaseId:lease.leaseId}},plan.tender);
+   if(checkout.ingenicoAlternative?.heldCheckoutId!==heldCheckoutId)fail();
+   return checkout;
+  });
  }
  async releaseAbsoluteRecovery(scope:FiscalWorkflowScope,expected:AbsoluteFiscalRecoveryCandidate,observedNcf:string,confirmation:string,actor:string){
   return this.transaction(sql=>releaseAbsoluteFiscalAttempt(sql,scope,expected,observedNcf,confirmation,actor,this.absoluteRecoveryTestPublicKey));
@@ -305,6 +318,7 @@ export class NativeFiscalWorkflowV2Store implements FiscalWorkflowStore {
    if(!row)fail();
    const checkout=JSON.parse(row.checkout_json) as FiscalWorkflowCheckoutV2;
    if(!['PREPARED','EFFECT_POSSIBLE'].includes(checkout.phase))fail();
+   assertIngenicoAlternativeMarker(checkout,paymentId);
    if(checkout.localConfirmedPayments||checkout.localTenderDraft)throw Error('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
    if(checkout.allocation){
     const proof=await assertAllocationCheckout(sql,checkout,checkout.phase==='EFFECT_POSSIBLE'&&checkout.paymentIds.includes(paymentId),true);
@@ -351,6 +365,7 @@ export async function consumeFiscalWorkflowBirth(sql:Connection,input:{checkoutI
  await assertNotRetired(sql,input.checkoutId);await assertNotAbandoned(sql,input.checkoutId);
  const row=one(await sql.query('SELECT checkout_json FROM pos_fiscal_checkouts_v2 WHERE checkout_id=?',[input.checkoutId]));if(!row)fail();const checkout=JSON.parse(row.checkout_json) as FiscalWorkflowCheckoutV2;
  if(!['PREPARED','EFFECT_POSSIBLE'].includes(checkout.phase)||checkout.transactionId!==source.id||checkout.transactionId!==input.transactionId)fail();
+ await assertIngenicoAlternativeCommit(sql,checkout,source);
  if(checkout.allocation){
   const birth=input.birth;if(!birth||birth.schemaVersion!==3||birth.authorizationId!==checkout.allocation.authorizationId||birth.authorityHash!==checkout.allocation.authorityHash||birth.transactionId!==checkout.transactionId||birth.checkoutId!==checkout.checkoutId||!eventId)fail();
   await consumeAllocationNumber(sql,checkout,source,eventId);
@@ -389,7 +404,7 @@ async function assertNotParkedIngenico(sql:Connection,checkoutId:string){
 }
 
 /** Uses the caller-owned writer transaction. Never opens, commits or releases a transaction. */
-export async function reserveFiscalWorkflowCheckoutInTransaction(sql:Connection,scopeKey:string,cartIdentity:string,selection?:{operationKind:'RETURN'|'VOID';originalReference:NonNullable<FiscalWorkflowPermitV2['originalReference']>},operationId?:string,options?:FiscalWorkflowReserveOptions):Promise<FiscalWorkflowCheckoutV2>{
+export async function reserveFiscalWorkflowCheckoutInTransaction(sql:Connection,scopeKey:string,cartIdentity:string,selection?:{operationKind:'RETURN'|'VOID';originalReference:NonNullable<FiscalWorkflowPermitV2['originalReference']>},operationId?:string,options?:FiscalWorkflowReserveOptions,alternative?:IngenicoAlternativeTenders):Promise<FiscalWorkflowCheckoutV2>{
  if(operationId&&await isParkedIngenicoOperation(sql,scopeKey,operationId))throw Error('INGENICO_PAYMENT_HELD_FOR_REVIEW');
  if(operationId&&(await sql.query('SELECT 1 FROM pos_offline_fiscal_abandoned_v1 WHERE scope_key=? AND operation_id=? COLLATE NOCASE',[scopeKey,operationId])).values?.length)throw Error('OFFLINE_FISCAL_ABANDONED');
  let legacyLeaseBinding=false;
@@ -434,5 +449,6 @@ export async function reserveFiscalWorkflowCheckoutInTransaction(sql:Connection,
  if(options?.requirePermit&&!pool)throw Error('FISCAL_WORKFLOW_PERMIT_REQUIRED');
  const permit=pool?JSON.parse(pool.permit_json) as FiscalWorkflowPermitV2:null,checkout:FiscalWorkflowCheckoutV2={checkoutId:createUuid(),operationId:operationId||createUuid(),transactionId:permit?.transactionId||createUuid(),scopeKey,cartIdentity,permit,phase:'PREPARED',paymentIds:[],...(options?.offline?{offlineBindingHash:options.offline.authority.bindingHash,offlineSaleDate:await offlineSaleDate(sql,options.offline.leaseId),...(options.offline.fiscalSaleContext?{fiscalSaleContext:options.offline.fiscalSaleContext}:{})}:{})};
  if(permit){await sql.run("UPDATE pos_fiscal_permits_v2 SET state='RESERVED',checkout_id=? WHERE permit_id=? AND state='AVAILABLE'",[checkout.checkoutId,permit.permitId],false);if(Number(one(await sql.query('SELECT changes() count'))?.count)!==1)fail();}
+ if(alternative)await bindIngenicoAlternativeSale(sql,checkout,alternative);
  await sql.run('INSERT INTO pos_fiscal_checkouts_v2(checkout_id,transaction_id,scope_key,cart_identity,permit_id,checkout_json,phase)VALUES(?,?,?,?,?,?,?)',[checkout.checkoutId,checkout.transactionId,scopeKey,cartIdentity,permit?.permitId||null,JSON.stringify(checkout),checkout.phase],false);await sql.run('INSERT INTO pos_fiscal_checkout_current_v2(scope_key,checkout_id)VALUES(?,?)',[scopeKey,checkout.checkoutId],false);return checkout;
 }

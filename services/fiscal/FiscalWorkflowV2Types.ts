@@ -4,7 +4,7 @@ export interface FiscalWorkflowPermitV2 {schemaVersion:2;permitId:string;transac
 export interface FiscalWorkflowPermitBirthV2 {schemaVersion:2;permitId:string;transactionId:string;nonce:string;checkoutId:string}
 export type FiscalWorkflowBirthV2=FiscalWorkflowPermitBirthV2|import('./OfflineFiscalAllocation').OfflineFiscalAllocationBirth;
 export interface OfflineFiscalPaymentEvidence {manualCashDop:true;payment:PaymentEntry}
-export interface FiscalWorkflowCheckoutV2 {manualCashPayment?:PaymentEntry;localConfirmedPayments?:PaymentEntry[];localTenderDraft?:PaymentEntry[];allocation?:import('./OfflineFiscalAllocation').OfflineFiscalAllocationSelection;allocationIssuance?:import('../../types').FiscalIssuanceSnapshot;committedNumbering?:{displayId?:string;globalSequence?:number;seriesNumber?:number};checkoutId:string;operationId:string;transactionId:string;scopeKey:string;cartIdentity:string;permit:FiscalWorkflowPermitV2|null;phase:'PREPARED'|'EFFECT_POSSIBLE'|'COMMITTED'|'ACKNOWLEDGED';paymentIds:string[];offlineBindingHash?:string;offlineSaleDate?:string;offlineEffectAt?:string;fiscalSaleContext?:import('./OfflineFiscalLease').TableFiscalSaleContext}
+export interface FiscalWorkflowCheckoutV2 {manualCashPayment?:PaymentEntry;localConfirmedPayments?:PaymentEntry[];localTenderDraft?:PaymentEntry[];ingenicoAlternative?:IngenicoAlternativeTenders;allocation?:import('./OfflineFiscalAllocation').OfflineFiscalAllocationSelection;allocationIssuance?:import('../../types').FiscalIssuanceSnapshot;committedNumbering?:{displayId?:string;globalSequence?:number;seriesNumber?:number};checkoutId:string;operationId:string;transactionId:string;scopeKey:string;cartIdentity:string;permit:FiscalWorkflowPermitV2|null;phase:'PREPARED'|'EFFECT_POSSIBLE'|'COMMITTED'|'ACKNOWLEDGED';paymentIds:string[];offlineBindingHash?:string;offlineSaleDate?:string;offlineEffectAt?:string;fiscalSaleContext?:import('./OfflineFiscalLease').TableFiscalSaleContext}
 export interface FiscalWorkflowPreparedRecovery {
  scopeKey:string;checkoutId:string;transactionId:string;operationId:string;cartIdentity:string;phase:'PREPARED';paymentIds:[];
 }
@@ -15,6 +15,7 @@ export interface ParkedIngenicoPayment {
  checkoutId:string;scopeKey:string;operationId:string;transactionId:string;cartIdentity:string;
  paymentId:string;amount:number;currencyCode:string;createdAt:string;
 }
+export interface IngenicoAlternativeTenders { heldCheckoutId:string; amount:number; payments:PaymentEntry[] }
 export type OfflineAllocationRetirementApproval = string | OfflineMarkerSupervisorApproval;
 export interface OfflineAllocationRetirementResult { paymentId:string }
 export interface FiscalWorkflowStore {
@@ -33,6 +34,7 @@ export interface FiscalWorkflowStore {
  resolveParkedIngenicoWithoutCharge?(scopeKey:string,checkoutId:string,approval:OfflineMarkerSupervisorApproval):Promise<boolean>;
  isParkedIngenicoOperation?(scopeKey:string,operationId:string):Promise<boolean>;
  isParkedIngenicoPayment?(paymentId:string):Promise<boolean>;
+ reserveIngenicoAlternativeCheckout?(authority:import('./OfflineFiscalLease').OfflineFiscalLocalAuthority,heldCheckoutId:string,cartIdentity:string,operationId:string,payments:readonly PaymentEntry[]):Promise<FiscalWorkflowCheckoutV2>;
  readAbsoluteRecoveryCandidate?(scope:FiscalWorkflowScope):Promise<import('../db/AbsoluteFiscalRecoveryStore').AbsoluteFiscalRecoveryCandidate|null>;
  releaseAbsoluteRecovery?(scope:FiscalWorkflowScope,expected:import('../db/AbsoluteFiscalRecoveryStore').AbsoluteFiscalRecoveryCandidate,observedNcf:string,confirmation:string,actor:string):Promise<{cartKey:string;paymentNamespace:string}>;
  checkoutForTable?(scopeKey:string,accountId:string,tableId:string):Promise<FiscalWorkflowCheckoutV2|null>;
