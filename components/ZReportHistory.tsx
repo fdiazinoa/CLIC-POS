@@ -9,7 +9,7 @@ import { ZReport, BusinessConfig, User, RoleDefinition, Transaction } from '../t
 import { db } from '../utils/db';
 import { ThermalPrinterService } from '../services/printer/ThermalPrinterService';
 import { sendZReportEmailViaErp } from '../services/email/zReportEmailService';
-import { syncManager } from '../services/sync/SyncManager';
+import { backgroundSyncManager } from '../services/sync/BackgroundSyncManager';
 import { ALL_CLOSE_REPORT_SECTIONS, buildCloseReportDetails, resolveCloseReportSections } from '../utils/closeReportOptions';
 import { getZReportPaymentMethodSummary, paymentMethodSummaryTotal } from '../utils/zReportPaymentSummary';
 
@@ -248,33 +248,24 @@ const ZReportHistory: React.FC<ZReportHistoryProps> = ({ config, currentUser, ro
     const handleSendZReport = async (report: ZReport) => {
         if (sendingReportId) return;
         setSendingReportId(report.id);
-        const pendingReport: ZReport = {
-            ...report,
-            syncStatus: 'PENDING',
-            syncError: undefined,
-        };
         try {
-            await db.saveDocument('zReports', pendingReport);
-            await syncManager.pushZReport(pendingReport);
-            const sentReport: ZReport = {
-                ...pendingReport,
-                syncStatus: syncManager.isUsingErpOperationalTarget() ? 'APPLIED_ERP' : 'COMPLETED',
-                syncError: undefined,
-            };
-            await db.saveDocument('zReports', sentReport);
+            let inboxId: string | undefined;
+            if (report.ingenicoSettlements?.length && report.syncError?.includes('Z_SEQUENCE_IDEMPOTENCY_CONFLICT')) {
+                inboxId = (await clicPrompt(`ID del registro de ${report.sequenceNumber} ya aplicado en el ERP`, { required: true }))?.trim();
+                if (!inboxId) return;
+            }
+            const sentReport = await backgroundSyncManager.retryZReport(report.id, inboxId);
             setReports(current => current.map(item => item.id === sentReport.id ? sentReport : item));
             setSelectedReport(sentReport);
-            alert(`Cierre ${sentReport.sequenceNumber} recibido por el servidor.`);
+            alert(inboxId ? `El ERP confirmó el cierre ${sentReport.sequenceNumber} que ya estaba aplicado.`
+                : `Cierre ${sentReport.sequenceNumber} recibido por el servidor.`);
         } catch (error) {
-            const failedReport: ZReport = {
-                ...pendingReport,
-                syncStatus: 'RETRY_WAIT',
-                syncError: error instanceof Error ? error.message : String(error || 'No se pudo enviar el cierre Z'),
-            };
-            await db.saveDocument('zReports', failedReport);
-            setReports(current => current.map(item => item.id === failedReport.id ? failedReport : item));
-            setSelectedReport(failedReport);
-            alert(`No se pudo enviar ${failedReport.sequenceNumber}. Quedó guardado para reintento.\n\n${failedReport.syncError}`);
+            const latest = await db.getDocument('zReports', report.id).catch(() => null) as ZReport | null;
+            if (latest) {
+                setReports(current => current.map(item => item.id === latest.id ? latest : item));
+                setSelectedReport(latest);
+            }
+            alert(`No se pudo confirmar ${report.sequenceNumber}.\n\n${error instanceof Error ? error.message : String(error)}`);
         } finally {
             setSendingReportId(null);
         }
@@ -323,7 +314,7 @@ const ZReportHistory: React.FC<ZReportHistoryProps> = ({ config, currentUser, ro
                             title="Enviar este mismo cierre al ERP de forma idempotente"
                         >
                             <UploadCloud size={18} className={sendingReportId === r.id ? 'animate-pulse' : ''} />
-                            <span className="hidden sm:inline">{sendingReportId === r.id ? 'Enviando...' : 'Enviar a ERP'}</span>
+                            <span className="hidden sm:inline">{sendingReportId === r.id ? 'Confirmando...' : r.ingenicoSettlements?.length && r.syncError?.includes('Z_SEQUENCE_IDEMPOTENCY_CONFLICT') ? 'Conciliar envío' : 'Enviar a ERP'}</span>
                         </button>
                         {canRepeatZReport && (
                             <button

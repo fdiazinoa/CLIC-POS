@@ -508,7 +508,7 @@ import {
 } from './utils/fiscal/fiscalHelpers';
 import { getFiscalDocumentStatus, issueFiscalDocument } from './services/fiscal/fiscalService';
 import { azulMcmService } from './services/payments/AzulMcmService';
-import { closeIngenicoBatch, ingenicoIntegrationsForClose, printIngenicoSettlement } from './services/payments/ZReportIngenicoSettlement';
+import { closeIngenicoBatch, ingenicoIntegrationsForClose, pendingIngenicoSettlement, printIngenicoSettlement } from './services/payments/ZReportIngenicoSettlement';
 import { ingenicoAzulWebApiService } from './services/payments/IngenicoAzulWebApiService';
 import { couponService, persistKioskCouponTicketReference } from './utils/couponService';
 
@@ -13103,12 +13103,7 @@ const AppContent: React.FC = () => {
         ? (((await db.get('zReports')) as ZReport[]) || []).find(report => report.id === replacementReportId)?.ingenicoSettlements
         : undefined;
       const ingenicoSettlements: ZReport['ingenicoSettlements'] = ingenicoIntegrations.length
-        ? ingenicoIntegrations.map(integration => ({
-            integrationId: integration.id,
-            name: integration.name,
-            status: 'UNKNOWN',
-            message: 'Verifica el lote en AZUL antes de reenviar el cierre.',
-          }))
+        ? ingenicoIntegrations.map(integration => pendingIngenicoSettlement(integration.id, integration.name))
         : previousIngenicoSettlements;
 
       const newZReport: ZReport & Record<string, any> = {

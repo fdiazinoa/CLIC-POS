@@ -95,6 +95,86 @@ test('the Z remains durable while its live close owns the Ingenico result and fi
   assert.match(flow, /holdZReportDuringClose\(newZReport\.id\)[\s\S]*?saveDocument\('zReports', newZReport\)[\s\S]*?map\(closeIngenicoBatch\)[\s\S]*?syncManager\.pushZReport\(newZReport\)[\s\S]*?finally\s*\{\s*releaseZReportSync\?\.\(\)/);
 });
 
+test('manual reconciliation sends the original provisional AZUL result and preserves the local voucher', async t => {
+  const { backgroundSyncManager } = await import('../services/sync/BackgroundSyncManager');
+  const inboxId = 'fea07be5-1784-42da-8a9b-e9d3291b888c';
+  const report = {
+    id: 'zr-applied', sequenceNumber: 'Z03000001', terminalId: 'terminal', syncStatus: 'BLOCKED_FUNCTIONAL',
+    syncError: 'Z_SEQUENCE_IDEMPOTENCY_CONFLICT',
+    ingenicoSettlements: [{ integrationId: 'ingenico', name: 'AZUL', status: 'CLOSED', voucherText: 'Cierre físico' }],
+  };
+  t.mock.method(db, 'getDocument', async () => report);
+  const save = t.mock.method(db, 'saveDocument', async () => undefined);
+  const confirm = t.mock.method(apiSyncAdapter, 'confirmPreviouslyAppliedZ', async (outbound: any, id: string) => {
+    assert.equal(id, inboxId);
+    assert.equal(outbound.id, report.id);
+    assert.equal(outbound.sequenceNumber, report.sequenceNumber);
+    assert.deepEqual(outbound.ingenicoSettlements, [{
+      integrationId: 'ingenico', name: 'AZUL', status: 'UNKNOWN',
+      message: 'Verifica el lote en AZUL antes de reenviar el cierre.',
+    }]);
+  });
+  confirm.mock.mockImplementationOnce(async () => { throw new Error('Sin confirmación ERP'); });
+  await assert.rejects(backgroundSyncManager.retryZReport(report.id, inboxId), /Sin confirmación ERP/);
+  assert.equal(save.mock.calls.length, 0);
+  const reconciled = await backgroundSyncManager.retryZReport(report.id, inboxId);
+  assert.equal(reconciled.syncStatus, 'APPLIED_ERP');
+  assert.equal(reconciled.syncError, undefined);
+  assert.deepEqual(reconciled.ingenicoSettlements, report.ingenicoSettlements);
+  assert.equal(save.mock.calls.length, 1);
+});
+
+test('reconciliation requires the single already applied ERP receipt, including without a mutation journal', async t => {
+  const inboxId = 'fea07be5-1784-42da-8a9b-e9d3291b888c';
+  const event = { eventType: 'CASH_CLOSE_POSTED', duplicate: true, inboxStatus: 'APPLIED',
+    disposition: 'ALREADY_APPLIED', alreadyApplied: true, applied: true, retryable: false, syncId: inboxId };
+  const response = { success: true, code: 'ACCEPTED_FOR_ERP_ACTIVE', eventCount: 1,
+    addedCount: 0, duplicateCount: 1, eventResults: [event] };
+  const report = { id: 'zr-applied', terminalId: 'terminal' } as Parameters<typeof apiSyncAdapter.confirmPreviouslyAppliedZ>[0];
+  const post = t.mock.method(apiSyncAdapter as any, 'postOperationalPayload', async (path: string, body: any, options: any) => {
+    assert.equal(path, '/z-reports');
+    assert.equal(body.items[0].id, report.id);
+    assert.equal(options.expectedErpZSource, report.terminalId);
+    return response;
+  });
+  for (const invalid of [{ ...response, addedCount: 1 }, { ...response, eventResults: [{ ...event, syncId: 'different' }] }]) {
+    post.mock.mockImplementationOnce(async () => invalid);
+    await assert.rejects(apiSyncAdapter.confirmPreviouslyAppliedZ(report, inboxId), /ERP no confirmó/);
+  }
+  assert.equal(await apiSyncAdapter.confirmPreviouslyAppliedZ(report, inboxId), response);
+});
+
+test('reconciliation accepts the active local alias but sends only through its canonical authenticated ERP terminal', async t => {
+  const { saveSyncProfile } = await import('../services/sync/SyncProfile');
+  const terminalId = '8b605cc1-f69a-49a7-841f-066b67ef79e1';
+  const inboxId = 'fea07be5-1784-42da-8a9b-e9d3291b888c';
+  const baseUrl = 'https://erp.example.com/api/sync';
+  const previous = new Map(storage);
+  storage.set('clic_terminal_credentials_v1', JSON.stringify({ terminalId, erpTerminalId: terminalId, terminalCode: 'CAJA03' }));
+  saveSyncProfile({ contractedProduct: 'POS_ERP', posRuntime: 'MASTER', cloudChannel: 'ERP_ACTIVE', dataMaster: 'ERP',
+    cloudSyncEnabled: true, customerErpAccess: true, erpUiEnabled: true, localTerminalId: 'CAJA03', erpTerminalId: terminalId, erpBaseUrl: baseUrl });
+  const auth = t.mock.method(apiSyncAdapter as any, 'authenticateOperationalTarget', async () => ({
+    baseUrl, terminalId, token: 'fixture', kind: 'ERP_ACTIVE', useLocalTarget: false,
+  }));
+  const sent = t.mock.method(apiSyncAdapter as any, 'fetchWithRetry', async (_url: string, options: RequestInit) => {
+    const item = JSON.parse(String(options.body)).items[0];
+    assert.equal(item.local_terminal_id, 'CAJA03');
+    assert.equal(item.terminalId, terminalId);
+    throw new Error('Interceptado antes de red');
+  });
+  const report = { id: 'zr-applied', terminalId: 'CAJA03' } as Parameters<typeof apiSyncAdapter.confirmPreviouslyAppliedZ>[0];
+  try {
+    await assert.rejects(apiSyncAdapter.confirmPreviouslyAppliedZ(report, inboxId), /Interceptado antes de red/);
+    await assert.rejects(apiSyncAdapter.confirmPreviouslyAppliedZ({ ...report, terminalId: 'OTRA' }, inboxId), /otra terminal/);
+    auth.mock.mockImplementationOnce(async () => ({ baseUrl, terminalId: inboxId, token: 'fixture', kind: 'ERP_ACTIVE', useLocalTarget: false }));
+    await assert.rejects(apiSyncAdapter.confirmPreviouslyAppliedZ(report, inboxId), /otra terminal/);
+    assert.equal(sent.mock.calls.length, 1);
+  } finally {
+    storage.clear();
+    for (const [key, value] of previous) storage.set(key, value);
+  }
+});
+
 test('production startup does not run bulk transaction or retained recovery', () => {
   const backgroundSource = readFileSync(
     new URL('../services/sync/BackgroundSyncManager.ts', import.meta.url),

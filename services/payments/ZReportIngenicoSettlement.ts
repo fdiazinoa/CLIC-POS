@@ -2,6 +2,13 @@ import type { BusinessConfig, PaymentIntegrationDefinition, Transaction, ZReport
 import { printGatewayReceipt } from '../../utils/printer';
 import { IngenicoAzulWebApiError, ingenicoAzulWebApiService } from './IngenicoAzulWebApiService';
 
+export function pendingIngenicoSettlement(integrationId: string, name: string): NonNullable<ZReport['ingenicoSettlements']>[number] {
+    return {
+        integrationId, name, status: 'UNKNOWN',
+        message: 'Verifica el lote en AZUL antes de reenviar el cierre.',
+    };
+}
+
 export function ingenicoIntegrationsForClose(config: BusinessConfig, transactions: Transaction[]) {
     const integrationIds = new Set([
         ...(config.paymentMethods || []).filter(method => method.isEnabled && method.type === 'CARD'
