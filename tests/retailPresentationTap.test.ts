@@ -13,17 +13,17 @@ test('only a prepared Android tap on the same result can open the picker on rele
   const tap = createRetailPresentationTap();
 
   for (const event of [contact(), contact({pointerType:''})]) {
-    tap.begin(event, row, true);
+    assert.equal(tap.begin(event, row, true), true);
     assert.equal(tap.release(event, row), true);
     assert.equal(tap.release(event, row), false);
   }
 
   for (const event of [contact({pointerType:'mouse'}), contact({isPrimary:false}), contact({isTrusted:false})]) {
-    tap.begin(event, row, true);
+    assert.equal(tap.begin(event, row, true), false);
     assert.equal(tap.release(event, row), false);
   }
 
-  tap.begin(contact(), row, false);
+  assert.equal(tap.begin(contact(), row, false), false);
   assert.equal(tap.release(contact(), row), false);
   tap.begin(contact(), row, true);
   tap.move(contact({clientY:30}));

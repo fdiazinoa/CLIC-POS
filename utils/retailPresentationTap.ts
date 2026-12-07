@@ -15,8 +15,9 @@ export function createRetailPresentationTap() {
     begin(event: Contact, row: HTMLElement, prepared: boolean) {
       cancel();
       if (!prepared || !event.isTrusted || !event.isPrimary || event.button !== 0
-          || (event.pointerType !== 'touch' && event.pointerType !== '')) return;
+          || (event.pointerType !== 'touch' && event.pointerType !== '')) return false;
       tap = { pointerId: event.pointerId, row, x: event.clientX, y: event.clientY };
+      return true;
     },
     move(event: Contact) {
       if (tap?.pointerId === event.pointerId && !withinSlop(tap.x, tap.y, event)) cancel();

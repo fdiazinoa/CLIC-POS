@@ -10127,7 +10127,10 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                                              : undefined
                                        }
                                        onPointerDown={supportsRetailRelease ? event => {
-                                          retailPresentationTap.begin(event, event.currentTarget, hasPreparedPresentation);
+                                          if (retailPresentationTap.begin(event, event.currentTarget, hasPreparedPresentation)) {
+                                             // Keep the search field focused until the native picker has drawn its first frame.
+                                             event.preventDefault();
+                                          }
                                        } : undefined}
                                        onPointerMove={supportsRetailRelease ? retailPresentationTap.move : undefined}
                                        onPointerCancel={supportsRetailRelease ? retailPresentationTap.cancel : undefined}

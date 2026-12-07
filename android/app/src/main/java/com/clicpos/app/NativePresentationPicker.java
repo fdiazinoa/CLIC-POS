@@ -85,7 +85,11 @@ public class NativePresentationPicker extends Plugin {
                     overlay.setVisibility(View.INVISIBLE);
                     attach(root, overlay);
                     prepared = new Prepared(content, overlay, root.getWidth());
-                    warmPanelLayer(overlay);
+                    // The x86 checkout needed only the prepared layout. Building a layer
+                    // there added work to the same renderer that supplies the sales WebView.
+                    if (Build.SUPPORTED_ABIS.length > 0 && "arm64-v8a".equals(Build.SUPPORTED_ABIS[0])) {
+                        warmPanelLayer(overlay);
+                    }
                 }
                 call.resolve();
             } catch (RuntimeException error) {
