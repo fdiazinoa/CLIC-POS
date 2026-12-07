@@ -85,7 +85,8 @@ test('selecting preloaded Agua opens Unidad and Pack synchronously after reentry
     assert.equal(f.fault.queries-beforePreview, 1);
    }
    const queriesBefore = f.fault.queries;
-   const pending = select(agua, preview);
+   let preparedTouches = 0;
+   const pending = select(agua, preview, visit === 1 ? () => { preparedTouches++; } : undefined);
    if (visit === 0) {
     await Promise.resolve();
     assert.equal(selected, undefined);
@@ -95,7 +96,11 @@ test('selecting preloaded Agua opens Unidad and Pack synchronously after reentry
    } else {
     assert.deepEqual(selected?.inventoryPresentationMaster.formats.map(format => format.name), ['Unidad', 'Pack']);
     assert.equal(f.fault.queries, queriesBefore);
+    assert.equal(preparedTouches,1);
     await pending;
+    await select({...agua,id:id(8)},preview,()=>{ preparedTouches++; });
+    assert.equal(preparedTouches,1);
+    assert.equal(unitsAdded,0);
     finishLoading();
     await ready;
    }

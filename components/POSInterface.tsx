@@ -1,3 +1,4 @@
+import { createRetailPresentationTap } from '../utils/retailPresentationTap';
 import { markSettingsReturnQa, markSettingsReturnV3Failure, measureSettingsReturnQa } from '../settingsReturnQaTrace';
 import {canViewTicketHistory} from '../utils/ticketHistoryPermission';
 import {LegacyFiscalCheckoutAttempt} from '../services/fiscal/LegacyFiscalCheckoutAttempt';
@@ -4174,9 +4175,10 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       setSuccessToast(`Almacén de venta de la caja: ${target?.name || warehouseId}. Toca el artículo de nuevo.`);
    }, [warehouses, activeTerminal?.id, config, onUpdateConfig]);
 
-   const handleProductClick = useCallback(async (product: Product, preview: SalePresentationPreview | null = null) => {
+   const handleProductClick = useCallback(async (product: Product, preview: SalePresentationPreview | null = null, onPreparedTouch?: () => void) => {
       if (rejectFormatQuickReturn(product)) return;
       if (Date.now() < suppressProductInputUntilMs || v3Operational?.canAddCatalogItem?.() === false) return;
+      if (onPreparedTouch && (!preview || isMobileViewport || isReturnMode || !v3Operational)) return;
       // MOBILE INTERCEPTION
       if (isMobileViewport && !defaultSalesWarehouseId) {
          setPendingProductToAdd(product);
@@ -4195,6 +4197,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       );
       const requiresConfigurationBeforeAdd = isWeighted || hasVariants || hasRestaurantConfig;
 
+      if (onPreparedTouch && requiresConfigurationBeforeAdd) return;
       if (!isReturnMode && !ensureSalesWithOpenZPermission()) return;
       if (requiresConfigurationBeforeAdd && !canAddItemToCart(product, v3Operational && isWeighted ? 0 : 1)) return;
 
@@ -4213,9 +4216,11 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                && v3Operational.canAddCatalogItem?.() !== false && presentationPreparationRef.current === preparation;
             try {
                const prepared = preparation.previewAllowed ? readPreparedSalePresentation(preview, product.id) : null;
+               if (!prepared && onPreparedTouch) return;
                const master = prepared ?? await readSalePresentation(preparation.runtime, preparation.ready, product.id);
                if (!isCurrent()) return;
                if (master) {
+                  onPreparedTouch?.();
                   clearPresentationSelection();
                   setPresentationSelection({ ...product, inventoryPresentationMaster: master });
                   return;
@@ -4228,6 +4233,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                return;
             }
          }
+         if (onPreparedTouch) return;
          if (product.inventoryPresentationMaster && !isReturnMode && !preparation) {
             setPresentationSelection(product);
          } else if (articleFormatsEnabled && product.article_formats?.formats.length && !isReturnMode) {
@@ -5197,6 +5203,9 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    }, [retailPreviewKey, v3Operational, presentationContextKey, presentationRetry]);
    const retailPreviewReady = !retailPreviewKey
       || (retailPreview?.key === retailPreviewKey && retailPreview.preparation === presentationPreparationRef.current);
+   const retailPresentationTap = useRef(createRetailPresentationTap()).current;
+   const supportsRetailRelease = isRetailMode && Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+   useEffect(() => () => retailPresentationTap.dispose(), [retailPresentationTap]);
 
    // Keep the complete result set searchable. Only the ProductCard DOM follows
    // the current scroll viewport; leaving Venta mounted preserves its state.
@@ -10040,6 +10049,9 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                            <div className="absolute top-full left-0 right-0 mt-2 bg-white rounded-xl shadow-2xl border border-gray-100 max-h-[60vh] overflow-y-auto z-50">
                               {filteredProducts.slice(0, 60).map((product, idx) => {
                                  const whBlocked = isProductWarehouseBlockedForSale(product);
+                                 const preview = retailPreviewReady ? retailPreview?.snapshot ?? null : null;
+                                 const hasPreparedPresentation = preview?.masters[product.id]?.formats
+                                    .some(format => format.active && format.allowSale && !format.isBase) === true;
                                  return (
                                     <div
                                        key={product.id || `search-prod-${idx}`}
@@ -10048,10 +10060,22 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                                              ? `No vendible en ${getTerminalWarehouseName()}: ajuste almacenes en el ERP.`
                                              : undefined
                                        }
+                                       onPointerDown={supportsRetailRelease ? event => {
+                                          retailPresentationTap.begin(event, event.currentTarget, hasPreparedPresentation);
+                                       } : undefined}
+                                       onPointerMove={supportsRetailRelease ? retailPresentationTap.move : undefined}
+                                       onPointerCancel={supportsRetailRelease ? retailPresentationTap.cancel : undefined}
+                                       onPointerUp={supportsRetailRelease ? event => {
+                                          const row = event.currentTarget;
+                                          if (!retailPresentationTap.release(event, row)) return;
+                                          void handleProductClick(product, preview, () => {
+                                             retailPresentationTap.guardFollowupClick(event, row.ownerDocument);
+                                             startTransition(() => setSearchTerm(''));
+                                          });
+                                       } : undefined}
                                        onClick={() => {
-                                          const preview = retailPreviewReady ? retailPreview?.snapshot ?? null : null;
                                           void handleProductClick(product, preview);
-                                          if (preview?.masters[product.id]) startTransition(() => setSearchTerm(''));
+                                          if (hasPreparedPresentation) startTransition(() => setSearchTerm(''));
                                           else setSearchTerm('');
                                        }}
                                        className={`p-3 border-b border-gray-50 last:border-0 flex justify-between items-center gap-2 group touch-manipulation ${
