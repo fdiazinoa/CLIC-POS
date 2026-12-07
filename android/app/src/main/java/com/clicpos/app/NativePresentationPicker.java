@@ -85,6 +85,7 @@ public class NativePresentationPicker extends Plugin {
                     overlay.setVisibility(View.INVISIBLE);
                     attach(root, overlay);
                     prepared = new Prepared(content, overlay, root.getWidth());
+                    warmPanelLayer(overlay);
                 }
                 call.resolve();
             } catch (RuntimeException error) {
@@ -246,6 +247,26 @@ public class NativePresentationPicker extends Plugin {
     private static void attach(FrameLayout root, FrameLayout overlay) {
         root.addView(overlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    private void warmPanelLayer(FrameLayout overlay) {
+        View panel = overlay.getChildAt(0);
+        if (!panel.isHardwareAccelerated()) return;
+        panel.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        panel.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override
+            public void onLayoutChange(View view, int left, int top, int right, int bottom,
+                    int oldLeft, int oldTop, int oldRight, int oldBottom) {
+                if (right <= left || bottom <= top) return;
+                view.removeOnLayoutChangeListener(this);
+                // Submit the small panel's layer while it is still hidden behind the search.
+                view.post(() -> {
+                    if (view.isAttachedToWindow() && overlay.getVisibility() == View.INVISIBLE) {
+                        view.buildLayer();
+                    }
+                });
+            }
+        });
     }
 
     private void finishOverlay(FrameLayout overlay, String optionId) {
