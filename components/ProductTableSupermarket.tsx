@@ -13,6 +13,7 @@ interface ProductTableSupermarketProps {
     onRemoveItem: (cartId: string) => void;
     containerStyle?: CSSProperties;
     taxIncluded?: boolean;
+    getLineTax?: (item: CartItem) => number;
 }
 
 const ProductTableSupermarket: React.FC<ProductTableSupermarketProps> = ({
@@ -22,7 +23,8 @@ const ProductTableSupermarket: React.FC<ProductTableSupermarketProps> = ({
     lastAddedCartId,
     onEditItem,
     onRemoveItem,
-    containerStyle
+    containerStyle,
+    getLineTax
 }) => {
     const containerRef = useRef<HTMLDivElement>(null);
     const onEditItemRef = useRef(onEditItem);
@@ -58,7 +60,7 @@ const ProductTableSupermarket: React.FC<ProductTableSupermarketProps> = ({
                 </thead>
                 <tbody className="text-sm divide-y divide-gray-50">
                     {cart.map((item) => {
-                        const taxAmount = item.price * item.quantity * (config.taxRate || 0.18);
+                        const taxAmount = getLineTax?.(item) ?? item.price * item.quantity * (config.taxRate || 0.18);
                         const total = item.price * item.quantity;
                         const hasDiscount = item.adjustmentSource !== 'MANUAL_PRICE_OVERRIDE' && item.originalPrice && item.price < item.originalPrice;
                         const displayCode = item.variantSku || item.sku || item.barcode || item.id;

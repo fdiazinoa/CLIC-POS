@@ -48,7 +48,9 @@ test('supermarket description separates code and highlights existing variant; mo
   assert.match(source, /item\.variantInfo &&/);
   assert.match(source, /item\.variantSku \|\| item\.sku \|\| item\.barcode \|\| item\.id/);
   // This is a presentation-only change: preserve the existing calculation.
-  assert.match(source, /const taxAmount = item\.price \* item\.quantity \* \(config\.taxRate \|\| 0\.18\)/);
+  assert.match(source, /const taxAmount = getLineTax\?\.\(item\) \?\? item\.price \* item\.quantity \* \(config\.taxRate \|\| 0\.18\)/);
+  const pos = readFileSync(new URL('../components/POSInterface.tsx', import.meta.url), 'utf8');
+  assert.match(pos, /getLineTax=\{v3Operational \? item => calculateTaxBreakdownFromItems\(\[item\], config, \{\s*isTaxIncluded,\s*terminalConfig: activeTerminalConfig,\s*taxExempt: isSelectedCustomerTaxExempt,\s*allowedTaxIds: appliedServiceTaxPolicy\.taxIds/);
   assert.match(source, /const total = item\.price \* item\.quantity/);
 });
 test('checkout retains existing fiscal/session guards and shared action dispatcher', () => {

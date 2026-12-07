@@ -10113,6 +10113,12 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                   cart={processedCart}
                   config={config}
                   taxIncluded={isTaxIncluded}
+                  getLineTax={v3Operational ? item => calculateTaxBreakdownFromItems([item], config, {
+                     isTaxIncluded,
+                     terminalConfig: activeTerminalConfig,
+                     taxExempt: isSelectedCustomerTaxExempt,
+                     allowedTaxIds: appliedServiceTaxPolicy.taxIds,
+                  }).reduce((sum, tax) => sum + tax.amount, 0) : undefined}
                   currencySymbol={baseCurrency.symbol}
                   lastAddedCartId={lastAddedCartId}
                   onRemoveItem={(cartId) => { void updateCartItem(null, cartId); }}
