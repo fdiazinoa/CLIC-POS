@@ -3,8 +3,8 @@ import { Cloud, CloudOff, Landmark } from 'lucide-react';
 const PendingSyncDocumentsModal = lazy(()=>import('./PendingSyncDocumentsModal'));
 
 // Presentation only: callers retain the existing fiscal and sync state sources.
-export function FiscalStatusBadge({ visible, allowed, status, compact = false, short = false, inline = false }: {
-  visible: boolean; allowed: boolean; compact?: boolean; short?: boolean; inline?: boolean;
+export function FiscalStatusBadge({ visible, allowed, status, compact = false, short = false, inline = false, square = false }: {
+  visible: boolean; allowed: boolean; compact?: boolean; short?: boolean; inline?: boolean; square?: boolean;
   status: { type: string; hasNCF: boolean; isTerminalBlock?: boolean; isUsingPool?: boolean; verificationUnavailable?: boolean; reserveExhausted?: boolean };
 }) {
   if (!visible) return null;
@@ -23,8 +23,8 @@ export function FiscalStatusBadge({ visible, allowed, status, compact = false, s
   }
   if (short) {
     return <div role="status" aria-label={`Status Fiscal: ${detail}`} title={`Status Fiscal: ${detail}`}
-      className={`flex h-12 w-16 shrink-0 flex-col items-center justify-center gap-0.5 rounded-2xl border px-1 text-[9px] font-black uppercase leading-tight ${tone}`}>
-      <Landmark size={18} className="shrink-0" />
+      className={`flex h-12 ${square ? 'w-12' : 'w-16'} shrink-0 flex-col items-center justify-center gap-0.5 rounded-2xl border px-1 text-[9px] font-black uppercase leading-tight ${tone}`}>
+      <Landmark size={18} className="shrink-0" aria-hidden="true" />
       <span className="max-w-full truncate">{status.type}</span>
     </div>;
   }

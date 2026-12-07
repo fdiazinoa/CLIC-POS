@@ -63,7 +63,7 @@ test('checkout actions are icon-only with a green Cobrar', () => {
 });
 
 test('the fiscal badge is a short chip inside the ticket header', () => {
-  assert.match(pos(), /<FiscalStatusBadge compact short visible=/);
+  assert.match(pos(), /<FiscalStatusBadge compact short square=\{isRetailMode\} visible=/);
 });
 
 test('settings rows are grouped cards that open a modal grid', () => {

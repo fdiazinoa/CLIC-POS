@@ -22,7 +22,7 @@ test('compact header button shows each current service and opens the existing se
 
 test('desktop keeps only service while mobile retains its action order, without action-grid duplicate', () => {
   const source = readFileSync(new URL('../components/POSInterface.tsx', import.meta.url), 'utf8');
-  const mobile = source.slice(source.indexOf('data-testid="mobile-sidebar-tabs"'), source.indexOf('{/* CUSTOMER PILL (MOBILE) */}'));
+  const mobile = source.slice(source.indexOf('data-testid="mobile-sidebar-tabs"'), source.indexOf('</TicketStatusControls>', source.indexOf('data-testid="mobile-sidebar-tabs"')));
   const desktop = source.slice(source.indexOf('data-testid="desktop-ticket-toolbar"'), source.indexOf('{shouldApplyServiceCharge &&'));
   for (const header of [mobile, desktop]) {
     assert.equal((header.match(/<OrderServiceTypeButton /g) || []).length, 1);
@@ -31,7 +31,9 @@ test('desktop keeps only service while mobile retains its action order, without 
     assert.match(header, /!isKioskMode && <OrderServiceTypeButton/);
     assert.match(header, /value=\{effectiveOrderServiceType\}/);
   }
-  assert.equal((source.match(/<OrderServiceTypeButton /g) || []).length, 2);
+  assert.equal((source.match(/<OrderServiceTypeButton /g) || []).length, 3);
+  assert.match(source, /isCompactHandheld && !isKioskMode && <OrderServiceTypeButton compact/);
+  assert.match(desktop, /<OrderServiceTypeButton iconOnly=\{isRetailMode\}/);
   assert.doesNotMatch(source, /aria-label="Cambiar tipo de servicio"/);
   assert.doesNotMatch(source, /showTakeout=/);
 });
