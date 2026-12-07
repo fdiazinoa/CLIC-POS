@@ -3,6 +3,14 @@
  * Unknown codes keep the original text so new failures are never hidden.
  */
 const V3_ERROR_MESSAGES: Record<string, string> = {
+  SYNC_V3_TARIFF_PRICE_REQUIRED:
+    'Algún artículo del ticket no tiene precio en esa tarifa. Se conservó la tarifa anterior.',
+  SYNC_V3_TARIFF_CHANGE_PROTECTED_CART:
+    'El ticket tiene una operación o importes protegidos. Se conservó la tarifa anterior.',
+  SYNC_V3_TARIFF_CHANGE_CART_CHANGED:
+    'El ticket cambió durante el cálculo. Vuelve a elegir la tarifa.',
+  SYNC_V3_TARIFF_CHANGE_IN_PROGRESS:
+    'El POS ya está recalculando la tarifa del ticket.',
   SYNC_V3_WAREHOUSE_UNAVAILABLE:
     'Este artículo no está activo en el almacén de esta caja. Actívalo en el ERP o cambia el almacén de la terminal.',
   SYNC_V3_STOCK_INSUFFICIENT:

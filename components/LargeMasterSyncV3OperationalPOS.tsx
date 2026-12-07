@@ -1,3 +1,5 @@
+import { flushSync } from 'react-dom';
+import { repriceV3Cart } from '../services/sync/LargeMasterSyncV3CartTariff';
 import { acknowledgeV3SalesConfig, isV3SalesConfigPending, subscribeV3SalesConfigPublication } from '../services/sync/LargeMasterSyncV3ConfigPublication';
 import { markSettingsReturnQa, markSettingsReturnV3Failure, measureSettingsReturnQa } from '../settingsReturnQaTrace';
 import { TERMINAL_SESSION_RENEWED_EVENT } from '../services/sync/OperationalTerminalConfig';
@@ -14,7 +16,7 @@ import type { V3OperationalCategory } from '../services/sync/LargeMasterSyncV3Ca
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import POSInterface, { type POSInterfaceProps, type V3OperationalPOSBoundary } from './POSInterface';
 import { planV3CartReanchor } from '../services/sync/LargeMasterSyncV3CartReanchor';
-import type { BusinessConfig, Product } from '../types';
+import type { BusinessConfig, CartItem, Product } from '../types';
 import { acquireLargeMasterSyncV3ConfigContext, isRecoverableV3SessionRead, type LargeMasterSyncV3OperationalSession } from '../services/sync/LargeMasterSyncV3OperationalSession';
 import { getLargeMasterSyncV3FinancialSession } from '../services/sync/LargeMasterSyncV3FinancialSession';
 import type { LargeMasterSyncV3OperationalCatalog, V3ArticleDiagnostic } from '../services/sync/LargeMasterSyncV3OperationalCatalog';
@@ -44,6 +46,14 @@ const LargeMasterSyncV3OperationalPOS: React.FC<POSInterfaceProps & { settingsSu
   const [inventoryRevision, setInventoryRevision] = useState(0);
   const [catalogRevision, setCatalogRevision] = useState(0);
   const [selection, setSelection] = useState<V3TariffSelection>();
+  const [tariffCommit, setTariffCommit] = useState<{ cart: CartItem[]; selection: V3TariffSelection }>();
+  const tariffChangeInFlight = useRef(false);
+  const effectiveSelection = tariffCommit?.cart === props.cart ? tariffCommit.selection : selection;
+  useLayoutEffect(() => {
+    if (!tariffCommit) return;
+    if (tariffCommit.cart === props.cart) setSelection(tariffCommit.selection);
+    setTariffCommit(undefined);
+  }, [tariffCommit, props.cart]);
   const wasSettingsSuspended = useRef(false);
   const suspended = Boolean(settingsSuspended);
   const presentation = useMemo(() => ({ suspended, resumed: !suspended && wasSettingsSuspended.current }), [suspended]);
@@ -135,7 +145,7 @@ const LargeMasterSyncV3OperationalPOS: React.FC<POSInterfaceProps & { settingsSu
   const authorityKey = v3TariffContextKey(authority);
   let reconciled: V3TariffSelection | undefined;
   let authorityError = '';
-  try { reconciled = reconcileV3TariffSelection(selection, authority, props.cart.length > 0); }
+  try { reconciled = reconcileV3TariffSelection(effectiveSelection, authority, props.cart.length > 0); }
   catch (reason) { authorityError = String((reason as Error).message || reason); }
   const tariffId = reconciled?.tariffId || '';
   let configScope = '', checkoutScope = '';
@@ -352,14 +362,41 @@ const LargeMasterSyncV3OperationalPOS: React.FC<POSInterfaceProps & { settingsSu
     restoreRetainedTicket: async (id, assertAuthorized) => { assertContext(); const restoration = await claimV3DirectTicket(id, assertAuthorized); assertContext(); return restoration; },
     updateRetainedTicket: async (id,ticket) => { assertContext(); await updateV3DirectTicket(id,ticket); assertContext(); },
     waitingTickets: async tickets => { assertContext(); const result = await readV3DirectWaitingTickets(tickets); assertContext(); return result; },
-    changeTariff: id => {
+    changeTariff: async (id, canReprice) => {
       assertContext();
-      if (latestProps.current.cart.length) throw new Error('SYNC_V3_TARIFF_CHANGE_CART_NOT_EMPTY');
       if (!authority.allowedTariffIds.includes(id) || !projected.tariffs.some(row => row.id === id)) throw new Error('SYNC_V3_TARIFF_UNAVAILABLE');
-      if (id === tariffId) { setSelection({ ...authority, tariffId: id, mode: 'manual' }); return; }
-      ++contextSequence.current;
-      latestContextKey.current = '';
-      setSelection({ ...authority, tariffId: id, mode: 'manual' });
+      const nextSelection = { ...authority, tariffId: id, mode: 'manual' as const };
+      if (id === tariffId) { setSelection(nextSelection); return; }
+      if (tariffChangeInFlight.current) throw new Error('SYNC_V3_TARIFF_CHANGE_IN_PROGRESS');
+      const { cart, config } = latestProps.current;
+      if (!cart.length) {
+        ++contextSequence.current;
+        latestContextKey.current = '';
+        setSelection(nextSelection);
+        return;
+      }
+      if (!canReprice?.() || isLargeMasterSyncV3PaymentHeld()) throw new Error('SYNC_V3_TARIFF_CHANGE_PROTECTED_CART');
+      tariffChangeInFlight.current = true;
+      try {
+        const source = await session.catalog(id, warehouseId);
+        const proof = await session.presentationProof(config, cart);
+        const masters = Object.fromEntries(Object.entries(proof?.masters ?? {}).map(([revision, raw]) => [revision, JSON.parse(raw)]));
+        const next = await repriceV3Cart(cart, id, articleId => source.get(articleId), masters);
+        await session.validate({ ...config, tariffs: projected.tariffs, taxes: projected.taxes, taxRate: projected.taxRate },
+          next, id, warehouseId);
+        assertContext();
+        if (!mounted.current || !canReprice() || latestProps.current.cart !== cart || isLargeMasterSyncV3PaymentHeld()) {
+          throw new Error('SYNC_V3_TARIFF_CHANGE_CART_CHANGED');
+        }
+        // Apply the tariff in the same render that accepts the cart replacement.
+        flushSync(() => {
+          latestProps.current.onUpdateCart(previous => previous === cart ? next : previous);
+          setTariffCommit({ cart: next, selection: nextSelection });
+        });
+        if (latestProps.current.cart !== next) throw new Error('SYNC_V3_TARIFF_CHANGE_CART_CHANGED');
+      } finally {
+        tariffChangeInFlight.current = false;
+      }
     },
   }; }, [session, projected, tariffId, warehouseId, categories, remember, loadedContextKey, wantedContextKey, checkoutContextKey, authorityError, presentation, catalogRevision, resumePending, terminalId, configScope]);
 
