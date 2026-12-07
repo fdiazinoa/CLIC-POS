@@ -180,6 +180,60 @@ test('real SQLite catalog-only 70→85 preserves stock anchor and PENDING/APPLIE
   } finally { f.sql.close(); }
 });
 
+test('adding tariffs activates their exact prices without changing the inventory baseline or historical documents', async () => {
+  const f = fixture();
+  try {
+    await f.adapter.saveDocumentsAtomically(financial('old-sale', 1));
+    const ledger = f.read('inventoryLedger');
+    const sales = f.read('transactions');
+    const anchor = await f.store.getInventoryAuthority();
+
+    f.stage('N', 102);
+    const tariff = f.sql.prepare('INSERT INTO master_v3_tariffs(sync_version,tariff_id,active,record_json) VALUES(102,?,1,?)');
+    const price = f.sql.prepare("INSERT INTO master_v3_prices VALUES(102,'P',?,?)");
+    for (const [id, amount] of [['MAYORISTA', 60], ['ERP', 65]] as const) {
+      tariff.run(id, JSON.stringify({ id, taxIncluded: true, active: true }));
+      price.run(id, amount);
+    }
+    await f.store.activateCatalogOnly('N', await f.transition());
+
+    const runtime = (await f.store.getActiveRuntimeVersion())!;
+    assert.deepEqual((await f.store.getOperationalTariffs(runtime)).map(row => row.id).sort(), ['ERP', 'MAYORISTA', 'T']);
+    for (const [tariffId, amount] of [['MAYORISTA', 60], ['ERP', 65], ['T', 85]] as const) {
+      const page = await f.store.readAdministrativeCatalogPage(runtime, { tariffId, warehouseId: 'W', inventoryVersion: 4, inventoryCursor: 'C' });
+      assert.equal(page.rows[0].price, amount);
+    }
+    assert.deepEqual(await f.store.getInventoryAuthority(), anchor);
+    assert.deepEqual(f.read('inventoryLedger'), ledger);
+    assert.deepEqual(f.read('transactions'), sales);
+    assert.equal(await f.stock(), 99);
+  } finally { f.sql.close(); }
+});
+
+for (const change of ['remove', 'change tax inclusion'] as const) {
+  test(`adding tariffs does not permit an existing tariff to ${change}`, async () => {
+    const f = fixture();
+    try {
+      f.stage('N', 102);
+      f.sql.prepare('INSERT INTO master_v3_tariffs(sync_version,tariff_id,active,record_json) VALUES(102,?,1,?)')
+        .run('NEW', JSON.stringify({ id: 'NEW', taxIncluded: false, active: true }));
+      if (change === 'remove') {
+        f.sql.exec("DELETE FROM master_v3_prices WHERE sync_version=102 AND tariff_id='T'; DELETE FROM master_v3_tariffs WHERE sync_version=102 AND tariff_id='T';");
+      } else {
+        f.sql.prepare("UPDATE master_v3_tariffs SET record_json=? WHERE sync_version=102 AND tariff_id='T'")
+          .run(JSON.stringify({ id: 'T', taxIncluded: true, active: true }));
+      }
+      await assert.rejects(f.store.activateCatalogOnly('N', await f.transition()), {
+        code: 'SYNC_V3_CATALOG_SEMANTICS_CHANGED',
+        baselineMigration: { change: { dataset: 'tariffs', recordId: 'T', fromVersion: 47, toVersion: 102,
+          fields: change === 'remove' ? [{ field: 'registro', before: 'presente', after: 'ausente' }]
+            : [{ field: 'taxIncluded', before: 'false', after: 'true' }] } },
+      });
+      assert.equal((await f.store.getActiveRuntimeVersion())?.syncVersion, 47);
+    } finally { f.sql.close(); }
+  });
+}
+
 test('activation fault restores pointer/owner/receipts atomically; foreign collision and replay binding deny', async () => {
   const f = fixture(); try {
     f.stage('N', 102); const transition = await f.transition(); f.fail(true);

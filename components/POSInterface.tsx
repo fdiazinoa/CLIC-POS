@@ -8998,6 +8998,25 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       </div>
    );
 
+   const retailTicketTariff = isRetailMode && !isCompactHandheld && (
+      <label className="inline-flex h-11 w-32 min-w-0 max-w-full items-center gap-1.5 rounded-xl border border-purple-100 bg-purple-50 px-2 text-purple-900 sm:w-40">
+         <span className="shrink-0 text-[11px] font-bold text-purple-700">Tarifa</span>
+         <select
+            aria-label="Tarifa activa"
+            title={activeTariff?.name || 'General'}
+            value={activeTariffId}
+            disabled={!canChangeTariff || allowedTariffs.length === 0}
+            onChange={event => changeActiveTariff(event.target.value)}
+            className="h-full w-0 min-w-0 flex-1 truncate rounded-lg bg-transparent text-xs font-bold text-purple-900 focus-visible:outline-purple-600 disabled:opacity-75"
+         >
+            {!allowedTariffs.some(tariff => tariff.id === activeTariffId) && (
+               <option value={activeTariffId} disabled>{activeTariff?.name || 'General'}</option>
+            )}
+            {allowedTariffs.map(tariff => <option key={tariff.id} value={tariff.id}>{tariff.name}</option>)}
+         </select>
+      </label>
+   );
+
    return (
       <div
          ref={posRootRef}
@@ -9737,6 +9756,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                   className="flex items-center justify-end gap-2"
                   aria-label="Vista del ticket"
                >
+                  {isMobile && retailTicketTariff}
                   {showTableMapButton && onOpenTableMap && (
                      <button type="button" onClick={() => { void handleBackToMap(); }}
                         className="mr-auto flex h-12 items-center gap-2 rounded-xl bg-orange-500 px-3 text-sm font-bold text-white">
@@ -9989,6 +10009,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                      {accountHold && <button type="button" onClick={() => setErrorToast(accountHold.note)} title={accountHold.note} className="flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-black text-amber-800"><span className="h-1.5 w-1.5 rounded-full bg-amber-500" /> Revisar antes de cobrar</button>}
                      <FiscalStatusBadge compact short visible={!isOrderTakerMode && !isFiscalModeDisabled} allowed={canCheckoutWithFiscalPolicy} status={fiscalDisplayStatus} />
                   </>}>
+                     {!isMobile && retailTicketTariff}
                      {!isKioskMode && <OrderServiceTypeButton value={effectiveOrderServiceType} onClick={() => handleGridAction('TAKEOUT')} />}
                      {isRetailMode && (
                         <button

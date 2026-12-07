@@ -783,10 +783,14 @@ export class LargeMasterSyncV3SqliteStore implements LargeMasterSyncV3Store {
                 change.id,change.before,change.after,now()],false);
               continue;
             }
+            // A new tariff cannot be referenced by sales from the previous catalog.
+            // Keep checking every existing tariff for removal or changed pricing semantics.
+            const previousTariffIds = dataset === 'tariffs' ? new Set(oldRows.map(row => row.id)) : null;
+            const comparableRows = previousTariffIds ? newRows.filter(row => previousTariffIds.has(row.id)) : newRows;
             const normalize = (records: RecordObject[]) => records.map(semantics).sort();
-            if (JSON.stringify(normalize(oldRows)) !== JSON.stringify(normalize(newRows))) {
+            if (JSON.stringify(normalize(oldRows)) !== JSON.stringify(normalize(comparableRows))) {
               const error = new LargeMasterSyncV3Error('SYNC_V3_CATALOG_SEMANTICS_CHANGED');
-              error.baselineMigration = { change: describeV3BaselineChange(dataset, oldRows, newRows, previous, next) };
+              error.baselineMigration = { change: describeV3BaselineChange(dataset, oldRows, comparableRows, previous, next) };
               throw error;
             }
           }
