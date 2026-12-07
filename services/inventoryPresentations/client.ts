@@ -71,15 +71,21 @@ export function createInventoryPresentationClient(options:{store:InventoryPresen
   await options.store.migrate();assertCurrent();
   const bindingKey=await inventoryPresentationRevision({origin:expected.origin,scope:expected.scope});assertCurrent();
   const cached=await lookup(bindingKey);assertCurrent();if(!cached)return null;
-  await validatePresentationContext(cached.context,expected);assertCurrent();return {...cached,bindingKey};
+  await validatePresentationContext(cached.context,expected);assertCurrent();return {...cached,bindingKey,assertCurrent};
  }
  return {
   prepare():Promise<PresentationContext>{if(pending)return pending;const operation=download().finally(()=>{if(pending===operation)pending=null;});pending=operation;return operation;},
   cancel(){generation++;controller?.abort();},
-  cached:()=>readCached(bindingKey=>options.store.active(bindingKey)),
+  async cached(){
+   const cached=await readCached(bindingKey=>options.store.active(bindingKey));
+   if(!cached)return null;
+   const {assertCurrent:_,...value}=cached;
+   return value;
+  },
+  previewMasters:(itemIds:string[])=>readCached(bindingKey=>options.store.salePreviews(bindingKey,itemIds)),
   async previewMaster(itemId:string){
-   const cached=await readCached(bindingKey=>options.store.salePreview(bindingKey,itemId));
-   return cached?.master??null;
+   const cached=await readCached(bindingKey=>options.store.salePreviews(bindingKey,[itemId]));
+   return cached?.masters[itemId]??null;
   },
  };
 }

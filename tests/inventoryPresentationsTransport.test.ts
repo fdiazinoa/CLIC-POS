@@ -10,7 +10,7 @@ import {nativeFixture,id} from './articleFormatsNativeFixture';
 import {buildInventoryPresentationMaster,presentationRevision} from './fixtures/inventoryPresentations/erp/server/services/inventoryPresentations.js';
 import {createInventoryPresentationClient,capturePresentationAuth,PRESENTATIONS_ROOT,type PresentationAuthority,type PresentationContext,type PresentationPage} from '../services/inventoryPresentations/client';
 import {isInventoryPresentationEligible} from '../services/inventoryPresentations/eligibility';
-import {readSalePresentation, readVerifiedSalePresentation} from '../services/inventoryPresentations/runtime';
+import {readPreparedSalePresentation, readSalePresentation, readVerifiedSalePresentation} from '../services/inventoryPresentations/runtime';
 import {InventoryPresentationStore} from '../services/inventoryPresentations/store';
 import {inventoryPresentationRevision} from '../services/inventoryPresentations/contract';
 const scope={tenantId:id(1),companyId:id(2),storeId:id(3),terminalId:id(4),deviceId:id(50),warehouseId:id(5),localId:id(51)};
@@ -40,7 +40,7 @@ test('exact producer pages publish once through native shared port; blank filter
   const cache=JSON.stringify(f.db.prepare('SELECT * FROM inventory_presentation_contexts').all());assert.ok(!cache.includes('private-token'));assert.ok(!cache.includes('private-device-token'));
  }finally{f.db.close();}
 });
-test('selecting Agua before the catalogue overlay loads opens Unidad and Pack on each entry', async () => {
+test('selecting preloaded Agua opens Unidad and Pack synchronously after reentry', async () => {
  const f = await fixture();
  try {
   const source = readFileSync(new URL('../components/POSInterface.tsx', import.meta.url), 'utf8');
@@ -70,15 +70,22 @@ test('selecting Agua before the catalogue overlay loads opens Unidad and Pack on
     v3Operational, suppressProductInputUntilMs:0, rejectFormatQuickReturn:()=>false,
     isMobileViewport:false, isWeightedProduct:()=>false, productHasRestaurantConfiguration:()=>false,
     isReturnMode:false, ensureSalesWithOpenZPermission:()=>true, articleFormatsEnabled:false,
-    presentationPreparationRef:{current:{runtime:{client,store:f.store},ready}},
+    presentationPreparationRef:{current:{runtime:{client,store:f.store},ready,previewAllowed:true}},
     uiLifetime:{current:{capture:()=>()=>true}}, addContext:{current:v3Operational},
-    isInventoryPresentationEligible, readSalePresentation,
+    isInventoryPresentationEligible, readPreparedSalePresentation, readSalePresentation,
     clearPresentationSelection:()=>{selected=undefined;},
     setPresentationSelection:(product:typeof selected)=>{selected=product;},
     addToCart:()=>{unitsAdded++;},
    };
    const select = new Function(...Object.keys(bindings), js + ';return select;')(...Object.values(bindings));
-   const pending = select(agua);
+   const beforePreview = f.fault.queries;
+   const preview = visit === 1 ? await client.previewMasters([id(7), id(8)]) : null;
+   if (visit === 1) {
+    assert.ok(preview);
+    assert.equal(f.fault.queries-beforePreview, 1);
+   }
+   const queriesBefore = f.fault.queries;
+   const pending = select(agua, preview);
    if (visit === 0) {
     await Promise.resolve();
     assert.equal(selected, undefined);
@@ -86,9 +93,9 @@ test('selecting Agua before the catalogue overlay loads opens Unidad and Pack on
     finishLoading();
     await pending;
    } else {
-    const queriesBefore = f.fault.queries;
+    assert.deepEqual(selected?.inventoryPresentationMaster.formats.map(format => format.name), ['Unidad', 'Pack']);
+    assert.equal(f.fault.queries, queriesBefore);
     await pending;
-    assert.equal(f.fault.queries - queriesBefore, 1);
     finishLoading();
     await ready;
    }
@@ -97,6 +104,7 @@ test('selecting Agua before the catalogue overlay loads opens Unidad and Pack on
    await select({...agua,id:id(8)});
    assert.equal(unitsAdded, 1);
    client.cancel();
+   assert.equal(readPreparedSalePresentation(preview, id(7)), null);
   }
  } finally {
   f.db.close();

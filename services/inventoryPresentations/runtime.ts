@@ -33,6 +33,15 @@ export function createPresentationRuntime(authority:()=>PresentationAuthority,po
 }
 export type PresentationRuntime=ReturnType<typeof createPresentationRuntime>;
 
+export type SalePresentationPreview=NonNullable<Awaited<ReturnType<PresentationRuntime['client']['previewMasters']>>>;
+
+export function readPreparedSalePresentation(preview:SalePresentationPreview|null,itemId:string){
+ if(!preview)return null;
+ const master=preview.masters[itemId];
+ if(!master?.formats.some(format=>format.active&&format.allowSale&&!format.isBase))return null;
+ try {preview.assertCurrent();return master;}catch{return null;}
+}
+
 export async function readVerifiedSalePresentation(
  runtime: PresentationRuntime,
  ready: Promise<boolean>,

@@ -22,7 +22,7 @@ import {readTableFiscalSaleContext} from '../services/fiscal/OfflineTableFiscalC
 import {tableFiscalSourceDigest,type TableFiscalSaleContext} from '../services/fiscal/OfflineFiscalLease';
 import {fiscalWorkflowScopeKey} from '../services/fiscal/FiscalWorkflowV2Types';
 import {isInventoryPresentationEligible,assertInventoryPresentationEligible} from '../services/inventoryPresentations/eligibility';
-import {createPresentationRuntime,presentationAuthority,readSalePresentation,readVerifiedSalePresentation,type PresentationRuntime} from '../services/inventoryPresentations/runtime';
+import {createPresentationRuntime,presentationAuthority,readPreparedSalePresentation,readSalePresentation,readVerifiedSalePresentation,type PresentationRuntime,type SalePresentationPreview} from '../services/inventoryPresentations/runtime';
 import {presentationFormatSnapshot,presentationBaseQuantity,presentationUnitPrice,type InventoryPresentationMaster} from '../services/inventoryPresentations/contract';
 import {normalizePresentationDraft,presentationInventoryQuantity,resizeInventoryPresentationLine,presentationSelectorDTO,assertInventoryPresentationReturnAllowed} from '../services/inventoryPresentations/selection';
 import {prepareFiscalFormatRuntime} from '../services/fiscal/FiscalWorkflowV2FormatRuntime';
@@ -57,7 +57,7 @@ import { markWebviewProfileNavigation } from '../diagnostics/webviewProfileMarks
 import { getTableLatencyQaState, subscribeTableLatencyQa, tableLatencyQaEnabled, tableLatencyQaMark } from '../diagnostics/tableLatencyQa';
 import { catalogViewportWindow } from '../utils/catalogViewportWindow';
 import { MobilePosNavigation } from './MobilePosNavigation';
-import React, { useState, useMemo, useEffect, useLayoutEffect, useRef, useCallback, useSyncExternalStore } from 'react';
+import React, { useState, useMemo, useEffect, useLayoutEffect, useRef, useCallback, useSyncExternalStore, startTransition } from 'react';
 import { Capacitor } from '@capacitor/core';
 import {
    Search, Trash2, MoreVertical,
@@ -1342,7 +1342,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    const onUpdateCart:typeof onUpdateCartRaw=useCallback(value=>onUpdateCartRaw(previous=>normalizePresentationDraft(typeof value==='function'?value(previous):value)),[onUpdateCartRaw]);
    const presentationConfigRef=useRef(config);presentationConfigRef.current=config;
    const presentationRuntimeRef=useRef<PresentationRuntime|null>(null);
-   const presentationPreparationRef = useRef<{ runtime: PresentationRuntime; ready: Promise<boolean> } | null>(null);
+   const presentationPreparationRef = useRef<{ runtime: PresentationRuntime; ready: Promise<boolean>; previewAllowed: boolean } | null>(null);
    const [presentationMasters,setPresentationMasters]=useState<Record<string,InventoryPresentationMaster>>({});
    const [presentationSelection,setPresentationSelection]=useState<Product|null>(null);
    const [confirmingPresentation, setConfirmingPresentation] = useState(false);
@@ -1374,10 +1374,13 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
          return;
       }
       const ready = runtime.client.prepare().then(() => true).catch(error => {
-         if (!disposed) setPresentationError(String(error));
+         if (!disposed && presentationPreparationRef.current?.runtime === runtime) {
+            presentationPreparationRef.current.previewAllowed = false;
+            setPresentationError(String(error));
+         }
          return false;
       });
-      presentationPreparationRef.current = { runtime, ready };
+      presentationPreparationRef.current = { runtime, ready, previewAllowed: true };
       void ready.then(enabled => {
          if (disposed || !enabled) return;
          presentationRuntimeRef.current = runtime;
@@ -4171,7 +4174,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       setSuccessToast(`Almacén de venta de la caja: ${target?.name || warehouseId}. Toca el artículo de nuevo.`);
    }, [warehouses, activeTerminal?.id, config, onUpdateConfig]);
 
-   const handleProductClick = useCallback(async (product: Product) => {
+   const handleProductClick = useCallback(async (product: Product, preview: SalePresentationPreview | null = null) => {
       if (rejectFormatQuickReturn(product)) return;
       if (Date.now() < suppressProductInputUntilMs || v3Operational?.canAddCatalogItem?.() === false) return;
       // MOBILE INTERCEPTION
@@ -4209,7 +4212,8 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
             const isCurrent = () => mounted() && addContext.current === v3Operational
                && v3Operational.canAddCatalogItem?.() !== false && presentationPreparationRef.current === preparation;
             try {
-               const master = await readSalePresentation(preparation.runtime, preparation.ready, product.id);
+               const prepared = preparation.previewAllowed ? readPreparedSalePresentation(preview, product.id) : null;
+               const master = prepared ?? await readSalePresentation(preparation.runtime, preparation.ready, product.id);
                if (!isCurrent()) return;
                if (master) {
                   clearPresentationSelection();
@@ -5166,6 +5170,33 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       tableLatencyQaMark('FILTER_END', { products: result.length });
       return result;
    }, [sortedSalesCatalogProductEntries, categoryFilter, catalogSearchQuery, canonicalizeCategory, effectiveAllowedCategorySet, categoryLookup.presentationByCanonical, isRetailMode, isCompactHandheld]);
+
+   const retailPreviewKey = isRetailMode && !isMobile && v3Operational && searchTerm.trim()
+      ? filteredProducts.filter(isInventoryPresentationEligible).map(product => product.id).join('|')
+      : '';
+   const [retailPreview, setRetailPreview] = useState<{
+      key: string;
+      preparation: typeof presentationPreparationRef.current;
+      snapshot: SalePresentationPreview | null;
+   } | null>(null);
+   useEffect(() => {
+      if (!retailPreviewKey) return;
+      const preparation = presentationPreparationRef.current;
+      let current = true;
+      const publish = (snapshot: SalePresentationPreview | null) => {
+         if (current && presentationPreparationRef.current === preparation) {
+            setRetailPreview({ key: retailPreviewKey, preparation, snapshot });
+         }
+      };
+      if (preparation?.previewAllowed) {
+         void preparation.runtime.client.previewMasters(retailPreviewKey.split('|')).then(publish, () => publish(null));
+      } else {
+         publish(null);
+      }
+      return () => { current = false; };
+   }, [retailPreviewKey, v3Operational, presentationContextKey, presentationRetry]);
+   const retailPreviewReady = !retailPreviewKey
+      || (retailPreview?.key === retailPreviewKey && retailPreview.preparation === presentationPreparationRef.current);
 
    // Keep the complete result set searchable. Only the ProductCard DOM follows
    // the current scroll viewport; leaving Venta mounted preserves its state.
@@ -10005,7 +10036,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                         </button>
 
                         {/* SEARCH RESULTS DROPDOWN */}
-                        {searchTerm && filteredProducts.length > 0 && (
+                        {searchTerm && retailPreviewReady && !presentationSelection && filteredProducts.length > 0 && (
                            <div className="absolute top-full left-0 right-0 mt-2 bg-white rounded-xl shadow-2xl border border-gray-100 max-h-[60vh] overflow-y-auto z-50">
                               {filteredProducts.slice(0, 60).map((product, idx) => {
                                  const whBlocked = isProductWarehouseBlockedForSale(product);
@@ -10018,10 +10049,12 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                                              : undefined
                                        }
                                        onClick={() => {
-                                          handleProductClick(product);
-                                          setSearchTerm('');
+                                          const preview = retailPreviewReady ? retailPreview?.snapshot ?? null : null;
+                                          void handleProductClick(product, preview);
+                                          if (preview?.masters[product.id]) startTransition(() => setSearchTerm(''));
+                                          else setSearchTerm('');
                                        }}
-                                       className={`p-3 border-b border-gray-50 last:border-0 flex justify-between items-center gap-2 group ${
+                                       className={`p-3 border-b border-gray-50 last:border-0 flex justify-between items-center gap-2 group touch-manipulation ${
                                           whBlocked
                                              ? 'cursor-not-allowed bg-amber-50/80 opacity-90'
                                              : 'cursor-pointer hover:bg-purple-50'
