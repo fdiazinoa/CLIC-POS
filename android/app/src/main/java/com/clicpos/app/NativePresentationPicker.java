@@ -5,6 +5,7 @@ import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Trace;
@@ -40,6 +41,7 @@ public class NativePresentationPicker extends Plugin {
         FrameLayout overlay;
         View background;
         int previousAccessibility;
+        boolean backgroundAccessibilityChanged;
         OnBackPressedCallback backCallback;
         String optionId;
 
@@ -157,10 +159,6 @@ public class NativePresentationPicker extends Plugin {
             panel.addView(close);
 
             session.background = root.getChildAt(0);
-            if (session.background != null) {
-                session.previousAccessibility = session.background.getImportantForAccessibility();
-                session.background.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-            }
             session.backCallback = new OnBackPressedCallback(true) {
                 @Override
                 public void handleOnBackPressed() {
@@ -171,7 +169,14 @@ public class NativePresentationPicker extends Plugin {
             active = session;
             root.addView(session.overlay, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            session.overlay.requestFocus();
+            // Blurring the search field before submitting the first frame can
+            // invalidate the WebView while Android is drawing the selector.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && root.isHardwareAccelerated()) {
+                root.getViewTreeObserver().registerFrameCommitCallback(() ->
+                        main.post(() -> focusPicker(session)));
+            } else {
+                focusPicker(session);
+            }
         } catch (RuntimeException error) {
             if (active == session) active = null;
             detach(session);
@@ -179,6 +184,16 @@ public class NativePresentationPicker extends Plugin {
         } finally {
             Trace.endSection();
         }
+    }
+
+    private void focusPicker(Session session) {
+        if (active != session) return;
+        if (session.background != null) {
+            session.previousAccessibility = session.background.getImportantForAccessibility();
+            session.background.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            session.backgroundAccessibilityChanged = true;
+        }
+        session.overlay.requestFocus();
     }
 
     private static Button button(Context context, CharSequence label) {
@@ -212,7 +227,7 @@ public class NativePresentationPicker extends Plugin {
             root.removeView(session.overlay);
         }
         if (session.backCallback != null) session.backCallback.remove();
-        if (session.background != null) {
+        if (session.backgroundAccessibilityChanged) {
             session.background.setImportantForAccessibility(session.previousAccessibility);
         }
     }
