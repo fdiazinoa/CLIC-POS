@@ -34,6 +34,14 @@ test('summary renders supplied totals, units and projected points without changi
   assert.match(html, />262<\/strong>/);
   assert.doesNotMatch(html, /Puntos ganados|Descuento/);
 });
+test('summary shows the applied tariff even with an empty ticket', () => {
+  const html = renderToStaticMarkup(React.createElement(SupermarketTicketSummary, {
+    symbol: 'RD$', subtotal: 0, discount: 0, tax: 0, total: 0, units: 0, points: 0, tariffName: 'Mayorista',
+  }));
+  assert.match(html, /role="status"[^>]*>Tarifa: Mayorista</);
+  assert.ok(html.indexOf('Tarifa: Mayorista') < html.indexOf('Subtotal'));
+});
+
 test('empty points are hidden and single unit has singular label', () => {
   const html = renderToStaticMarkup(React.createElement(SupermarketTicketSummary, {symbol: '$', subtotal: 1, discount: .5, tax: 0, total: .5, units: 1, points: 0}));
   assert.match(html, />unidad<\/span>/);

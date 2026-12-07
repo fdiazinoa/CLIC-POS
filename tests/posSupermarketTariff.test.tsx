@@ -26,11 +26,11 @@ function compileTicketTariff() {
   visit(ast);
   assert.ok(selector, 'selector de tarifa compartido en el ticket');
   assert.deepEqual([...mounts.keys()].sort(), ['desktop', 'mobile']);
-  const markup = `const ${selector.getText(ast)}; [${mounts.get('desktop')}, ${mounts.get('mobile')}];`;
+  const markup = `const retailTariffName = activeTariff?.name || 'General'; const ${selector.getText(ast)}; [${mounts.get('desktop')}, ${mounts.get('mobile')}];`;
   return ts.transpileModule(markup, { compilerOptions: { jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2022 } }).outputText;
 }
 
-test('Supermercado presenta la tarifa activa en el encabezado de escritorio y de móvil regular', () => {
+test('Supermercado abre el selector desde el icono en escritorio y móvil regular', () => {
   const compiled = compileTicketTariff();
   const general = { id: 'GENERAL', name: 'General' };
   const wholesale = { id: 'MAYORISTA', name: 'Mayorista' };
@@ -45,6 +45,8 @@ test('Supermercado presenta la tarifa activa en el encabezado de escritorio y de
     const label = isMobile ? mobile : desktop;
     const selector = React.Children.toArray(label.props.children).find(node => React.isValidElement(node) && node.type === 'select') as React.ReactElement<any>;
     assert.ok(selector);
+    assert.match(label.props.className, /h-12 w-12/);
+    assert.match(selector.props.className, /opacity-0/);
     assert.equal(selector.props['aria-label'], 'Tarifa activa');
     assert.equal(selector.props.value, general.id);
     assert.equal(selector.props.disabled, !canChangeTariff);
@@ -55,7 +57,7 @@ test('Supermercado presenta la tarifa activa en el encabezado de escritorio y de
     }
   }
   for (const flags of [{ isRetailMode: false, isCompactHandheld: false }, { isRetailMode: true, isCompactHandheld: true }]) {
-    assert.deepEqual(Array.from(runInNewContext(compiled, { React, Tag, isMobile: true, ...flags })), [false, false]);
+    assert.deepEqual(Array.from(runInNewContext(compiled, { React, Tag, activeTariff: undefined, isMobile: true, ...flags })), [false, false]);
   }
 });
 
