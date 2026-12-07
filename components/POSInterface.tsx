@@ -1370,6 +1370,11 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    const [presentationRetry,setPresentationRetry]=useState(0);
    const presentationTerminal=config.terminals.find(t=>t.id===activeTerminalId);
    const presentationContextKey=JSON.stringify([presentationTerminal?.config.inventoryScope,presentationTerminal?.config.pricing,presentationTerminal?.config.catalog]);
+   const presentationSearchScope = `${activeTerminalId}:${presentationContextKey}`;
+   const knownSearchPresentations = useRef<{ scope: string; itemIds: Set<string> }>({
+      scope: presentationSearchScope, itemIds: new Set(),
+   });
+
    useEffect(()=>{
       let disposed = false;
       setPresentationMasters({});
@@ -4187,6 +4192,11 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    }, [warehouses, activeTerminal?.id, config, onUpdateConfig]);
 
    const handleProductClick = useCallback(async (product: Product, preview: SalePresentationPreview | null = null, onPreparedTouch?: () => void) => {
+      const remembered = knownSearchPresentations.current;
+      const expectsPresentation = !isReturnMode && isInventoryPresentationEligible(product)
+         && (Boolean(product.inventoryPresentationMaster) || (remembered.scope === presentationSearchScope
+            && remembered.itemIds.has(product.id)));
+
       if (rejectFormatQuickReturn(product)) return;
       if (Date.now() < suppressProductInputUntilMs || v3Operational?.canAddCatalogItem?.() === false) return;
       if (onPreparedTouch && (!preview || isMobileViewport || isReturnMode || !v3Operational)) return;
@@ -4245,6 +4255,10 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
             }
          }
          if (onPreparedTouch) return;
+         if (expectsPresentation && v3Operational) {
+            setErrorToast('Las presentaciones están actualizándose. Vuelve a seleccionar el artículo.');
+            return;
+         }
          if (product.inventoryPresentationMaster && !isReturnMode && !preparation) {
             setPresentationSelection(product);
          } else if (articleFormatsEnabled && product.article_formats?.formats.length && !isReturnMode) {
@@ -4253,7 +4267,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
             void addToCart(product, isReturnMode ? -1 : 1);
          }
       }
-   }, [isMobileViewport, defaultSalesWarehouseId, ensureSalesWithOpenZPermission, canAddItemToCart, addToCart, isReturnMode, suppressProductInputUntilMs, v3Operational, config, activeTerminalId, rejectFormatQuickReturn, articleFormatsEnabled, getProductPrice, clearPresentationSelection]);
+   }, [isMobileViewport, defaultSalesWarehouseId, ensureSalesWithOpenZPermission, canAddItemToCart, addToCart, isReturnMode, suppressProductInputUntilMs, v3Operational, config, activeTerminalId, rejectFormatQuickReturn, articleFormatsEnabled, getProductPrice, clearPresentationSelection, presentationSearchScope]);
 
    useEffect(() => {
       if (!productForScale || !saleScaleContext) return;
@@ -5202,6 +5216,19 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       let current = true;
       const publish = (snapshot: SalePresentationPreview | null) => {
          if (current && presentationPreparationRef.current === preparation) {
+            const remembered = knownSearchPresentations.current;
+            const itemIds = remembered.scope === presentationSearchScope ? remembered.itemIds : new Set<string>();
+            for (const [id, master] of Object.entries(snapshot?.masters ?? {})) {
+               if (master.formats.some(format => format.active && format.allowSale && !format.isBase)) itemIds.add(id);
+               else itemIds.delete(id);
+            }
+            if (itemIds.size > 200) {
+               for (const id of itemIds) {
+                  if (itemIds.size <= 200) break;
+                  itemIds.delete(id);
+               }
+            }
+            knownSearchPresentations.current = { scope: presentationSearchScope, itemIds };
             setRetailPreview({ key: retailPreviewKey, preparation, snapshot });
          }
       };
@@ -5211,7 +5238,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
          publish(null);
       }
       return () => { current = false; };
-   }, [retailPreviewKey, v3Operational, presentationContextKey, presentationRetry]);
+   }, [retailPreviewKey, v3Operational, presentationSearchScope, presentationRetry]);
    const retailPreviewReady = !retailPreviewKey
       || (retailPreview?.key === retailPreviewKey && retailPreview.preparation === presentationPreparationRef.current);
    const retailPresentationTap = useRef(createRetailPresentationTap()).current;
