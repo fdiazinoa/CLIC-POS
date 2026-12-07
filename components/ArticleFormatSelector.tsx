@@ -11,6 +11,7 @@ interface Props {
   stockBase: number;
   currencySymbol: string;
   deferFocus?: boolean;
+  localPanel?: boolean;
   confirming?: boolean;
   confirmationMessage?: string;
   onSelect: (format: ArticleFormat, price: number) => void;
@@ -37,8 +38,17 @@ export default function ArticleFormatSelector(props: Props) {
       if (focusFrame !== undefined) cancelAnimationFrame(focusFrame);
     };
   }, [props.deferFocus]);
-  return <div ref={dialog} tabIndex={props.deferFocus ? -1 : undefined} className="fixed inset-0 z-[110] flex items-center justify-center bg-black/60 p-4" role="dialog" aria-modal="true" aria-label="Presentación de venta">
-    <div className="bg-white rounded-2xl p-6 w-full max-w-lg">
+  // The touch picker blocks the whole viewport but only needs to paint the panel.
+  // Keeping the surrounding sales surface undimmed avoids a fullscreen alpha blend.
+  return <div
+    ref={dialog}
+    tabIndex={props.deferFocus ? -1 : undefined}
+    className={`fixed inset-0 z-[110] flex items-center justify-center p-4 ${props.localPanel ? '' : 'bg-black/60'}`}
+    role="dialog"
+    aria-modal="true"
+    aria-label="Presentación de venta"
+  >
+    <div className={`bg-white rounded-2xl p-6 w-full max-w-lg ${props.localPanel ? '[contain:paint] outline outline-2 outline-slate-500' : ''}`}>
       <div className="flex justify-between items-center mb-4"><h2 className="font-bold text-lg">{props.itemName} · Presentación</h2>
         <button onClick={props.onClose} aria-label="Cerrar">✕</button></div>
       {formats.length === 0 && <p>No hay presentaciones habilitadas para esta variante.</p>}

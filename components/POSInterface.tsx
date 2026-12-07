@@ -10102,7 +10102,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                                        className={`p-3 border-b border-gray-50 last:border-0 flex justify-between items-center gap-2 group touch-manipulation ${
                                           whBlocked
                                              ? 'cursor-not-allowed bg-amber-50/80 opacity-90'
-                                             : 'cursor-pointer hover:bg-purple-50'
+                                             : supportsRetailRelease ? 'cursor-pointer' : 'cursor-pointer hover:bg-purple-50'
                                        }`}
                                     >
                                        <div className="min-w-0 flex-1">
@@ -11125,6 +11125,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                      - cart.filter(line => line.id === product.id).reduce((sum, line) => sum + presentationInventoryQuantity(line), 0)}
                   currencySymbol={baseCurrency.symbol}
                   deferFocus={deferFocus}
+                  localPanel={deferFocus}
                   confirming={confirmingPresentation}
                   confirmationMessage={presentationConfirmationMessage}
                   onClose={clearPresentationSelection}
