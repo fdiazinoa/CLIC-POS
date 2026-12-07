@@ -9,6 +9,8 @@ import {join} from 'node:path';
 import {nativeFixture,id} from './articleFormatsNativeFixture';
 import {buildInventoryPresentationMaster,presentationRevision} from './fixtures/inventoryPresentations/erp/server/services/inventoryPresentations.js';
 import {createInventoryPresentationClient,capturePresentationAuth,PRESENTATIONS_ROOT,type PresentationAuthority,type PresentationContext,type PresentationPage} from '../services/inventoryPresentations/client';
+import {isInventoryPresentationEligible} from '../services/inventoryPresentations/eligibility';
+import {readSalePresentation} from '../services/inventoryPresentations/runtime';
 import {InventoryPresentationStore} from '../services/inventoryPresentations/store';
 import {inventoryPresentationRevision} from '../services/inventoryPresentations/contract';
 const scope={tenantId:id(1),companyId:id(2),storeId:id(3),terminalId:id(4),deviceId:id(50),warehouseId:id(5),localId:id(51)};
@@ -37,6 +39,59 @@ test('exact producer pages publish once through native shared port; blank filter
   assert.deepEqual(f.state(),before);assert.equal(f.documents('transactions').length,0);assert.equal(f.documents('nativeFiscalReservations').length,0);
   const cache=JSON.stringify(f.db.prepare('SELECT * FROM inventory_presentation_contexts').all());assert.ok(!cache.includes('private-token'));assert.ok(!cache.includes('private-device-token'));
  }finally{f.db.close();}
+});
+test('selecting Agua before the catalogue overlay loads opens Unidad and Pack on each entry', async () => {
+ const f = await fixture();
+ try {
+  const source = readFileSync(new URL('../components/POSInterface.tsx', import.meta.url), 'utf8');
+  const ast = ts.createSourceFile('POSInterface.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  let handler: ts.Expression | undefined;
+  function visit(node: ts.Node) {
+   if (ts.isVariableDeclaration(node) && node.name.getText(ast) === 'handleProductClick'
+       && node.initializer && ts.isCallExpression(node.initializer)) {
+    handler = node.initializer.arguments[0];
+   }
+   ts.forEachChild(node, visit);
+  }
+  visit(ast);
+  assert.ok(handler);
+  const js = ts.transpileModule('const select=' + handler.getText(ast), {compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+  const v3Operational = {};
+  const agua = {id:id(7), name:'Agua', type:'PRODUCT', isInventoriable:true};
+  for (let visit = 0; visit < 2; visit++) {
+   f.setPages([f.data.page([f.data.master()])]);
+   const client = createInventoryPresentationClient(f.options);
+   let finishLoading!: () => void;
+   const loading = new Promise<void>(resolve => { finishLoading = resolve; });
+   const ready = loading.then(() => client.prepare()).then(() => true);
+   let selected: typeof agua & {inventoryPresentationMaster: ReturnType<typeof f.data.master>} | undefined;
+   let unitsAdded = 0;
+   const bindings = {
+    v3Operational, suppressProductInputUntilMs:0, rejectFormatQuickReturn:()=>false,
+    isMobileViewport:false, isWeightedProduct:()=>false, productHasRestaurantConfiguration:()=>false,
+    isReturnMode:false, ensureSalesWithOpenZPermission:()=>true, articleFormatsEnabled:false,
+    presentationPreparationRef:{current:{runtime:{client,store:f.store},ready}},
+    uiLifetime:{current:{capture:()=>()=>true}}, addContext:{current:v3Operational},
+    isInventoryPresentationEligible, readSalePresentation,
+    setPresentationSelection:(product:typeof selected)=>{selected=product;},
+    addToCart:()=>{unitsAdded++;},
+   };
+   const select = new Function(...Object.keys(bindings), js + ';return select;')(...Object.values(bindings));
+   const pending = select(agua);
+   await Promise.resolve();
+   assert.equal(selected, undefined);
+   assert.equal(unitsAdded, 0);
+   finishLoading();
+   await pending;
+   assert.deepEqual(selected?.inventoryPresentationMaster.formats.map(format => format.name), ['Unidad', 'Pack']);
+   assert.equal(unitsAdded, 0);
+   await select({...agua,id:id(8)});
+   assert.equal(unitsAdded, 1);
+   client.cancel();
+  }
+ } finally {
+  f.db.close();
+ }
 });
 for(const mode of ['hash','context','cursor-loop','duplicate','foreign-tariff','master-revision','header','partial','redirect','401','403','404','500','network','timeout'])test(`download ${mode} keeps partial cache invisible and commercial data untouched`,async()=>{
  const f=await fixture();try{
@@ -203,7 +258,7 @@ test('actual POS startup effect handles a real expired session without synchrono
   await f.client.prepare();const before=f.state(),requests=f.requests.length,retained=JSON.stringify(f.db.prepare('SELECT * FROM inventory_presentation_active').all());live.credentials.syncTokenExpiresAt='2020-01-01';const credentialBytes=JSON.stringify(live.credentials);
   const errors:(string|null)[]=[],reference:{current:unknown}={current:null};let cacheReads=0,ready=0,runtime:ReturnType<typeof createPresentationRuntime>|undefined;
   const authority=()=>{live.auth();return JSON.parse(JSON.stringify(f.data.authority));};
-  assert.doesNotThrow(()=>{cleanup=presentationStartupEffect({v3Operational:{},activeTerminalId:scope.terminalId,presentationConfigRef:{current:{terminals:[{id:scope.terminalId}]}},presentationAuthority:authority,presentationRuntimeRef:reference,setPresentationMasters:()=>{},setPresentationSelection:()=>{},setPresentationError:(e:string|null)=>errors.push(e),setPresentationReadyGeneration:()=>{ready++;},createPresentationRuntime:(readAuthority:()=>PresentationAuthority)=>{
+  assert.doesNotThrow(()=>{cleanup=presentationStartupEffect({v3Operational:{},activeTerminalId:scope.terminalId,presentationConfigRef:{current:{terminals:[{id:scope.terminalId}]}},presentationAuthority:authority,presentationRuntimeRef:reference,presentationPreparationRef:{current:null},setPresentationMasters:()=>{},setPresentationSelection:()=>{},setPresentationError:(e:string|null)=>errors.push(e),setPresentationReadyGeneration:()=>{ready++;},createPresentationRuntime:(readAuthority:()=>PresentationAuthority)=>{
    runtime=createPresentationRuntime(readAuthority,{sql:f.adapter.inventoryPresentationsSQL(),auth:live.auth,fetchImpl:f.options.fetchImpl,sessionId:()=>id(1900)});const active=runtime.store.active.bind(runtime.store);runtime.store.active=async key=>{cacheReads++;return active(key);};return runtime;
   }});});
   await new Promise<void>(resolve=>setImmediate(resolve));assert.match(errors.at(-1)||'',/INVENTORY_PRESENTATION_AUTH_REQUIRED/);assert.equal(reference.current,null);assert.equal(ready,0);assert.equal(cacheReads,0);assert.equal(f.requests.length,requests);assert.equal(JSON.stringify(live.credentials),credentialBytes);assert.equal(JSON.stringify(f.db.prepare('SELECT * FROM inventory_presentation_active').all()),retained);assert.deepEqual(f.state(),before);assert.doesNotThrow(()=>assertPresentationAdmission(f.data.authority));

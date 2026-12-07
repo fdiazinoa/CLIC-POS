@@ -22,7 +22,7 @@ import {readTableFiscalSaleContext} from '../services/fiscal/OfflineTableFiscalC
 import {tableFiscalSourceDigest,type TableFiscalSaleContext} from '../services/fiscal/OfflineFiscalLease';
 import {fiscalWorkflowScopeKey} from '../services/fiscal/FiscalWorkflowV2Types';
 import {isInventoryPresentationEligible,assertInventoryPresentationEligible} from '../services/inventoryPresentations/eligibility';
-import {createPresentationRuntime,presentationAuthority,type PresentationRuntime} from '../services/inventoryPresentations/runtime';
+import {createPresentationRuntime,presentationAuthority,readSalePresentation,type PresentationRuntime} from '../services/inventoryPresentations/runtime';
 import {presentationFormatSnapshot,presentationBaseQuantity,presentationUnitPrice,type InventoryPresentationMaster} from '../services/inventoryPresentations/contract';
 import {normalizePresentationDraft,presentationInventoryQuantity,resizeInventoryPresentationLine,presentationSelectorDTO,assertInventoryPresentationReturnAllowed} from '../services/inventoryPresentations/selection';
 import {prepareFiscalFormatRuntime} from '../services/fiscal/FiscalWorkflowV2FormatRuntime';
@@ -1342,6 +1342,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    const onUpdateCart:typeof onUpdateCartRaw=useCallback(value=>onUpdateCartRaw(previous=>normalizePresentationDraft(typeof value==='function'?value(previous):value)),[onUpdateCartRaw]);
    const presentationConfigRef=useRef(config);presentationConfigRef.current=config;
    const presentationRuntimeRef=useRef<PresentationRuntime|null>(null);
+   const presentationPreparationRef = useRef<{ runtime: PresentationRuntime; ready: Promise<boolean> } | null>(null);
    const [presentationMasters,setPresentationMasters]=useState<Record<string,InventoryPresentationMaster>>({});
    const [presentationSelection,setPresentationSelection]=useState<Product|null>(null);
    const [presentationError,setPresentationError]=useState<string|null>(null);
@@ -1349,13 +1350,36 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    const presentationTerminal=config.terminals.find(t=>t.id===activeTerminalId);
    const presentationContextKey=JSON.stringify([presentationTerminal?.config.inventoryScope,presentationTerminal?.config.pricing,presentationTerminal?.config.catalog]);
    useEffect(()=>{
-      let disposed=false;setPresentationMasters({});setPresentationSelection(null);setPresentationError(null);presentationRuntimeRef.current=null;
-      if(!v3Operational)return;
-      let runtime:PresentationRuntime;
-      try{runtime=createPresentationRuntime(()=>{const current=presentationConfigRef.current.terminals.find(t=>t.id===activeTerminalId);if(!current)throw Error('INVENTORY_PRESENTATION_SCOPE_CHANGED');return presentationAuthority(presentationConfigRef.current,activeTerminalId);});}
-      catch(error){setPresentationError(String(error));return;}
-      void runtime.client.prepare().catch(async error=>{if(!/network|fetch|timeout|abort/i.test(String(error)))throw error;const cached=await runtime.client.cached();if(!cached)throw error;}).then(()=>{if(!disposed){presentationRuntimeRef.current=runtime;setPresentationReadyGeneration(value=>value+1);setPresentationError(null);setPresentationMasters({});}}).catch(error=>{if(!disposed)setPresentationError(String(error));});
-      return()=>{disposed=true;runtime.client.cancel();};
+      let disposed = false;
+      setPresentationMasters({});
+      setPresentationSelection(null);
+      setPresentationError(null);
+      presentationRuntimeRef.current = null;
+      presentationPreparationRef.current = null;
+      if (!v3Operational) return;
+      let runtime: PresentationRuntime;
+      try {
+         runtime = createPresentationRuntime(() => presentationAuthority(presentationConfigRef.current, activeTerminalId));
+      } catch (error) {
+         setPresentationError(String(error));
+         return;
+      }
+      const ready = runtime.client.prepare().then(() => true).catch(error => {
+         if (!disposed) setPresentationError(String(error));
+         return false;
+      });
+      presentationPreparationRef.current = { runtime, ready };
+      void ready.then(enabled => {
+         if (disposed || !enabled) return;
+         presentationRuntimeRef.current = runtime;
+         setPresentationReadyGeneration(value => value + 1);
+         setPresentationError(null);
+      });
+      return () => {
+         disposed = true;
+         presentationPreparationRef.current = null;
+         runtime.client.cancel();
+      };
    },[v3Operational,activeTerminalId,presentationContextKey,presentationRetry]);
    const [presentationReadyGeneration,setPresentationReadyGeneration]=useState(0);
    const [formatRuntime,setFormatRuntime]=useState<Awaited<ReturnType<typeof prepareFiscalFormatRuntime>>|null>(null);
@@ -4095,7 +4119,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       setSuccessToast(`Almacén de venta de la caja: ${target?.name || warehouseId}. Toca el artículo de nuevo.`);
    }, [warehouses, activeTerminal?.id, config, onUpdateConfig]);
 
-   const handleProductClick = useCallback((product: Product) => {
+   const handleProductClick = useCallback(async (product: Product) => {
       if (rejectFormatQuickReturn(product)) return;
       if (Date.now() < suppressProductInputUntilMs || v3Operational?.canAddCatalogItem?.() === false) return;
       // MOBILE INTERCEPTION
@@ -4126,9 +4150,35 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       }
       else if (hasVariants) setSelectedProductForVariants(product);
       else if (hasRestaurantConfig) setProductForModifiers(product);
-      else if(product.inventoryPresentationMaster&&!isReturnMode)setPresentationSelection(product);
-      else if (articleFormatsEnabled && product.article_formats?.formats.length && !isReturnMode) setFormatSelection({product,variantId:null,basePrice:getProductPrice(product),modifiers:[]});
-      else addToCart(product, isReturnMode ? -1 : 1);
+      else {
+         const preparation = presentationPreparationRef.current;
+         if (preparation && v3Operational && !isReturnMode && isInventoryPresentationEligible(product)) {
+            const mounted = uiLifetime.current.capture();
+            const isCurrent = () => mounted() && addContext.current === v3Operational
+               && v3Operational.canAddCatalogItem?.() !== false && presentationPreparationRef.current === preparation;
+            try {
+               const master = await readSalePresentation(preparation.runtime, preparation.ready, product.id);
+               if (!isCurrent()) return;
+               if (master) {
+                  setPresentationSelection({ ...product, inventoryPresentationMaster: master });
+                  return;
+               }
+            } catch (error) {
+               if (isCurrent()) {
+                  setPresentationError(String(error));
+                  setErrorToast(`Presentaciones no disponibles. ${describePresentationError(error)}`);
+               }
+               return;
+            }
+         }
+         if (product.inventoryPresentationMaster && !isReturnMode && !preparation) {
+            setPresentationSelection(product);
+         } else if (articleFormatsEnabled && product.article_formats?.formats.length && !isReturnMode) {
+            setFormatSelection({product,variantId:null,basePrice:getProductPrice(product),modifiers:[]});
+         } else {
+            void addToCart(product, isReturnMode ? -1 : 1);
+         }
+      }
    }, [isMobileViewport, defaultSalesWarehouseId, ensureSalesWithOpenZPermission, canAddItemToCart, addToCart, isReturnMode, suppressProductInputUntilMs, v3Operational, config, activeTerminalId, rejectFormatQuickReturn, articleFormatsEnabled, getProductPrice]);
 
    useEffect(() => {
