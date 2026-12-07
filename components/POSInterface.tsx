@@ -290,7 +290,7 @@ export interface V3OperationalPOSBoundary {
    ): Promise<import('../services/sync/LargeMasterSyncV3DirectTicketSource').V3DirectTicketRestoration>;
    updateRetainedTicket?(id: string, ticket?: ParkedTicket): Promise<void>;
    waitingTickets?(tickets: ParkedTicket[]): Promise<ParkedTicket[]>;
-   changeTariff(tariffId: string): void;
+   changeTariff(tariffId: string, canReprice?: () => boolean): void | Promise<void>;
    /** Moves restored/older cart lines to the live stock authority without touching agreed prices. */
    reanchor?(lines: CartItem[]): Promise<CartItem[] | null>;
    /** Live inventory generation, used to detect stale cart stamps without extra reads. */
@@ -2254,10 +2254,6 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       () => activeTerminalConfig?.pricing?.defaultTariffId || allowedTariffs[0]?.id || config.tariffs[0]?.id || '',
       [activeTerminalConfig?.pricing?.defaultTariffId, allowedTariffs, config.tariffs]
    );
-   const changeActiveTariff = useCallback((id: string) => {
-      try { v3Operational?.changeTariff(id); setActiveTariffId(id); }
-      catch (error: any) { setErrorToast(describeV3Error(error)); }
-   }, [v3Operational]);
 
    useEffect(() => {
       if (v3Operational) { setActiveTariffId(v3Operational.tariffId); return; }
@@ -2952,6 +2948,16 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    const [activeRecoveredReservation, setActiveRecoveredReservation] = useState<Reservation | null>(null);
    const [activeV3Reservation, setActiveV3Reservation] = useState<V3RecoveredReservation | null>(null);
    const hasV3ReservationCart = cart.some(line=>Boolean(line.v3ReservationId));
+   const canRepriceV3Cart = useRef(false);
+   canRepriceV3Cart.current = !activeTable && !activeDirectV3TicketId && !isReturnMode && !activeV3Reservation && !hasV3ReservationCart;
+   const changeActiveTariff = useCallback(async (id: string) => {
+      try {
+         await v3Operational?.changeTariff(id, () => canRepriceV3Cart.current);
+         if (!v3Operational) setActiveTariffId(id);
+      } catch (error) {
+         setErrorToast(describeV3Error(error));
+      }
+   }, [v3Operational]);
    const [uberPendingOrders, setUberPendingOrders] = useState<UberEatsPendingOrder[]>([]);
    const [isLoadingUberPendingOrders, setIsLoadingUberPendingOrders] = useState(false);
    const [uberPendingOrdersError, setUberPendingOrdersError] = useState<string | null>(null);
