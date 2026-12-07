@@ -22,7 +22,7 @@ import {readTableFiscalSaleContext} from '../services/fiscal/OfflineTableFiscalC
 import {tableFiscalSourceDigest,type TableFiscalSaleContext} from '../services/fiscal/OfflineFiscalLease';
 import {fiscalWorkflowScopeKey} from '../services/fiscal/FiscalWorkflowV2Types';
 import {isInventoryPresentationEligible,assertInventoryPresentationEligible} from '../services/inventoryPresentations/eligibility';
-import {createPresentationRuntime,presentationAuthority,readSalePresentation,type PresentationRuntime} from '../services/inventoryPresentations/runtime';
+import {createPresentationRuntime,presentationAuthority,readSalePresentation,readVerifiedSalePresentation,type PresentationRuntime} from '../services/inventoryPresentations/runtime';
 import {presentationFormatSnapshot,presentationBaseQuantity,presentationUnitPrice,type InventoryPresentationMaster} from '../services/inventoryPresentations/contract';
 import {normalizePresentationDraft,presentationInventoryQuantity,resizeInventoryPresentationLine,presentationSelectorDTO,assertInventoryPresentationReturnAllowed} from '../services/inventoryPresentations/selection';
 import {prepareFiscalFormatRuntime} from '../services/fiscal/FiscalWorkflowV2FormatRuntime';
@@ -1345,6 +1345,15 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    const presentationPreparationRef = useRef<{ runtime: PresentationRuntime; ready: Promise<boolean> } | null>(null);
    const [presentationMasters,setPresentationMasters]=useState<Record<string,InventoryPresentationMaster>>({});
    const [presentationSelection,setPresentationSelection]=useState<Product|null>(null);
+   const [confirmingPresentation, setConfirmingPresentation] = useState(false);
+   const [presentationConfirmationMessage, setPresentationConfirmationMessage] = useState('');
+   const presentationConfirmation = useRef<object | null>(null);
+   const clearPresentationSelection = useCallback(() => {
+      presentationConfirmation.current = null;
+      setConfirmingPresentation(false);
+      setPresentationConfirmationMessage('');
+      setPresentationSelection(null);
+   }, []);
    const [presentationError,setPresentationError]=useState<string|null>(null);
    const [presentationRetry,setPresentationRetry]=useState(0);
    const presentationTerminal=config.terminals.find(t=>t.id===activeTerminalId);
@@ -1352,7 +1361,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    useEffect(()=>{
       let disposed = false;
       setPresentationMasters({});
-      setPresentationSelection(null);
+      clearPresentationSelection();
       setPresentationError(null);
       presentationRuntimeRef.current = null;
       presentationPreparationRef.current = null;
@@ -1380,7 +1389,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
          presentationPreparationRef.current = null;
          runtime.client.cancel();
       };
-   },[v3Operational,activeTerminalId,presentationContextKey,presentationRetry]);
+   },[v3Operational,activeTerminalId,presentationContextKey,presentationRetry,clearPresentationSelection]);
    const [presentationReadyGeneration,setPresentationReadyGeneration]=useState(0);
    const [formatRuntime,setFormatRuntime]=useState<Awaited<ReturnType<typeof prepareFiscalFormatRuntime>>|null>(null);
    const [formatMasters,setFormatMasters]=useState<Record<string,any>>({});
@@ -4080,9 +4089,52 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
          const {inventoryPresentationMaster:_overlay,...source}=product;
          const price=presentationUnitPrice(selected,activeTariffId,master);
          const line={...source,price,originalPrice:price,inventoryPresentation:{schemaVersion:1 as const,itemId:master.itemId,variantId:null,format:presentationFormatSnapshot(selected),commercialQuantity:quantity,baseQuantity:presentationBaseQuantity(quantity,selected.factor),tariffId:activeTariffId,masterRevision:master.masterRevision}};
-         setPresentationSelection(null);return addToCart(line as CartItem,quantity,price);
+         clearPresentationSelection();return addToCart(line as CartItem,quantity,price);
       }catch(error){setErrorToast(error instanceof Error?error.message:String(error));return Promise.resolve(false);}
-   },[activeTariffId,isReturnMode,addToCart]);
+   },[activeTariffId,isReturnMode,addToCart,clearPresentationSelection]);
+
+   const presentationTariff = useRef(activeTariffId);
+   presentationTariff.current = activeTariffId;
+   const confirmSalePresentation = async (product: Product, formatId: string) => {
+      if (presentationConfirmation.current) return;
+      const preparation = presentationPreparationRef.current;
+      if (!preparation) {
+         clearPresentationSelection();
+         setErrorToast('La presentación ya no está disponible. Vuelve a buscar el artículo.');
+         return;
+      }
+      const confirmation = {};
+      const mounted = uiLifetime.current.capture();
+      const isCurrent = () => presentationConfirmation.current === confirmation
+         && mounted() && addContext.current === v3Operational && presentationPreparationRef.current === preparation
+         && v3Operational?.canAddCatalogItem?.() !== false;
+      presentationConfirmation.current = confirmation;
+      setConfirmingPresentation(true);
+      setPresentationConfirmationMessage('');
+      try {
+         const master = await readVerifiedSalePresentation(preparation.runtime, preparation.ready, product.id);
+         if (!isCurrent()) return;
+         if (!master) {
+            clearPresentationSelection();
+            setErrorToast('La presentación ya no está disponible. Vuelve a buscar el artículo.');
+            return;
+         }
+         if (master.masterRevision !== product.inventoryPresentationMaster?.masterRevision
+             || presentationTariff.current !== activeTariffId) {
+            setPresentationSelection({ ...product, inventoryPresentationMaster: master });
+            setPresentationConfirmationMessage('Las presentaciones o sus precios cambiaron. Vuelve a elegir una opción.');
+            return;
+         }
+         await addSelectedPresentation(product, formatId);
+      } catch (error) {
+         if (isCurrent()) setPresentationConfirmationMessage(describePresentationError(error));
+      } finally {
+         if (presentationConfirmation.current === confirmation) {
+            presentationConfirmation.current = null;
+            if (mounted()) setConfirmingPresentation(false);
+         }
+      }
+   };
 
    /** The sale warehouse is a single terminal setting; offer it when the article is not active there. */
    const openWarehousePrompt = useCallback((product: Product) => {
@@ -4160,6 +4212,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                const master = await readSalePresentation(preparation.runtime, preparation.ready, product.id);
                if (!isCurrent()) return;
                if (master) {
+                  clearPresentationSelection();
                   setPresentationSelection({ ...product, inventoryPresentationMaster: master });
                   return;
                }
@@ -4179,7 +4232,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
             void addToCart(product, isReturnMode ? -1 : 1);
          }
       }
-   }, [isMobileViewport, defaultSalesWarehouseId, ensureSalesWithOpenZPermission, canAddItemToCart, addToCart, isReturnMode, suppressProductInputUntilMs, v3Operational, config, activeTerminalId, rejectFormatQuickReturn, articleFormatsEnabled, getProductPrice]);
+   }, [isMobileViewport, defaultSalesWarehouseId, ensureSalesWithOpenZPermission, canAddItemToCart, addToCart, isReturnMode, suppressProductInputUntilMs, v3Operational, config, activeTerminalId, rejectFormatQuickReturn, articleFormatsEnabled, getProductPrice, clearPresentationSelection]);
 
    useEffect(() => {
       if (!productForScale || !saleScaleContext) return;
@@ -4717,6 +4770,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
 
    const isAnyModalOpen = !!(
       formatSelection ||
+      presentationSelection ||
       showSafetyGate ||
       showDiscountModal ||
       showParkAliasModal ||
@@ -10980,7 +11034,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
             canEditQuantity={cartItemEditCapabilities.canEditQuantity && !editingItem.dispatched}
             canVoidItem={cartItemEditCapabilities.canVoidItem && !editingItem.dispatched}
          />}
-         {presentationSelection?.inventoryPresentationMaster&&<ArticleFormatSelector itemName={presentationSelection.name} dto={presentationSelectorDTO(presentationSelection.inventoryPresentationMaster)} variantId={null} tariffId={activeTariffId} baseTariffPrice={getProductPrice(presentationSelection)} stockBase={getScopedProductStock(presentationSelection)-(committedByProduct[presentationSelection.id]||0)-cart.filter(line=>line.id===presentationSelection.id).reduce((sum,line)=>sum+presentationInventoryQuantity(line),0)} currencySymbol={baseCurrency.symbol} onClose={()=>setPresentationSelection(null)} onSelect={format=>{void addSelectedPresentation(presentationSelection,format.id);         }}/>}
+         {presentationSelection?.inventoryPresentationMaster&&<ArticleFormatSelector itemName={presentationSelection.name} dto={presentationSelectorDTO(presentationSelection.inventoryPresentationMaster)} variantId={null} tariffId={activeTariffId} baseTariffPrice={getProductPrice(presentationSelection)} stockBase={getScopedProductStock(presentationSelection)-(committedByProduct[presentationSelection.id]||0)-cart.filter(line=>line.id===presentationSelection.id).reduce((sum,line)=>sum+presentationInventoryQuantity(line),0)} currencySymbol={baseCurrency.symbol} confirming={confirmingPresentation} confirmationMessage={presentationConfirmationMessage} onClose={clearPresentationSelection} onSelect={format=>{void confirmSalePresentation(presentationSelection, format.id);}}/>}
          {formatSelection?.product.article_formats && <ArticleFormatSelector itemName={formatSelection.product.name} dto={formatSelection.product.article_formats} variantId={formatSelection.variantId} tariffId={activeTariffId} baseTariffPrice={formatSelection.basePrice} stockBase={getScopedProductStock(formatSelection.product) - (committedByProduct[formatSelection.product.id] || 0) - formatStockDemand(cart,formatSelection.product.id)} currencySymbol={baseCurrency.symbol} onClose={() => setFormatSelection(null)} onSelect={(format,price) => { void addSelectedFormat(formatSelection.product,format,price,1,formatSelection.modifiers); }} />}
          {selectedProductForVariants && <ProductVariantSelector product={selectedProductForVariants} productSalesPrice={getProductPrice(selectedProductForVariants)} currencySymbol={baseCurrency.symbol} onClose={() => setSelectedProductForVariants(null)} onConfirm={handleVariantConfirm} />}
          {productForScale && saleScaleContext && <ScaleModal key={JSON.stringify(saleScaleContext)}

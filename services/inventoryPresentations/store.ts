@@ -86,6 +86,22 @@ export class InventoryPresentationStore {
   const rows=await this.sql.query<{session_id:string;context_key:string;content:string;state:string}>('SELECT a.session_id,s.context_key,c.content,s.state FROM inventory_presentation_active a JOIN inventory_presentation_sessions s ON s.id=a.session_id AND s.binding_key=a.binding_key JOIN inventory_presentation_contexts c USING(context_key) WHERE a.binding_key=?',[bindingKey]);
   if(!rows.length)return null;const availability=await this.sql.query<{state:string;context_key:string}>('SELECT state,context_key FROM inventory_presentation_availability WHERE binding_key=?',[bindingKey]);need(availability[0]?.state==='READY'&&availability[0]?.context_key===rows[0].context_key,'INVENTORY_PRESENTATION_ERP_DENIED');need(rows.length===1&&rows[0].state==='COMPLETE');const value=JSON.parse(rows[0].content);return {sessionId:rows[0].session_id,contextKey:rows[0].context_key,...value};
  }
+ async salePreview(bindingKey:string,itemId:string):Promise<{context:PresentationContext;master:InventoryPresentationMaster|null}|null>{
+  const [row]=await this.sql.query<{context_content:string;master_content:string|null}>(`
+   SELECT c.content AS context_content,x.content AS master_content
+   FROM inventory_presentation_active a
+   JOIN inventory_presentation_sessions s ON s.id=a.session_id AND s.binding_key=a.binding_key AND s.state='COMPLETE'
+   JOIN inventory_presentation_contexts c ON c.context_key=s.context_key
+   JOIN inventory_presentation_availability v ON v.binding_key=a.binding_key AND v.context_key=s.context_key AND v.state='READY'
+   LEFT JOIN inventory_presentation_selection x ON x.session_id=s.id AND x.item_id=?
+   WHERE a.binding_key=?`,[itemId,bindingKey]);
+  if(!row)return null;
+  const {context}=JSON.parse(row.context_content) as {context:PresentationContext};
+  const master=row.master_content
+   ? await validateInventoryPresentationMaster(JSON.parse(row.master_content),{itemId,contextRevision:context.contextRevision})
+   : null;
+  return {context,master};
+ }
  async masters(bindingKey:string,itemIds:string[]):Promise<Record<string,InventoryPresentationMaster>>{
   need(itemIds.length<=200,'INVENTORY_PRESENTATION_QUERY_LIMIT');if(!itemIds.length)return {};
   const rows=await this.sql.query<{item_id:string;content:string}>(`SELECT x.item_id,x.content FROM inventory_presentation_active a JOIN inventory_presentation_sessions s ON s.id=a.session_id AND s.binding_key=a.binding_key JOIN inventory_presentation_selection x ON x.session_id=s.id WHERE a.binding_key=? AND s.state='COMPLETE' AND x.item_id IN (${itemIds.map(()=>'?').join(',')})`,[bindingKey,...itemIds]);

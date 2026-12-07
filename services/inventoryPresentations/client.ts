@@ -64,17 +64,22 @@ export function createInventoryPresentationClient(options:{store:InventoryPresen
    }throw Error('INVENTORY_PRESENTATION_PAGE_LIMIT');
   }catch(error){if(begun)await options.store.discard(sessionId);throw error;}
  }
+ async function readCached<T extends {context:PresentationContext}>(lookup:(bindingKey:string)=>Promise<T|null>){
+  const version=generation,auth=authProvider(),expected=JSON.parse(canonicalPresentationJson(options.authority())) as PresentationAuthority;
+  const assertCurrent=()=>{auth.assertCurrent();need(version===generation&&canonicalPresentationJson(options.authority())===canonicalPresentationJson(expected),'INVENTORY_PRESENTATION_CONTEXT_CHANGED');};
+  assertCurrent();need(auth.origin===expected.origin&&Object.entries(auth.scope).every(([key,value])=>expected.scope[key as keyof PresentationScope]===value),'INVENTORY_PRESENTATION_SCOPE_CHANGED');
+  await options.store.migrate();assertCurrent();
+  const bindingKey=await inventoryPresentationRevision({origin:expected.origin,scope:expected.scope});assertCurrent();
+  const cached=await lookup(bindingKey);assertCurrent();if(!cached)return null;
+  await validatePresentationContext(cached.context,expected);assertCurrent();return {...cached,bindingKey};
+ }
  return {
   prepare():Promise<PresentationContext>{if(pending)return pending;const operation=download().finally(()=>{if(pending===operation)pending=null;});pending=operation;return operation;},
   cancel(){generation++;controller?.abort();},
-  async cached(){
-   const version=generation,auth=authProvider(),expected=JSON.parse(canonicalPresentationJson(options.authority())) as PresentationAuthority;
-   const assertCurrent=()=>{auth.assertCurrent();need(version===generation&&canonicalPresentationJson(options.authority())===canonicalPresentationJson(expected),'INVENTORY_PRESENTATION_CONTEXT_CHANGED');};
-   assertCurrent();need(auth.origin===expected.origin&&Object.entries(auth.scope).every(([key,value])=>expected.scope[key as keyof PresentationScope]===value),'INVENTORY_PRESENTATION_SCOPE_CHANGED');
-   await options.store.migrate();assertCurrent();
-   const bindingKey=await inventoryPresentationRevision({origin:expected.origin,scope:expected.scope});assertCurrent();
-   const cached=await options.store.active(bindingKey);assertCurrent();if(!cached)return null;
-   await validatePresentationContext(cached.context,expected);assertCurrent();return {...cached,bindingKey};
+  cached:()=>readCached(bindingKey=>options.store.active(bindingKey)),
+  async previewMaster(itemId:string){
+   const cached=await readCached(bindingKey=>options.store.salePreview(bindingKey,itemId));
+   return cached?.master??null;
   },
  };
 }

@@ -10,6 +10,8 @@ interface Props {
   baseTariffPrice: number;
   stockBase: number;
   currencySymbol: string;
+  confirming?: boolean;
+  confirmationMessage?: string;
   onSelect: (format: ArticleFormat, price: number) => void;
   onClose: () => void;
 }
@@ -21,9 +23,11 @@ export default function ArticleFormatSelector(props: Props) {
       <div className="flex justify-between items-center mb-4"><h2 className="font-bold text-lg">{props.itemName} · Presentación</h2>
         <button onClick={props.onClose} aria-label="Cerrar">✕</button></div>
       {formats.length === 0 && <p>No hay presentaciones habilitadas para esta variante.</p>}
+      {props.confirming && <p role="status" className="mb-3 text-sm text-gray-600">Verificando presentación…</p>}
+      {props.confirmationMessage && <p role="status" className="mb-3 text-sm text-amber-800">{props.confirmationMessage}</p>}
       <div className="space-y-2">{formats.map(format => {
         const price = formatPrice(format,props.tariffId,props.baseTariffPrice);
-        return <button key={format.id} autoFocus={format.default_sale} onClick={() => props.onSelect(format,price)} className="w-full text-left border rounded-xl p-3 hover:bg-blue-50">
+        return <button key={format.id} autoFocus={format.default_sale} disabled={props.confirming} onClick={() => props.onSelect(format,price)} className="w-full text-left border rounded-xl p-3 hover:bg-blue-50">
           <span className="font-bold">{format.name} ({format.abbreviation})</span>
           {format.default_sale && <span className="ml-2 text-xs text-blue-600">Predeterminada</span>}
           <div>{props.currencySymbol}{price.toFixed(2)} · {format.factor} unidades base</div>
