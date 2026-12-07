@@ -33,6 +33,20 @@ export function createPresentationRuntime(authority:()=>PresentationAuthority,po
 }
 export type PresentationRuntime=ReturnType<typeof createPresentationRuntime>;
 
+export async function readSalePresentation(
+ runtime: Pick<PresentationRuntime, 'client' | 'store'>,
+ ready: Promise<boolean>,
+ itemId: string,
+) {
+ if (!await ready) return null;
+ const active = await runtime.client.cached();
+ if (!active) throw Error('INVENTORY_PRESENTATION_CACHE_REQUIRED');
+ const master = await runtime.store.master(active.bindingKey, itemId);
+ const current = await runtime.client.cached();
+ if (current?.sessionId !== active.sessionId) throw Error('INVENTORY_PRESENTATION_CONTEXT_CHANGED');
+ return master?.formats.some(format => format.active && format.allowSale && !format.isBase) ? master : null;
+}
+
 /** Capture only retained bytes; selected master revisions remain frozen across later refreshes. */
 export async function validatePresentationCart(runtime:PresentationRuntime,lines:CartItem[]){
  const selected=lines.filter(line=>line.inventoryPresentation!==undefined);if(!selected.length)return;
