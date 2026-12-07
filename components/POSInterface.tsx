@@ -9005,8 +9005,8 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    );
 
    const retailTicketTariff = isRetailMode && !isCompactHandheld && (
-      <label className="inline-flex h-11 w-32 min-w-0 max-w-full items-center gap-1.5 rounded-xl border border-purple-100 bg-purple-50 px-2 text-purple-900 sm:w-40">
-         <span className="shrink-0 text-[11px] font-bold text-purple-700">Tarifa</span>
+      <label className="inline-flex h-12 w-32 min-w-0 max-w-full items-center gap-2 rounded-2xl border border-purple-100 bg-purple-50 px-2 text-purple-900 sm:w-40" title={`Tarifa: ${activeTariff?.name || 'General'}`}>
+         <Tag size={18} className="shrink-0 text-purple-700" aria-hidden="true" />
          <select
             aria-label="Tarifa activa"
             title={activeTariff?.name || 'General'}
@@ -9960,7 +9960,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                   )}
 
                {!isMobile && (
-                  <div className={`mr-2 flex min-w-0 items-center ${isRetailMode ? 'shrink' : 'flex-1'}`}>
+                  <div className={`flex min-w-0 items-center ${isRetailMode ? 'shrink' : 'mr-2 flex-1'}`}>
                      {selectedCustomer ? (
                         <div className={`flex h-12 min-w-0 items-center gap-2 rounded-2xl border border-blue-100 bg-blue-50/60 px-2 ${isRetailMode ? 'max-w-[220px]' : 'max-w-[300px] flex-1'}`}>
                            {resolveCustomerImageSrc(selectedCustomer) ? (
@@ -9997,15 +9997,17 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                         </div>
                      ) : (
                         <button
+                           type="button"
                            onClick={onOpenCustomers}
-                           className={`flex h-12 min-w-0 items-center justify-between gap-2 rounded-2xl border border-dashed border-slate-300 bg-white px-3 text-slate-400 transition-colors hover:border-blue-200 hover:text-blue-500 ${isRetailMode ? '' : 'max-w-[260px] flex-1'}`}
+                           className={`flex h-12 min-w-0 items-center gap-2 rounded-2xl border border-dashed border-slate-300 bg-white text-slate-500 transition-colors hover:border-blue-200 hover:text-blue-600 focus-visible:ring-2 focus-visible:ring-blue-500 ${isRetailMode ? 'w-12 shrink-0 justify-center' : 'max-w-[260px] flex-1 justify-between px-3'}`}
                            title="Asignar cliente"
+                           aria-label="Asignar cliente"
                         >
                            <span className="flex min-w-0 items-center gap-1.5">
-                              <UserPlus size={16} className="shrink-0" />
-                              <span className="truncate text-[10px] font-black uppercase tracking-[0.06em]">Asignar cliente</span>
+                              <UserPlus size={18} className="shrink-0" aria-hidden="true" />
+                              {!isRetailMode && <span className="truncate text-[10px] font-black uppercase tracking-[0.06em]">Asignar cliente</span>}
                            </span>
-                           <ChevronRight size={14} className="shrink-0" />
+                           {!isRetailMode && <ChevronRight size={14} className="shrink-0" aria-hidden="true" />}
                         </button>
                      )}
                   </div>
@@ -10013,10 +10015,10 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
 
                   <TicketStatusControls className={`ml-auto flex shrink-0 items-center justify-end gap-1 ${isRetailMode ? 'supermarket-ticket-actions' : ''}`} status={<>
                      {accountHold && <button type="button" onClick={() => setErrorToast(accountHold.note)} title={accountHold.note} className="flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-black text-amber-800"><span className="h-1.5 w-1.5 rounded-full bg-amber-500" /> Revisar antes de cobrar</button>}
-                     <FiscalStatusBadge compact short visible={!isOrderTakerMode && !isFiscalModeDisabled} allowed={canCheckoutWithFiscalPolicy} status={fiscalDisplayStatus} />
+                     <FiscalStatusBadge compact short square={isRetailMode} visible={!isOrderTakerMode && !isFiscalModeDisabled} allowed={canCheckoutWithFiscalPolicy} status={fiscalDisplayStatus} />
                   </>}>
                      {!isMobile && retailTicketTariff}
-                     {!isKioskMode && <OrderServiceTypeButton value={effectiveOrderServiceType} onClick={() => handleGridAction('TAKEOUT')} />}
+                     {!isKioskMode && <OrderServiceTypeButton iconOnly={isRetailMode} value={effectiveOrderServiceType} onClick={() => handleGridAction('TAKEOUT')} />}
                      {isRetailMode && (
                         <button
                            type="button"
@@ -10024,7 +10026,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                            disabled={cart.length === 0}
                            title="Eliminar todos los artículos"
                            aria-label="Eliminar todos los artículos"
-                           className="ml-1 flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-rose-200 bg-rose-50 text-rose-600 transition-colors hover:bg-rose-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-rose-500 disabled:cursor-not-allowed disabled:opacity-40"
+                           className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-rose-200 bg-rose-50 text-rose-600 transition-colors hover:bg-rose-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-rose-500 disabled:cursor-not-allowed disabled:opacity-40"
                         >
                            <Trash2 size={18} aria-hidden="true" />
                         </button>
