@@ -1,4 +1,5 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import type { ArticleFormat, ArticleFormatsDTO } from '../services/articleFormats/contract';
 import { availability, formatPrice, saleFormats } from '../services/articleFormats/domain';
 
@@ -12,13 +13,87 @@ interface Props {
   currencySymbol: string;
   deferFocus?: boolean;
   localPanel?: boolean;
+  nativeContext?: string;
   confirming?: boolean;
   confirmationMessage?: string;
   onSelect: (format: ArticleFormat, price: number) => void;
   onClose: () => void;
 }
 
+export function nativePresentationRows(props: Pick<Props, 'dto' | 'variantId' | 'tariffId' | 'baseTariffPrice' | 'stockBase' | 'currencySymbol'>) {
+  return saleFormats(props.dto, props.variantId).map(format => {
+    const price = formatPrice(format, props.tariffId, props.baseTariffPrice);
+    const stock = Math.max(0, availability(props.stockBase, format.factor));
+    return {
+      format,
+      price,
+      label: `${format.name} (${format.abbreviation})${format.default_sale ? ' · Predeterminada' : ''}`,
+      detail: `${props.currencySymbol}${price.toFixed(2)} · ${format.factor} unidades base · Disponibles: ${stock}`,
+    };
+  });
+}
+
+interface NativePresentationPickerPlugin {
+  show(options: {
+    requestId: string;
+    title: string;
+    rows: Array<{ id: string; label: string; detail: string }>;
+  }): Promise<{ optionId?: string }>;
+  dismiss(options: { requestId: string }): Promise<void>;
+}
+
+const nativePicker = registerPlugin<NativePresentationPickerPlugin>('NativePresentationPicker');
+let pickerSequence = 0;
+
+function NativeArticleFormatSelector(props: Props) {
+  const [useWeb, setUseWeb] = useState(false);
+  const latest = useRef(props);
+  latest.current = props;
+  const title = `${props.itemName} · Presentación`;
+  const rows = nativePresentationRows(props);
+  const active = !useWeb && !props.confirming && !props.confirmationMessage && rows.length > 0;
+  const { nativeContext } = props;
+  const rowsKey = JSON.stringify(rows.map(({ format, label, detail }) => ({ id: format.id, label, detail })));
+
+  useLayoutEffect(() => {
+    if (!active) return;
+    let current = true;
+    const requestId = String(++pickerSequence);
+    void nativePicker.show({ requestId, title, rows: JSON.parse(rowsKey) }).then(({ optionId }) => {
+      if (!current) return;
+      if (!optionId) {
+        latest.current.onClose();
+        return;
+      }
+      const currentRows = nativePresentationRows(latest.current);
+      const shown = JSON.parse(rowsKey) as Array<{ id: string; label: string; detail: string }>;
+      const displayed = shown.find(row => row.id === optionId);
+      const selected = currentRows.find(row => row.format.id === optionId);
+      if (!selected || !displayed || selected.label !== displayed.label || selected.detail !== displayed.detail
+          || latest.current.nativeContext !== nativeContext) {
+        setUseWeb(true);
+        return;
+      }
+      latest.current.onSelect(selected.format, selected.price);
+    }).catch(() => {
+      if (current) setUseWeb(true);
+    });
+    return () => {
+      current = false;
+      void nativePicker.dismiss({ requestId }).catch(() => {});
+    };
+  }, [active, nativeContext, rowsKey, title]);
+
+  return active ? <span hidden data-pos-scanner-enabled="false" /> : <WebArticleFormatSelector {...props} />;
+}
+
 export default function ArticleFormatSelector(props: Props) {
+  const useNativePicker = props.deferFocus && Capacitor.getPlatform() === 'android'
+    && Capacitor.isPluginAvailable('NativePresentationPicker');
+  return useNativePicker ? <NativeArticleFormatSelector {...props} /> : <WebArticleFormatSelector {...props} />;
+}
+
+function WebArticleFormatSelector(props: Props) {
   const formats = saleFormats(props.dto,props.variantId);
   const dialog = useRef<HTMLDivElement>(null);
   const defaultButton = useRef<HTMLButtonElement>(null);

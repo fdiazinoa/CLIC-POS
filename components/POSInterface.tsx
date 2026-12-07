@@ -11126,6 +11126,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                   currencySymbol={baseCurrency.symbol}
                   deferFocus={deferFocus}
                   localPanel={deferFocus}
+                  nativeContext={`${product.id}:${product.inventoryPresentationMaster.masterRevision}:${activeTariffId}`}
                   confirming={confirmingPresentation}
                   confirmationMessage={presentationConfirmationMessage}
                   onClose={clearPresentationSelection}

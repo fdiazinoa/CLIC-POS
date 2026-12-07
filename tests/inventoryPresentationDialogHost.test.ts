@@ -44,3 +44,20 @@ test('the touch picker blocks the viewport while painting only its panel', async
   assert.match(local, /role="dialog" aria-modal="true"/);
   assert.match(local, /\[contain:paint\]/);
 });
+
+test('native rows use the sale order and describe the same price and base units as the web picker', async () => {
+  const { nativePresentationRows } = await import('../components/ArticleFormatSelector');
+  type RowProps = Parameters<typeof nativePresentationRows>[0];
+  const unit = { id: 'unit', name: 'Unidad', abbreviation: 'UND', factor: 1, variantId: null,
+    active: true, allow_sale: true, default_sale: false, sort_order: 0, prices: [{ tariffId: 'general', price: 100 }] };
+  const pack = { ...unit, id: 'pack', name: 'Pack', abbreviation: 'PACK', factor: 12,
+    default_sale: true, prices: [{ tariffId: 'general', price: 250 }] };
+  const rows = nativePresentationRows({
+    dto: { formats: [unit, pack, { ...unit, id: 'disabled', allow_sale: false }] } as RowProps['dto'],
+    variantId: null, tariffId: 'general', baseTariffPrice: 100, stockBase: 26, currencySymbol: 'RD$',
+  });
+  assert.deepEqual(rows.map(row => row.format.id), ['pack', 'unit']);
+  assert.match(rows[0].label, /Pack \(PACK\)/);
+  assert.match(rows[0].detail, /RD\$250\.00 · 12 unidades base · Disponibles: 2/);
+  assert.match(rows[1].detail, /RD\$100\.00 · 1 unidades base · Disponibles: 26/);
+});
