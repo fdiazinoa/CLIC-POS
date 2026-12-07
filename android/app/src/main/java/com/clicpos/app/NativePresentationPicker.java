@@ -2,6 +2,7 @@ package com.clicpos.app;
 
 import android.content.Context;
 import android.content.res.ColorStateList;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
@@ -85,10 +86,10 @@ public class NativePresentationPicker extends Plugin {
                     overlay.setVisibility(View.INVISIBLE);
                     attach(root, overlay);
                     prepared = new Prepared(content, overlay, root.getWidth());
-                    // The x86 checkout needed only the prepared layout. Building a layer
-                    // there added work to the same renderer that supplies the sales WebView.
-                    if (Build.SUPPORTED_ABIS.length > 0 && "arm64-v8a".equals(Build.SUPPORTED_ABIS[0])) {
-                        warmPanelLayer(overlay);
+                    if (Build.SUPPORTED_ABIS.length > 0) {
+                        String abi = Build.SUPPORTED_ABIS[0];
+                        if ("arm64-v8a".equals(abi)) warmPanelLayer(overlay, View.LAYER_TYPE_HARDWARE);
+                        else if ("x86_64".equals(abi) || "x86".equals(abi)) warmPanelLayer(overlay, View.LAYER_TYPE_SOFTWARE);
                     }
                 }
                 call.resolve();
@@ -253,10 +254,10 @@ public class NativePresentationPicker extends Plugin {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
-    private void warmPanelLayer(FrameLayout overlay) {
+    private void warmPanelLayer(FrameLayout overlay, int layerType) {
         View panel = overlay.getChildAt(0);
         if (!panel.isHardwareAccelerated()) return;
-        panel.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        if (layerType == View.LAYER_TYPE_HARDWARE) panel.setLayerType(layerType, null);
         panel.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
             @Override
             public void onLayoutChange(View view, int left, int top, int right, int bottom,
@@ -265,12 +266,32 @@ public class NativePresentationPicker extends Plugin {
                 view.removeOnLayoutChangeListener(this);
                 // Submit the small panel's layer while it is still hidden behind the search.
                 view.post(() -> {
-                    if (view.isAttachedToWindow() && overlay.getVisibility() == View.INVISIBLE) {
+                    if (!view.isAttachedToWindow() || overlay.getVisibility() != View.INVISIBLE) return;
+                    // Limit the software cache to the small, static chooser. A large list
+                    // should keep its normal hardware display lists when it scrolls.
+                    if (layerType == View.LAYER_TYPE_SOFTWARE && (long) view.getWidth() * view.getHeight() > 512 * 512) return;
+                    try {
+                        if (layerType == View.LAYER_TYPE_SOFTWARE) view.setLayerType(layerType, null);
                         view.buildLayer();
+                        if (layerType == View.LAYER_TYPE_SOFTWARE && !uploadSoftwareLayer(view)) {
+                            view.setLayerType(View.LAYER_TYPE_NONE, null);
+                        }
+                    } catch (RuntimeException error) {
+                        // Preparation is optional. Keep the regular draw path available.
+                        view.setLayerType(View.LAYER_TYPE_NONE, null);
                     }
                 });
             }
         });
+    }
+
+    @SuppressWarnings("deprecation")
+    private static boolean uploadSoftwareLayer(View panel) {
+        // The software layer uses this same bitmap when the parent becomes visible.
+        Bitmap cache = panel.getDrawingCache(true);
+        if (cache == null) return false;
+        cache.prepareToDraw();
+        return true;
     }
 
     private void finishOverlay(FrameLayout overlay, String optionId) {
