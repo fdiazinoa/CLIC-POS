@@ -56,6 +56,7 @@ public class MainActivity extends BridgeActivity {
         if (BuildConfig.POS_DIAGNOSTICS) registerPlugin(PosDiagnosticSink.class);
         registerPlugin(ZebraScannerPlugin.class);
         registerPlugin(DeviceCapabilityPlugin.class);
+        registerPlugin(NativePresentationPicker.class);
         if (BuildConfig.POS_FISCAL_LOCAL_SIGNING_QA && "com.clicpos.app.dcptest".equals(getPackageName())) {
             try {
                 registerPlugin(Class.forName("com.clicpos.app.fiscal.FiscalSigningKeyChainQaPlugin")

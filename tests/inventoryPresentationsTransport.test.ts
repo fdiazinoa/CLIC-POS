@@ -10,7 +10,7 @@ import {nativeFixture,id} from './articleFormatsNativeFixture';
 import {buildInventoryPresentationMaster,presentationRevision} from './fixtures/inventoryPresentations/erp/server/services/inventoryPresentations.js';
 import {createInventoryPresentationClient,capturePresentationAuth,PRESENTATIONS_ROOT,type PresentationAuthority,type PresentationContext,type PresentationPage} from '../services/inventoryPresentations/client';
 import {isInventoryPresentationEligible} from '../services/inventoryPresentations/eligibility';
-import {readSalePresentation} from '../services/inventoryPresentations/runtime';
+import {readPreparedSalePresentation, readSalePresentation, readVerifiedSalePresentation} from '../services/inventoryPresentations/runtime';
 import {InventoryPresentationStore} from '../services/inventoryPresentations/store';
 import {inventoryPresentationRevision} from '../services/inventoryPresentations/contract';
 const scope={tenantId:id(1),companyId:id(2),storeId:id(3),terminalId:id(4),deviceId:id(50),warehouseId:id(5),localId:id(51)};
@@ -40,7 +40,7 @@ test('exact producer pages publish once through native shared port; blank filter
   const cache=JSON.stringify(f.db.prepare('SELECT * FROM inventory_presentation_contexts').all());assert.ok(!cache.includes('private-token'));assert.ok(!cache.includes('private-device-token'));
  }finally{f.db.close();}
 });
-test('selecting Agua before the catalogue overlay loads opens Unidad and Pack on each entry', async () => {
+test('selecting preloaded Agua opens Unidad and Pack synchronously after reentry', async () => {
  const f = await fixture();
  try {
   const source = readFileSync(new URL('../components/POSInterface.tsx', import.meta.url), 'utf8');
@@ -70,25 +70,111 @@ test('selecting Agua before the catalogue overlay loads opens Unidad and Pack on
     v3Operational, suppressProductInputUntilMs:0, rejectFormatQuickReturn:()=>false,
     isMobileViewport:false, isWeightedProduct:()=>false, productHasRestaurantConfiguration:()=>false,
     isReturnMode:false, ensureSalesWithOpenZPermission:()=>true, articleFormatsEnabled:false,
-    presentationPreparationRef:{current:{runtime:{client,store:f.store},ready}},
+    presentationPreparationRef:{current:{runtime:{client,store:f.store},ready,previewAllowed:true}},
     uiLifetime:{current:{capture:()=>()=>true}}, addContext:{current:v3Operational},
-    isInventoryPresentationEligible, readSalePresentation,
+    isInventoryPresentationEligible, readPreparedSalePresentation, readSalePresentation,
+    clearPresentationSelection:()=>{selected=undefined;},
     setPresentationSelection:(product:typeof selected)=>{selected=product;},
     addToCart:()=>{unitsAdded++;},
    };
    const select = new Function(...Object.keys(bindings), js + ';return select;')(...Object.values(bindings));
-   const pending = select(agua);
-   await Promise.resolve();
-   assert.equal(selected, undefined);
-   assert.equal(unitsAdded, 0);
-   finishLoading();
-   await pending;
+   const beforePreview = f.fault.queries;
+   const preview = visit === 1 ? await client.previewMasters([id(7), id(8)]) : null;
+   if (visit === 1) {
+    assert.ok(preview);
+    assert.equal(f.fault.queries-beforePreview, 1);
+   }
+   const queriesBefore = f.fault.queries;
+   let preparedTouches = 0;
+   const pending = select(agua, preview, visit === 1 ? () => { preparedTouches++; } : undefined);
+   if (visit === 0) {
+    await Promise.resolve();
+    assert.equal(selected, undefined);
+    assert.equal(unitsAdded, 0);
+    finishLoading();
+    await pending;
+   } else {
+    assert.deepEqual(selected?.inventoryPresentationMaster.formats.map(format => format.name), ['Unidad', 'Pack']);
+    assert.equal(f.fault.queries, queriesBefore);
+    assert.equal(preparedTouches,1);
+    await pending;
+    await select({...agua,id:id(8)},preview,()=>{ preparedTouches++; });
+    assert.equal(preparedTouches,1);
+    assert.equal(unitsAdded,0);
+    finishLoading();
+    await ready;
+   }
    assert.deepEqual(selected?.inventoryPresentationMaster.formats.map(format => format.name), ['Unidad', 'Pack']);
    assert.equal(unitsAdded, 0);
    await select({...agua,id:id(8)});
    assert.equal(unitsAdded, 1);
    client.cancel();
+   assert.equal(readPreparedSalePresentation(preview, id(7)), null);
   }
+ } finally {
+  f.db.close();
+ }
+});
+test('a local preview cannot confirm a stale revision while refresh is pending', async () => {
+ const f = await fixture();
+ try {
+  await f.client.prepare();
+  let release!: () => void;
+  let started!: () => void;
+  const wait = new Promise<void>(resolve => { release=resolve; });
+  const entered = new Promise<void>(resolve => { started=resolve; });
+  const {createPresentationRuntime} = await import('../services/inventoryPresentations/runtime');
+  const runtime = createPresentationRuntime(() => f.data.authority, {
+   sql: f.adapter.inventoryPresentationsSQL(), auth: f.options.auth, sessionId: () => id(600),
+   fetchImpl: async (url, init) => {
+    if (String(url).endsWith('/negotiate')) { started(); await wait; }
+    return f.options.fetchImpl(url, init);
+   },
+  });
+  f.setPages([f.data.page([f.data.master(id(7), 275)])]);
+  const ready = runtime.client.prepare().then(() => true);
+  await entered;
+  const preview = await readSalePresentation(runtime, ready, id(7));
+  assert.equal(preview?.formats[1].prices[0].price, 250);
+  await assert.rejects(runtime.client.cached(), /PREPARATION_PENDING/);
+
+  const source = readFileSync(new URL('../components/POSInterface.tsx', import.meta.url), 'utf8');
+  const ast = ts.createSourceFile('POSInterface.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  let handler: ts.Expression | undefined;
+  function visit(node: ts.Node) {
+   if (ts.isVariableDeclaration(node) && node.name.getText(ast) === 'confirmSalePresentation') handler=node.initializer;
+   ts.forEachChild(node, visit);
+  }
+  visit(ast);
+  assert.ok(handler);
+  const js = ts.transpileModule('const confirm=' + handler.getText(ast), {compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+  let selection = { id:id(7), inventoryPresentationMaster:preview };
+  let added = 0;
+  let warning = '';
+  const boundary = {};
+  const bindings = {
+   presentationPreparationRef:{current:{runtime, ready}}, presentationConfirmation:{current:null},
+   uiLifetime:{current:{capture:()=>()=>true}}, v3Operational:boundary, addContext:{current:boundary},
+   presentationTariff:{current:id(6)}, activeTariffId:id(6), readVerifiedSalePresentation,
+   setConfirmingPresentation:()=>{}, addSelectedPresentation:()=>{added++;},
+   setPresentationSelection:(product:typeof selection)=>{selection=product;},
+   setPresentationConfirmationMessage:(message:string)=>{warning=message;},
+  };
+  const confirm = new Function(...Object.keys(bindings), js + ';return confirm;')(...Object.values(bindings));
+  const pending = confirm(selection, 'pack');
+  await confirm(selection, 'pack');
+  assert.equal(added, 0);
+  release();
+  await pending;
+  assert.equal(added, 0);
+  assert.match(warning, /precios cambiaron/);
+  assert.equal(selection.inventoryPresentationMaster?.formats[1].prices[0].price, 275);
+  await confirm(selection, 'pack');
+  assert.equal(added, 1);
+  const active = await runtime.client.cached();
+  assert.ok(active);
+  await runtime.store.deny(active.bindingKey);
+  assert.equal(await runtime.client.previewMaster(id(7)), null);
  } finally {
   f.db.close();
  }
@@ -258,7 +344,7 @@ test('actual POS startup effect handles a real expired session without synchrono
   await f.client.prepare();const before=f.state(),requests=f.requests.length,retained=JSON.stringify(f.db.prepare('SELECT * FROM inventory_presentation_active').all());live.credentials.syncTokenExpiresAt='2020-01-01';const credentialBytes=JSON.stringify(live.credentials);
   const errors:(string|null)[]=[],reference:{current:unknown}={current:null};let cacheReads=0,ready=0,runtime:ReturnType<typeof createPresentationRuntime>|undefined;
   const authority=()=>{live.auth();return JSON.parse(JSON.stringify(f.data.authority));};
-  assert.doesNotThrow(()=>{cleanup=presentationStartupEffect({v3Operational:{},activeTerminalId:scope.terminalId,presentationConfigRef:{current:{terminals:[{id:scope.terminalId}]}},presentationAuthority:authority,presentationRuntimeRef:reference,presentationPreparationRef:{current:null},setPresentationMasters:()=>{},setPresentationSelection:()=>{},setPresentationError:(e:string|null)=>errors.push(e),setPresentationReadyGeneration:()=>{ready++;},createPresentationRuntime:(readAuthority:()=>PresentationAuthority)=>{
+  assert.doesNotThrow(()=>{cleanup=presentationStartupEffect({v3Operational:{},activeTerminalId:scope.terminalId,presentationConfigRef:{current:{terminals:[{id:scope.terminalId}]}},presentationAuthority:authority,presentationRuntimeRef:reference,presentationPreparationRef:{current:null},clearPresentationSelection:()=>{},setPresentationMasters:()=>{},setPresentationSelection:()=>{},setPresentationError:(e:string|null)=>errors.push(e),setPresentationReadyGeneration:()=>{ready++;},createPresentationRuntime:(readAuthority:()=>PresentationAuthority)=>{
    runtime=createPresentationRuntime(readAuthority,{sql:f.adapter.inventoryPresentationsSQL(),auth:live.auth,fetchImpl:f.options.fetchImpl,sessionId:()=>id(1900)});const active=runtime.store.active.bind(runtime.store);runtime.store.active=async key=>{cacheReads++;return active(key);};return runtime;
   }});});
   await new Promise<void>(resolve=>setImmediate(resolve));assert.match(errors.at(-1)||'',/INVENTORY_PRESENTATION_AUTH_REQUIRED/);assert.equal(reference.current,null);assert.equal(ready,0);assert.equal(cacheReads,0);assert.equal(f.requests.length,requests);assert.equal(JSON.stringify(live.credentials),credentialBytes);assert.equal(JSON.stringify(f.db.prepare('SELECT * FROM inventory_presentation_active').all()),retained);assert.deepEqual(f.state(),before);assert.doesNotThrow(()=>assertPresentationAdmission(f.data.authority));

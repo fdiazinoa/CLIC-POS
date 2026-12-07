@@ -33,8 +33,17 @@ export function createPresentationRuntime(authority:()=>PresentationAuthority,po
 }
 export type PresentationRuntime=ReturnType<typeof createPresentationRuntime>;
 
-export async function readSalePresentation(
- runtime: Pick<PresentationRuntime, 'client' | 'store'>,
+export type SalePresentationPreview=NonNullable<Awaited<ReturnType<PresentationRuntime['client']['previewMasters']>>>;
+
+export function readPreparedSalePresentation(preview:SalePresentationPreview|null,itemId:string){
+ if(!preview)return null;
+ const master=preview.masters[itemId];
+ if(!master?.formats.some(format=>format.active&&format.allowSale&&!format.isBase))return null;
+ try {preview.assertCurrent();return master;}catch{return null;}
+}
+
+export async function readVerifiedSalePresentation(
+ runtime: PresentationRuntime,
  ready: Promise<boolean>,
  itemId: string,
 ) {
@@ -45,6 +54,21 @@ export async function readSalePresentation(
  const current = await runtime.client.cached();
  if (current?.sessionId !== active.sessionId) throw Error('INVENTORY_PRESENTATION_CONTEXT_CHANGED');
  return master?.formats.some(format => format.active && format.allowSale && !format.isBase) ? master : null;
+}
+
+export async function readSalePresentation(
+ runtime: PresentationRuntime,
+ ready: Promise<boolean>,
+ itemId: string,
+) {
+ try {
+  // Preview is read-only. Confirming a format still waits for the strict sale admission.
+  const preview = await runtime.client.previewMaster(itemId);
+  if (preview?.formats.some(format => format.active && format.allowSale && !format.isBase)) return preview;
+ } catch {
+  // A missing, retired or rejected preview cannot authorize a base-unit fallback.
+ }
+ return readVerifiedSalePresentation(runtime, ready, itemId);
 }
 
 /** Capture only retained bytes; selected master revisions remain frozen across later refreshes. */
