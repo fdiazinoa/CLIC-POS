@@ -298,8 +298,9 @@ test('IME-only character continuation on marked quiet receiver emits once with s
 test('POS marks manual inputs and quiet receiver, blocks modal capture and preserves return quantity', () => {
     const pos = readFileSync(new URL('../components/POSInterface.tsx', import.meta.url), 'utf8');
     assert.equal(pos.match(/data-barcode-scanner-target="true"/g)?.length, 3);
+    assert.match(pos, /handleCentralBarcodeScan[\s\S]{0,350}presentationPicker\.getSnapshot\(\)/);
     assert.match(pos, /data-pos-scanner-enabled=\{!isAnyModalOpen/);
-    assert.match(pos, /attachSalesScannerFocus\(window, \(\) => salesScannerReceiverRef\.current\)/);
+    assert.match(pos, /attachSalesScannerFocus\(window, \(\) => presentationPicker\.getSnapshot\(\) \? null : salesScannerReceiverRef\.current\)/);
     const process = pos.slice(pos.indexOf('const performBarcode ='), pos.indexOf('const processBarcode ='));
     const wrapper = pos.slice(pos.indexOf('const processBarcode ='), pos.indexOf('const isAnyModalOpen'));
     assert.match(wrapper, /performBarcode\(\.\.\.args\)/);

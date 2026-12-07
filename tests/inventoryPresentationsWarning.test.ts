@@ -10,12 +10,14 @@ const source=readFileSync(new URL('../components/POSInterface.tsx',import.meta.u
 const ast=ts.createSourceFile('POSInterface.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
 const warnings:ts.Expression[]=[],effects:ts.Expression[]=[];
 function visit(node:ts.Node){
- if(ts.isJsxExpression(node)&&node.expression?.getText(ast).includes('Presentaciones no disponibles.'))warnings.push(node.expression);
+ if(ts.isVariableDeclaration(node)&&node.name.getText(ast)==='renderPresentationWarning'&&node.initializer)warnings.push(node.initializer);
  if(ts.isCallExpression(node)&&node.expression.getText(ast)==='useEffect'&&node.arguments[0]?.getText(ast).includes('runtime.client.prepare()'))effects.push(node.arguments[0]);
  ts.forEachChild(node,visit);
 }
 visit(ast);assert.equal(warnings.length,1);assert.equal(effects.length,1);
-const warningJS=ts.transpileModule('const warning=()=> <>{'+warnings[0].getText(ast)+'}</>;',{fileName:'warning.tsx',compilerOptions:{target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.React}}).outputText;
+assert.match(source,/\{renderPresentationWarning\(hasFormattedPresentationLine\)\}/);
+assert.match(source,/InventoryPresentationDialogHost picker=\{presentationPicker\}[\s\S]*renderPresentationWarning\(!hasFormattedPresentationLine\)/);
+const warningJS=ts.transpileModule('const render='+warnings[0].getText(ast)+';const warning=()=> <>{render(cart.some(line=>line.inventoryPresentation!==undefined)||Boolean(presentationSelection?.inventoryPresentationMaster))}</>;',{fileName:'warning.tsx',compilerOptions:{target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.React}}).outputText;
 const effectJS=ts.transpileModule('const mount='+effects[0].getText(ast),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
 const ordinary={id:'plain',name:'Artículo normal',quantity:1,price:10};
 const formatted={id:'pack',name:'Agua',quantity:1,price:250,inventoryPresentation:{schemaVersion:1,itemId:'pack',variantId:null,format:{schemaVersion:1,id:'pack12',name:'Paquete',abbreviation:'PK',factor:12,barcode:''},commercialQuantity:1,baseQuantity:12,tariffId:'tariff',masterRevision:'a'.repeat(64)}};

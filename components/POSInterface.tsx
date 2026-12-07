@@ -40,6 +40,7 @@ import {reservationInvoiceId,reservationAdvancePayment,validateV3ReservationPric
 import type {V3RecoveredReservation} from '../services/sync/LargeMasterSyncV3ReservationRecovery';
 import {requiresProductStockAvailability} from '../utils/productStockPolicy';
 import ArticleFormatSelector from './ArticleFormatSelector';
+import InventoryPresentationDialogHost, { createInventoryPresentationPicker } from './InventoryPresentationDialogHost';
 import { formatsEnabled, assertFormatsPostingClosed } from '../services/articleFormats/activation';
 import { resolveFormatBarcode, formatPrice, toBaseQuantity } from '../services/articleFormats/domain';
 import { addFormatLine, formatStockDemand, routeQuickFormat, baseCodeFormat, skuForFormatVariant, formatVariantForSku, assertOriginalSaleForFormatReturn } from '../services/articleFormats/cart';
@@ -109,7 +110,7 @@ import { isSessionExpired } from '../utils/session';
 import { FiscalRangeDGII } from '../types';
 import { parseScaleBarcode } from '../utils/barcodeParser';
 import { createPosSearchEnterHandler } from '../utils/posSearchEnter';
-import { attachSalesScannerFocus } from '../utils/globalBarcodeCapture';
+import { attachSalesScannerFocus, focusSalesScannerInput } from '../utils/globalBarcodeCapture';
 import { transactionService } from '../services/transactionService';
 import { resolveTerminalDocumentSeriesId, validateTerminalSeries } from '../utils/seriesValidation';
 import { applyPromotions } from '../utils/promotionEngine';
@@ -1345,16 +1346,26 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    const presentationRuntimeRef=useRef<PresentationRuntime|null>(null);
    const presentationPreparationRef = useRef<{ runtime: PresentationRuntime; ready: Promise<boolean>; previewAllowed: boolean } | null>(null);
    const [presentationMasters,setPresentationMasters]=useState<Record<string,InventoryPresentationMaster>>({});
-   const [presentationSelection,setPresentationSelection]=useState<Product|null>(null);
+   const [presentationPicker] = useState(createInventoryPresentationPicker);
+   const setPresentationSelection = presentationPicker.set;
+   const afterPresentationClose = useRef<(() => void) | null>(null);
    const [confirmingPresentation, setConfirmingPresentation] = useState(false);
    const [presentationConfirmationMessage, setPresentationConfirmationMessage] = useState('');
    const presentationConfirmation = useRef<object | null>(null);
    const clearPresentationSelection = useCallback(() => {
+      if (!presentationPicker.getSnapshot() && !presentationConfirmation.current) return;
       presentationConfirmation.current = null;
       setConfirmingPresentation(false);
       setPresentationConfirmationMessage('');
       setPresentationSelection(null);
-   }, []);
+      const afterClose = afterPresentationClose.current;
+      afterPresentationClose.current = null;
+      afterClose?.();
+      requestAnimationFrame(() => {
+         const receiver = salesScannerReceiverRef.current;
+         if (receiver) focusSalesScannerInput(receiver.ownerDocument, receiver);
+      });
+   }, [presentationPicker, setPresentationSelection]);
    const [presentationError,setPresentationError]=useState<string|null>(null);
    const [presentationRetry,setPresentationRetry]=useState(0);
    const presentationTerminal=config.terminals.find(t=>t.id===activeTerminalId);
@@ -4220,9 +4231,9 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                const master = prepared ?? await readSalePresentation(preparation.runtime, preparation.ready, product.id);
                if (!isCurrent()) return;
                if (master) {
-                  onPreparedTouch?.();
                   clearPresentationSelection();
-                  setPresentationSelection({ ...product, inventoryPresentationMaster: master });
+                  onPreparedTouch?.();
+                  setPresentationSelection({ ...product, inventoryPresentationMaster: master }, Boolean(onPreparedTouch));
                   return;
                }
             } catch (error) {
@@ -4780,7 +4791,6 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
 
    const isAnyModalOpen = !!(
       formatSelection ||
-      presentationSelection ||
       showSafetyGate ||
       showDiscountModal ||
       showParkAliasModal ||
@@ -4810,8 +4820,8 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
 
    useEffect(() => {
       if (isAnyModalOpen) return;
-      return attachSalesScannerFocus(window, () => salesScannerReceiverRef.current);
-   }, [isAnyModalOpen, isRetailMode, isMobile]);
+      return attachSalesScannerFocus(window, () => presentationPicker.getSnapshot() ? null : salesScannerReceiverRef.current);
+   }, [isAnyModalOpen, isRetailMode, isMobile, presentationPicker]);
 
    useEffect(() => {
       if (isAnyModalOpen) return;
@@ -4819,7 +4829,8 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       const handleCentralBarcodeScan = (event: Event) => {
          // The retained sales component still listens behind the table modal;
          // direct native scanner events must not mutate its hidden cart.
-         if (document.querySelector('[data-table-map-persistent-host][aria-modal="true"]')) return;
+         if (presentationPicker.getSnapshot()
+             || document.querySelector('[data-table-map-persistent-host][aria-modal="true"]')) return;
          const barcode = (event as CustomEvent<{ barcode?: string }>).detail?.barcode;
          if (!barcode) return;
          void processBarcode(barcode).catch(error => setErrorToast(describeV3Error(error)));
@@ -4827,7 +4838,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
 
       window.addEventListener('barcodeScanned', handleCentralBarcodeScan as EventListener);
       return () => window.removeEventListener('barcodeScanned', handleCentralBarcodeScan as EventListener);
-   }, [isAnyModalOpen, processBarcode]);
+   }, [isAnyModalOpen, processBarcode, presentationPicker]);
 
    const fiscalCompliance = useMemo(
       () => getEffectiveFiscalComplianceConfig(config, activeTerminalConfig),
@@ -9167,6 +9178,15 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       </label>
    );
 
+   const hasFormattedPresentationLine = cart.some(line => line.inventoryPresentation !== undefined);
+   const renderPresentationWarning = (active: boolean) => presentationError && active && (
+      <div role="status" className="fixed top-16 right-4 z-50 bg-amber-50 border rounded-xl p-3 max-w-sm">
+         <p>Presentaciones no disponibles. {describePresentationError(presentationError)}</p>
+         <button type="button" onClick={() => setPresentationRetry(value => value + 1)}>Reintentar</button>
+         <details><summary>Detalle</summary><code>{presentationError}</code></details>
+      </div>
+   );
+
    return (
       <div
          ref={posRootRef}
@@ -9209,7 +9229,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
          )}
 
          {dispatchAuthorityError&&<div role="status" className="fixed top-16 right-4 z-50 bg-amber-50 border rounded-xl p-3 max-w-sm"><p>La autoridad de despacho está pendiente. Los cobros nuevos permanecen cerrados hasta completar la preparación.</p><button type="button" onClick={()=>setDispatchAuthorityRetry(value=>value+1)}>Reintentar sincronización</button><details><summary>Detalle</summary><code>{dispatchAuthorityError}</code></details></div>}
-         {presentationError&&(cart.some(line=>line.inventoryPresentation!==undefined)||presentationSelection?.inventoryPresentationMaster)&&<div role="status" className="fixed top-16 right-4 z-50 bg-amber-50 border rounded-xl p-3 max-w-sm"><p>Presentaciones no disponibles. {describePresentationError(presentationError)}</p><button type="button" onClick={()=>setPresentationRetry(value=>value+1)}>Reintentar</button><details><summary>Detalle</summary><code>{presentationError}</code></details></div>}
+         {renderPresentationWarning(hasFormattedPresentationLine)}
          {errorToast && (
             <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-[100] animate-in slide-in-from-bottom-5 fade-in duration-300">
                <div className="bg-red-600 text-white px-6 py-4 rounded-2xl shadow-2xl flex items-center gap-3 font-bold border-2 border-red-400">
@@ -10045,7 +10065,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                         </button>
 
                         {/* SEARCH RESULTS DROPDOWN */}
-                        {searchTerm && retailPreviewReady && !presentationSelection && filteredProducts.length > 0 && (
+                        {searchTerm && retailPreviewReady && filteredProducts.length > 0 && (
                            <div className="absolute top-full left-0 right-0 mt-2 bg-white rounded-xl shadow-2xl border border-gray-100 max-h-[60vh] overflow-y-auto z-50">
                               {filteredProducts.slice(0, 60).map((product, idx) => {
                                  const whBlocked = isProductWarehouseBlockedForSale(product);
@@ -10070,7 +10090,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                                           if (!retailPresentationTap.release(event, row)) return;
                                           void handleProductClick(product, preview, () => {
                                              retailPresentationTap.guardFollowupClick(event, row.ownerDocument);
-                                             startTransition(() => setSearchTerm(''));
+                                             afterPresentationClose.current = () => setSearchTerm('');
                                           });
                                        } : undefined}
                                        onClick={() => {
@@ -11091,7 +11111,26 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
             canEditQuantity={cartItemEditCapabilities.canEditQuantity && !editingItem.dispatched}
             canVoidItem={cartItemEditCapabilities.canVoidItem && !editingItem.dispatched}
          />}
-         {presentationSelection?.inventoryPresentationMaster&&<ArticleFormatSelector itemName={presentationSelection.name} dto={presentationSelectorDTO(presentationSelection.inventoryPresentationMaster)} variantId={null} tariffId={activeTariffId} baseTariffPrice={getProductPrice(presentationSelection)} stockBase={getScopedProductStock(presentationSelection)-(committedByProduct[presentationSelection.id]||0)-cart.filter(line=>line.id===presentationSelection.id).reduce((sum,line)=>sum+presentationInventoryQuantity(line),0)} currencySymbol={baseCurrency.symbol} confirming={confirmingPresentation} confirmationMessage={presentationConfirmationMessage} onClose={clearPresentationSelection} onSelect={format=>{void confirmSalePresentation(presentationSelection, format.id);}}/>}
+         <InventoryPresentationDialogHost picker={presentationPicker}>
+            {({ product, deferFocus }) => product.inventoryPresentationMaster && <>
+               {renderPresentationWarning(!hasFormattedPresentationLine)}
+               <ArticleFormatSelector
+                  itemName={product.name}
+                  dto={presentationSelectorDTO(product.inventoryPresentationMaster)}
+                  variantId={null}
+                  tariffId={activeTariffId}
+                  baseTariffPrice={getProductPrice(product)}
+                  stockBase={getScopedProductStock(product) - (committedByProduct[product.id] || 0)
+                     - cart.filter(line => line.id === product.id).reduce((sum, line) => sum + presentationInventoryQuantity(line), 0)}
+                  currencySymbol={baseCurrency.symbol}
+                  deferFocus={deferFocus}
+                  confirming={confirmingPresentation}
+                  confirmationMessage={presentationConfirmationMessage}
+                  onClose={clearPresentationSelection}
+                  onSelect={format => { void confirmSalePresentation(product, format.id); }}
+               />
+            </>}
+         </InventoryPresentationDialogHost>
          {formatSelection?.product.article_formats && <ArticleFormatSelector itemName={formatSelection.product.name} dto={formatSelection.product.article_formats} variantId={formatSelection.variantId} tariffId={activeTariffId} baseTariffPrice={formatSelection.basePrice} stockBase={getScopedProductStock(formatSelection.product) - (committedByProduct[formatSelection.product.id] || 0) - formatStockDemand(cart,formatSelection.product.id)} currencySymbol={baseCurrency.symbol} onClose={() => setFormatSelection(null)} onSelect={(format,price) => { void addSelectedFormat(formatSelection.product,format,price,1,formatSelection.modifiers); }} />}
          {selectedProductForVariants && <ProductVariantSelector product={selectedProductForVariants} productSalesPrice={getProductPrice(selectedProductForVariants)} currencySymbol={baseCurrency.symbol} onClose={() => setSelectedProductForVariants(null)} onConfirm={handleVariantConfirm} />}
          {productForScale && saleScaleContext && <ScaleModal key={JSON.stringify(saleScaleContext)}
