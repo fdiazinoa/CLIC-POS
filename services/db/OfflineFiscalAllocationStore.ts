@@ -5,6 +5,7 @@ import {canonicalDispatchJSON} from './CompanyDispatchEscrowStore';
 import {assertDopFiscalSettlement,configuredFiscalBaseCurrency} from '../fiscal/DopFiscalSettlement';
 import {assertDirectFiscalCharge} from '../fiscal/OfflineFiscalCharge';
 import {assertOfflineFiscalPaymentReceipts} from './OfflineFiscalPaymentAuthority';
+import {sameLocalTenderSnapshot} from '../fiscal/LocalOfflinePaymentEvidence';
 import {allocationRetirementTable,retireOfflineAllocation,sameRetainedManualCash} from './OfflineFiscalAllocationRetirementStore';
 import type {BusinessConfig,FiscalAllocation,FiscalRangeDGII,LocalFiscalBuffer,Transaction} from '../../types';
 import type {FiscalWorkflowCheckoutV2} from '../fiscal/FiscalWorkflowV2Types';
@@ -257,7 +258,7 @@ export async function prepareAllocationCheckout(sql:SQL,local:OfflineFiscalLocal
   if(saved.phase==='COMMITTED'||saved.phase==='ACKNOWLEDGED'&&saved.operationId===operationId)return saved;
   if(saved.phase==='ACKNOWLEDGED'){await sql.run('DELETE FROM pos_fiscal_checkout_current_v2 WHERE scope_key=?',[key],false);}
   else if(saved.cartIdentity===cartIdentity&&saved.operationId===operationId&&saved.allocation){await assertAllocationCheckout(sql,saved,saved.phase==='EFFECT_POSSIBLE',true);return saved;}
-  else if(saved.allocation&&saved.phase==='PREPARED'&&!saved.paymentIds.length){
+  else if(saved.allocation&&saved.phase==='PREPARED'&&!saved.paymentIds.length&&!saved.localTenderDraft){
    if(JSON.parse(saved.cartIdentity).fiscalType==='E34')allocationFail('FISCAL_RETURN_RECOVERY_REQUIRED');
    await retireOfflineAllocation(sql,saved);
    operationId=createUuid();
@@ -351,6 +352,7 @@ export async function consumeAllocationNumber(sql:SQL,checkout:FiscalWorkflowChe
  const sourcePaymentIds=new Set(source.payments.map(p=>p.id)),currentPaymentIds=new Set(checkout.paymentIds),priorPartPaymentIds=new Set<string>();
  const accountId=checkout.fiscalSaleContext?.accountId||source.restaurantOrderId;
  if(accountId){const ticketRows=(await sql.query("SELECT data FROM documents WHERE collection_name='parkedTickets' AND doc_id=?",[accountId])).values||[];const ticket=ticketRows[0]&&(ticketRows[0] as {data?:unknown}).data?JSON.parse(String((ticketRows[0] as {data:unknown}).data)):null;for(const part of ticket?.paymentFraction?.parts||[])if(part.status==='PAID'&&part.receiptId)for(const paymentId of part.paymentIDs||[])priorPartPaymentIds.add(String(paymentId));}
+ if(checkout.localConfirmedPayments&&!sameLocalTenderSnapshot(checkout.localConfirmedPayments,source.payments))allocationFail('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
  if(checkout.manualCashPayment&&!sameRetainedManualCash(checkout.manualCashPayment,source.payments.find(payment=>payment.id===checkout.manualCashPayment!.id)))allocationFail('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
  const paymentSetOk=sourcePaymentIds.size===source.payments.length&&source.payments.every(p=>currentPaymentIds.has(p.id)||priorPartPaymentIds.has(p.id))&&[...new Set([...currentPaymentIds,...priorPartPaymentIds])].every(id=>sourcePaymentIds.has(id));
 
@@ -437,6 +439,7 @@ export async function allocationCommitPreconditions(sql:SQL,checkout:FiscalWorkf
 export async function assertCommittedAllocationReceipt(sql:SQL,checkout:FiscalWorkflowCheckoutV2):Promise<void>{
  if(!checkout.allocation||!['COMMITTED','ACKNOWLEDGED'].includes(checkout.phase))return;
  const source=await document<Transaction>(sql,'transactionHistory',checkout.transactionId);
+ if(checkout.localConfirmedPayments&&(!source||!sameLocalTenderSnapshot(checkout.localConfirmedPayments,source.payments)))allocationFail('PAYMENT_INTENT_RECONCILIATION_REQUIRED');
  const receipts=(await sql.query("SELECT data FROM documents WHERE collection_name='nativeFiscalReservations' AND json_extract(data,'$.transactionId')=?",[checkout.transactionId])).values||[];
  if(receipts.length!==1)allocationFail('OFFLINE_FISCAL_COMMITTED_RECEIPT_REQUIRED');const receipt=JSON.parse(receipts[0].data);
  if(receipt.ncf!==checkout.allocation.ncf||receipt.allocationId!==checkout.allocation.allocationId||receipt.fiscalRangeId!==checkout.allocation.fiscalRangeId||source.fiscalWorkflowCheckoutId!==checkout.checkoutId||source.ncf!==receipt.ncf||source.fiscalAllocationAuthorizationId!==checkout.allocation.authorizationId||JSON.stringify(source.fiscalIssuance)!==JSON.stringify(checkout.allocationIssuance)||JSON.stringify(checkout.committedNumbering)!==JSON.stringify({displayId:source.displayId,globalSequence:source.globalSequence,seriesNumber:source.seriesNumber}))allocationFail('OFFLINE_FISCAL_COMMITTED_RECEIPT_REQUIRED');
