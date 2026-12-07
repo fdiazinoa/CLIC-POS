@@ -5348,6 +5348,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    submitProductTextSearchRef.current = submitProductTextSearch;
 
    const handleRetailSearchSubmit = useCallback(async (rawTerm?: string) => {
+      if (presentationPicker.getSnapshot()) return;
       try {
       const trimmed = (rawTerm ?? searchTerm ?? '').trim();
       if (!trimmed) {
@@ -5372,7 +5373,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
 
       retailSearchInputRef.current?.focus();
       } catch (error: any) { setErrorToast(describeV3Error(error)); }
-   }, [searchTerm, resolveSubmittedCode, submitProductTextSearch, v3Operational, announceSaleScan]);
+   }, [searchTerm, resolveSubmittedCode, submitProductTextSearch, v3Operational, announceSaleScan, presentationPicker]);
 
    const categoryOptions = useMemo(() => {
       const allowedCategoryOptions = Array.from(effectiveAllowedCategorySet)
