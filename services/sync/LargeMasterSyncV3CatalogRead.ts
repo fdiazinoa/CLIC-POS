@@ -26,9 +26,10 @@ const configured = (context: V3CatalogContext, identity: LargeMasterSyncV3BoundI
   if (!terminal || terminal.config.currentDeviceId !== identity.deviceId
     || (terminal.config.erpTerminalId || terminal.id) !== identity.terminalId
     || !tariffId || !warehouseId || !warehouse) throw new LargeMasterSyncV3Error('SYNC_V3_CATALOG_CONTEXT_REQUIRED');
-  return { terminal, tariffId, warehouseId, key: JSON.stringify([terminal.id, terminal.config.erpTerminalId,
+  const tariffIds = [...new Set([tariffId, ...(terminal.config.pricing?.allowedTariffIds || [])])].sort();
+  return { terminal, tariffId, tariffIds, warehouseId, key: JSON.stringify([terminal.id, terminal.config.erpTerminalId,
     terminal.config.currentDeviceId, terminal.config.erpBinding?.tenantId, terminal.config.erpBinding?.companyId,
-    terminal.config.erpBinding?.storeId, terminal.config.inventoryScope, tariffId, warehouse]) };
+    terminal.config.erpBinding?.storeId, terminal.config.inventoryScope, tariffId, tariffIds, warehouse]) };
 };
 
 /** Cached reads only: never connect, prepare, refresh, activate, set owner or contact ERP. */
@@ -78,9 +79,12 @@ export class LargeMasterSyncV3CatalogRead {
       || configured(this.getContext(), after).key !== this.scope.key) throw new LargeMasterSyncV3Error('SYNC_V3_CATALOG_CONTEXT_CHANGED');
   }
 
-  async page(request: Pick<V3CatalogPageRequest, 'query' | 'category' | 'afterId' | 'limit' | 'departmentId' | 'sectionId' | 'familyId' | 'brandId' | 'categoryId' | 'posCategoryId'>) {
+  async page(request: Pick<V3CatalogPageRequest, 'query' | 'category' | 'afterId' | 'limit' | 'departmentId' | 'sectionId' | 'familyId' | 'brandId' | 'categoryId' | 'posCategoryId'>, tariffFilter?: string) {
     await this.assertCurrent();
-    const result = await this.runtime.readAdministrativeCatalogPage({ ...request, ...this.scope,
+    const tariffId = tariffFilter || this.scope.tariffId;
+    if (!this.scope.tariffIds.includes(tariffId)) throw new LargeMasterSyncV3Error('SYNC_V3_TARIFF_UNAVAILABLE');
+    const result = await this.runtime.readAdministrativeCatalogPage({ ...request, tariffId,
+      warehouseId: this.scope.warehouseId, onlyPriced: Boolean(tariffFilter),
       inventoryVersion: this.inventory.version, inventoryCursor: this.inventory.cursor });
     const displayScope = v3ErpStockDisplayScope(this.scope.terminal, this.identity.tenantId, this.binding, this.runtime.version);
     const erpRows = new Map(result.rows.map(row => [row.id, v3ErpStockDisplay.read(displayScope, row.id)]));

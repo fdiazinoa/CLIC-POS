@@ -9004,22 +9004,22 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       </div>
    );
 
+   const retailTariffName = activeTariff?.name || 'General';
    const retailTicketTariff = isRetailMode && !isCompactHandheld && (
-      <label className="inline-flex h-12 w-32 min-w-0 max-w-full items-center gap-2 rounded-2xl border border-purple-100 bg-purple-50 px-2 text-purple-900 sm:w-40" title={`Tarifa: ${activeTariff?.name || 'General'}`}>
-         <Tag size={18} className="shrink-0 text-purple-700" aria-hidden="true" />
+      <label className="relative flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-purple-100 bg-purple-50 text-purple-700 focus-within:ring-2 focus-within:ring-purple-500" title={`Tarifa: ${retailTariffName}`}>
          <select
             aria-label="Tarifa activa"
-            title={activeTariff?.name || 'General'}
             value={activeTariffId}
             disabled={!canChangeTariff || allowedTariffs.length === 0}
             onChange={event => changeActiveTariff(event.target.value)}
-            className="h-full w-0 min-w-0 flex-1 truncate rounded-lg bg-transparent text-xs font-bold text-purple-900 focus-visible:outline-purple-600 disabled:opacity-75"
+            className="peer absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
          >
             {!allowedTariffs.some(tariff => tariff.id === activeTariffId) && (
-               <option value={activeTariffId} disabled>{activeTariff?.name || 'General'}</option>
+               <option value={activeTariffId} disabled>{retailTariffName}</option>
             )}
             {allowedTariffs.map(tariff => <option key={tariff.id} value={tariff.id}>{tariff.name}</option>)}
          </select>
+         <Tag size={18} className="pointer-events-none peer-disabled:opacity-40" aria-hidden="true" />
       </label>
    );
 
@@ -10527,6 +10527,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                            />
                         </div>
                         <SupermarketTicketSummary
+                           tariffName={retailTariffName}
                            quantityDecimals={quantityPresentation.salesDecimals}
                            symbol={baseCurrency.symbol}
                            subtotal={cartSubtotal}
@@ -10839,6 +10840,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                      </div>
                   </div>
                   )}
+                  {isRetailMode && !isCompactHandheld && <p className="mb-2 text-right text-xs font-bold text-purple-800" role="status">Tarifa: {retailTariffName}</p>}
                   <div className={`flex items-center gap-4 ${isRetailMode ? 'supermarket-mobile-checkout' : ''}`}>
                      <TicketTotalStatusRow className="flex-1 min-w-0" status={isRetailMode ? <SyncStatusBadge online={navigator.onLine} state={syncState} /> : undefined}>
                         <div className="min-w-0">

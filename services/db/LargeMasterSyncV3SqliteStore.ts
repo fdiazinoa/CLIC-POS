@@ -1044,6 +1044,10 @@ export class LargeMasterSyncV3SqliteStore implements LargeMasterSyncV3Store {
         OR a.article_id IN (SELECT c.article_id FROM master_v3_barcodes c
           WHERE c.sync_version = ? AND instr(lower(c.barcode), ?) > 0))`;
     const bindings = [runtime.syncVersion, none, query, query, query, runtime.syncVersion, query];
+    if (request.onlyPriced) {
+      predicate += ' AND a.article_id IN (SELECT article_id FROM master_v3_prices WHERE sync_version = ? AND tariff_id = ? AND price IS NOT NULL)';
+      bindings.push(runtime.syncVersion, request.tariffId);
+    }
     const classificationColumns = {
       departmentId: "json_extract(CASE WHEN json_valid(a.record_json) THEN a.record_json ELSE '{}' END, '$.departmentId')",
       sectionId: "json_extract(CASE WHEN json_valid(a.record_json) THEN a.record_json ELSE '{}' END, '$.sectionId')",

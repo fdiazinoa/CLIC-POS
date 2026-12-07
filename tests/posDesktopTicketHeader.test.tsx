@@ -14,7 +14,7 @@ const source=readFileSync(new URL('../components/POSInterface.tsx',import.meta.u
 const ast=ts.createSourceFile('POSInterface.tsx',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.TSX);
 function element(marker:string){let found:ts.JsxElement|undefined;function visit(node:ts.Node){if(ts.isJsxElement(node)&&node.openingElement.attributes.properties.some(p=>ts.isJsxAttribute(p)&&p.initializer?.getText(ast).includes(marker)))found=node;ts.forEachChild(node,visit);}visit(ast);assert.ok(found,marker);return found.getText(ast);}
 const toolbar=element('desktop-ticket-toolbar'),leftIdentity=element('pos-catalog-identity');
-const tariff=source.slice(source.indexOf('   const retailTicketTariff ='),source.indexOf('   return (\n      <div\n         ref={posRootRef}'));
+const tariff=source.slice(source.indexOf('   const retailTariffName ='),source.indexOf('   return (\n      <div\n         ref={posRootRef}'));
 const footer=source.slice(source.indexOf('   const renderDesktopTicketFooterActions ='),source.indexOf('   return (\n      <div\n         ref={posRootRef}'));
 const user={id:'u',name:'Jonas Nombre Largo',photo:'https://example.invalid/cashier.jpg'};
 function context(patch:Record<string,unknown>={}){return {React,Layers,ShoppingBag,Trash2,Search,X,ScanBarcode,UserPlus,ChevronRight,Tag,OrderServiceTypeButton,TicketStatusControls,FiscalStatusBadge,

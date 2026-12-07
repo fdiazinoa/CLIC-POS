@@ -57,6 +57,29 @@ function fixture(size = 260) {
 }
 
 // Counts include inventory snapshot + anchor reads and both owner/context fences in the current baseline.
+test('tariff filter uses the selected prices, includes zero and respects scope and pagination', async () => {
+  const f = fixture();
+  try {
+    const pricing = f.context.config.terminals[0].config.pricing!;
+    pricing.allowedTariffIds = ['T', 'OTHER'];
+    const reader = await LargeMasterSyncV3CatalogRead.open(() => f.context, f.deps);
+    const general = await reader.page({ limit: 1 }, 'T');
+    assert.equal(general.total, 260);
+    assert.equal(general.filteredTotal, 1);
+    assert.equal(general.nextCursor, null);
+    assert.deepEqual(general.rows.map(({ id, price, balance }) => [id, price, balance]), [['P000000', 0, 2]]);
+    const other = await reader.page({ query: 'REF1' }, 'OTHER');
+    assert.equal(other.filteredTotal, 1);
+    assert.deepEqual(other.rows.map(({ id, price }) => [id, price]), [['P000001', 999]]);
+    assert.equal((await reader.page({ afterId: 'P000001' }, 'OTHER')).rows.length, 0);
+    await assert.rejects(reader.page({}, 'FOREIGN'), { code: 'SYNC_V3_TARIFF_UNAVAILABLE' });
+    assert.equal((await reader.page({})).filteredTotal, 260);
+    pricing.allowedTariffIds = ['T'];
+    await assert.rejects(reader.page({}, 'OTHER'), { code: 'SYNC_V3_CATALOG_CONTEXT_CHANGED' });
+    assert.equal(f.writes(), 0);
+  } finally { f.sql.close(); }
+});
+
 test('real SQLite keyset pages all 260 including inactive/unpriced/advanced; bridge never returns 101',async()=>{
   const f=fixture();try {let afterId:string|null=null;const ids:string[]=[];
     do {const start=f.queries.length;const page=await f.store.readAdministrativeCatalogPage(version,{...f.request,afterId,limit:100});

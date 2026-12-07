@@ -229,6 +229,7 @@ export default function LargeMasterSyncV3CatalogManager(props: {
   const latest = useRef(props); latest.current = props;
   const [view] = useState(createV3CatalogView);
   const state = useSyncExternalStore(view.subscribe, view.getSnapshot, view.getSnapshot);
+  const [tariffFilter, setTariffFilter] = useState('');
   const [query, setQuery] = useState(''); const [category, setCategory] = useState<'ALL' | 'NONE'>('ALL');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   type ClassificationKey = 'departmentId' | 'sectionId' | 'familyId' | 'brandId' | 'posCategoryId';
@@ -237,9 +238,16 @@ export default function LargeMasterSyncV3CatalogManager(props: {
   const classifications = classificationFields.map(field => ({ ...field, rows: props.config[field.master] }));
   const [cursors, setCursors] = useState<Array<string | null>>([null]);
   const terminal = props.config.terminals.find(row => row.id === props.terminalId);
+  const defaultTariffId = terminal?.config.pricing?.defaultTariffId;
+  const allowedTariffIds = [...new Set([defaultTariffId, ...(terminal?.config.pricing?.allowedTariffIds || [])])].sort();
+  const tariffs = (props.config.tariffs || []).filter(row => row.active !== false && allowedTariffIds.includes(row.id));
+  const selectedTariff = tariffs.find(row => row.id === tariffFilter);
+  const tariff = selectedTariff || tariffs.find(row => row.id === defaultTariffId);
+  const currencySymbol = props.config.currencies?.find(currency => currency.code === tariff?.currency)?.symbol
+    || tariff?.currency || props.config.currencySymbol;
   const contextKey = JSON.stringify([props.terminalId, terminal?.config.currentDeviceId, terminal?.config.erpTerminalId,
     terminal?.config.erpBinding?.tenantId, terminal?.config.erpBinding?.companyId, terminal?.config.erpBinding?.storeId,
-    terminal?.config.pricing?.defaultTariffId, terminal?.config.inventoryScope, props.warehouses]);
+    defaultTariffId, allowedTariffIds, tariffs.map(row => row.id).sort(), terminal?.config.inventoryScope, props.warehouses]);
   const [catalogRevision, setCatalogRevision] = useState(0);
   useEffect(() => {
     const refresh = () => {
@@ -254,7 +262,7 @@ export default function LargeMasterSyncV3CatalogManager(props: {
   const reader = useRef<Promise<LargeMasterSyncV3CatalogRead>>();
   useEffect(() => {
     view.cancel(); reader.current = undefined;
-    setFilters(previous => Object.keys(previous).length === 0 ? previous : {}); setCategory('ALL');
+    setFilters(previous => Object.keys(previous).length === 0 ? previous : {}); setCategory('ALL'); setTariffFilter('');
     setCursors(previous => previous.length === 1 && previous[0] === null ? previous : [null]);
     oldContext.current = contextKey;
     return () => { view.cancel(); };
@@ -270,10 +278,10 @@ export default function LargeMasterSyncV3CatalogManager(props: {
         if (!reader.current) reader.current = LargeMasterSyncV3CatalogRead.open(() => ({ config: latest.current.config,
           terminalId: latest.current.terminalId || '', warehouses: latest.current.warehouses }));
         const current = await reader.current;
-        return current.page({ query: debouncedQuery, category, ...filters, afterId: (cursors[cursors.length - 1] ?? null), limit: 25 });
+        return current.page({ query: debouncedQuery, category, ...filters, afterId: (cursors[cursors.length - 1] ?? null), limit: 25 }, selectedTariff?.id);
     });
     return () => { view.cancel(); };
-  }, [query, debouncedQuery, category, filters, cursors, contextKey, catalogRevision, view]);
+  }, [query, debouncedQuery, category, filters, cursors, contextKey, catalogRevision, selectedTariff?.id, view]);
   // A changed context must not paint the old page while effects reset its cursor/reader.
   const visible = oldContext.current === contextKey ? state : { status: 'loading' as const };
   // F-2: never surface a raw terminal UUID in the header.
@@ -291,12 +299,10 @@ export default function LargeMasterSyncV3CatalogManager(props: {
     if (rawId && !looksLikeUuid(rawId)) return rawId;
     return '';
   })();
-  const defaultTariffId = terminal?.config.pricing?.defaultTariffId;
-  const tariff = (props.config.tariffs || []).find(row => row.id === defaultTariffId);
   const defaultWarehouseId = terminal?.config.inventoryScope?.defaultSalesWarehouseId;
   const warehouse = (props.warehouses || []).find(row => row.id === defaultWarehouseId)
     || (props.warehouses || []).find(row => row.isMain) || (props.warehouses || [])[0];
-  const activeFilterCount = classifications.filter(({ key }) => Boolean(filters[key])).length + (category === 'ALL' ? 0 : 1);
+  const activeFilterCount = classifications.filter(({ key }) => Boolean(filters[key])).length + Number(category !== 'ALL') + Number(Boolean(selectedTariff));
   const classificationSelect = (key: ClassificationKey, ariaLabel: string, className: string) => {
     const field = classificationFields.find(item => item.key === key)!;
     const rows = classifications.find(item => item.key === key)?.rows || [];
@@ -352,6 +358,15 @@ export default function LargeMasterSyncV3CatalogManager(props: {
           <option value="ALL">Categoría ERP: Todas</option><option value="NONE">Categoría ERP sin asignar</option>
         </select>
       </label>
+      <label className="flex flex-col">
+        <span className="sr-only">Tarifa</span>
+        <select aria-label="Filtrar por tarifa" value={selectedTariff?.id || ''} onChange={event => {
+          view.cancel(); setTariffFilter(event.target.value); setCursors([null]);
+        }} className="h-9 min-w-[150px] rounded-[10px] border border-[#e6ebf3] bg-white px-2.5 text-[10px] font-extrabold text-slate-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5b21f0]">
+          <option value="">Tarifa: Todas</option>
+          {tariffs.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+        </select>
+      </label>
       {classificationSelect('departmentId', 'Departamento', 'flex flex-col')}
       {classificationSelect('posCategoryId', 'Categoría POS', 'flex flex-col')}
       <button type="button" aria-expanded={filtersOpen} aria-controls="v3-catalog-filters" onClick={() => setFiltersOpen(open => !open)}
@@ -370,13 +385,19 @@ export default function LargeMasterSyncV3CatalogManager(props: {
           }} className="rounded-full px-0.5 text-[11px] font-black text-[#8b5cf6] hover:text-[#5b21f0]">×</button>
         </span>;
       })}
+      {selectedTariff && <span className="inline-flex items-center gap-1 rounded-full border border-[#ddd0ff] bg-[#fbf8ff] px-2.5 py-1 text-[10px] font-extrabold text-[#6d28d9]">
+        Tarifa: {selectedTariff.name}
+        <button type="button" aria-label="Quitar filtro Tarifa" onClick={() => {
+          view.cancel(); setTariffFilter(''); setCursors([null]);
+        }} className="rounded-full px-0.5 text-[11px] font-black text-[#8b5cf6] hover:text-[#5b21f0]">×</button>
+      </span>}
       {category !== 'ALL' && <span className="inline-flex items-center gap-1 rounded-full border border-[#ddd0ff] bg-[#fbf8ff] px-2.5 py-1 text-[10px] font-extrabold text-[#6d28d9]">
         Categoría ERP: Sin asignar
         <button type="button" aria-label="Quitar filtro Categoría ERP" onClick={() => { view.cancel(); setCategory('ALL'); setCursors([null]); }}
           className="rounded-full px-0.5 text-[11px] font-black text-[#8b5cf6] hover:text-[#5b21f0]">×</button>
       </span>}
       <button type="button" onClick={() => {
-        view.cancel(); setFilters({}); setCategory('ALL'); setQuery(''); setCursors([null]);
+        view.cancel(); setFilters({}); setCategory('ALL'); setTariffFilter(''); setQuery(''); setCursors([null]);
       }} className="rounded-full border border-[#e6ebf3] bg-white px-2.5 py-1 text-[10px] font-black text-slate-600 hover:bg-slate-50">Limpiar filtros</button>
     </div>}
     {filtersOpen && <div id="v3-catalog-filters" className="flex flex-wrap items-end gap-3 border-b border-[#f1f4f9] bg-[#fcfdff] px-5 py-3 lg:px-6">
@@ -384,11 +405,11 @@ export default function LargeMasterSyncV3CatalogManager(props: {
       {classificationSelect('familyId', 'Familia', 'flex flex-col gap-1 text-[9px] font-black uppercase tracking-[0.08em] text-slate-400')}
       {classificationSelect('brandId', 'Marca', 'flex flex-col gap-1 text-[9px] font-black uppercase tracking-[0.08em] text-slate-400')}
       <button type="button" onClick={() => {
-        view.cancel(); setFilters({}); setCategory('ALL'); setQuery(''); setCursors([null]);
+        view.cancel(); setFilters({}); setCategory('ALL'); setTariffFilter(''); setQuery(''); setCursors([null]);
       }} className="h-9 rounded-[10px] border border-[#e6ebf3] bg-white px-3 text-[10px] font-black text-slate-600 hover:bg-slate-50">Limpiar filtros</button>
     </div>}
     <V3CatalogPageView state={visible} config={props.config}
-      pricing={{ tariffName: tariff?.name, currency: tariff?.currency, currencySymbol: props.config.currencySymbol, warehouseName: warehouse?.name }} />
+      pricing={{ tariffName: tariff?.name, currency: tariff?.currency, currencySymbol, warehouseName: warehouse?.name }} />
     <footer className="flex items-center justify-between gap-3 border-t border-[#e8edf5] bg-white px-4 py-2">
       <p className="text-[10px] font-bold text-slate-400">
         {visible.status === 'ready' && visible.page

@@ -18,7 +18,7 @@ test('executable readonly component resets cursor/search/context, ignores late c
   };
   let opens=0;const requests:any[]=[];let lateResolve:any;let hold=false;
   const page={total:300,filteredTotal:300,rows:[],nextCursor:'P000025'};
-  const read={open:async()=>{opens++;return {page:async(request:any)=>{requests.push(request);
+  const read={open:async()=>{opens++;return {page:async(request:any,tariffFilter?:string)=>{requests.push({...request,tariffFilter});
     if(hold){hold=false;return new Promise(resolve=>{lateResolve=resolve;});}return page;}};}};
   const built=await build({entryPoints:['components/LargeMasterSyncV3CatalogManager.tsx'],bundle:true,write:false,
     platform:'node',format:'cjs',jsx:'transform',tsconfigRaw:{compilerOptions:{jsx:'react'}},plugins:[{name:'component-fixture',setup(builder){
@@ -34,15 +34,16 @@ test('executable readonly component resets cursor/search/context, ignores late c
   const module={exports:{} as any};new Function('module','exports',built.outputFiles[0].text)(module,module.exports);
   const exported=module.exports;
   let props:any={terminalId:'local',config:{terminals:[{id:'local',config:{currentDeviceId:'device',erpTerminalId:'erp',
-    pricing:{defaultTariffId:'T'},inventoryScope:{defaultSalesWarehouseId:'W'}}}]},warehouses:[{id:'W'}],onClose:()=>{},
+    pricing:{defaultTariffId:'T',allowedTariffIds:['T','OTHER']},inventoryScope:{defaultSalesWarehouseId:'W'}}}],
+    tariffs:[{id:'T',name:'General'},{id:'OTHER',name:'Mayorista'},{id:'FOREIGN',name:'Otra caja'}]},warehouses:[{id:'W'}],onClose:()=>{},
     onUpdateProducts:()=>{throw Error('mutation callback must never be consumed');}};
   let tree:any;
   const render=()=>{for(let count=0;count<10;count++){dirty=false;index=0;tree=exported.default(props);
     while(effects.length)effects.shift()!();if(!dirty)return;}throw Error('render loop');};
   const settle=async()=>{for(let i=0;i<8;i++)await Promise.resolve();render();};
   const find=(predicate:(node:any)=>boolean,node=tree):any=>{if(!node||typeof node!=='object')return;
-    if(Array.isArray(node)){for(const child of node){const match=find(predicate,child);if(match)return match;}return;}
-    return predicate(node)?node:find(predicate,node.props?.children);};
+    if(Array.isArray(node)){for(const child of node){const match=find(predicate,child ?? null);if(match)return match;}return;}
+    return predicate(node)?node:find(predicate,node.props?.children ?? null);};
   const button=(text:string)=>find(node=>node.type==='button'&&node.props.children.includes(text));
   try {
     render();await settle();assert.equal(opens,1);assert.equal(requests.length,1);assert.equal(requests[0].afterId,null);
@@ -55,6 +56,16 @@ test('executable readonly component resets cursor/search/context, ignores late c
     assert.equal(requests.at(-1).afterId,null);assert.equal(requests.at(-1).category,'NONE');
     find(node=>node.type==='select'&&node.props['aria-label']==='Departamento').props.onChange({target:{value:'department-selected'}});render();await settle();
     assert.equal(requests.at(-1).departmentId,'department-selected');
+    button('Siguiente').props.onClick();render();await settle();
+    const tariffSelect=find(node=>node.type==='select'&&node.props['aria-label']==='Filtrar por tarifa');
+    assert.equal(find(node=>node.type==='option'&&node.props.value==='FOREIGN'),undefined);
+    tariffSelect.props.onChange({target:{value:'OTHER'}});render();await settle();
+    assert.equal(requests.at(-1).tariffFilter,'OTHER');
+    assert.equal(requests.at(-1).departmentId,'department-selected');
+    assert.equal(requests.at(-1).afterId,null);
+    assert.equal(props.config.terminals[0].config.pricing.defaultTariffId,'T');
+    find(node=>node.props?.['aria-label']==='Quitar filtro Tarifa').props.onClick();render();await settle();
+    assert.equal(requests.at(-1).tariffFilter,undefined);
     hold=true;button('Siguiente').props.onClick();render();await settle();assert.ok(lateResolve);
     props={...props,terminalId:'new-terminal',config:{terminals:[]}};render();await settle();
     assert.equal(opens,2);assert.equal(requests.at(-1).afterId,null);
@@ -89,7 +100,7 @@ test('actual Settings route preserves OFF/nonERP V2 and permission-gates readonl
     currentUser:{role:'role'},products:[],warehouses:[],users:[],onUpdateProducts:()=>writes++,onClose:()=>{}};
   const find=(predicate:(node:any)=>boolean,node:any):any=>{if(!node||typeof node!=='object')return;
     if(Array.isArray(node)){for(const child of node){const value=find(predicate,child);if(value)return value;}return;}
-    return predicate(node)?node:find(predicate,node.props?.children);};
+    return predicate(node)?node:find(predicate,node.props?.children ?? null);};
   const route=()=>find(node=>node.type?.lazy?.includes('CatalogManager'),module.exports.default(props));
   try {
     const v3=route();assert.ok(v3.type.lazy.includes('LargeMasterSyncV3CatalogManager'));
