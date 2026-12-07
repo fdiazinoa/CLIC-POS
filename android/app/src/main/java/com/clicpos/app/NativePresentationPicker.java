@@ -32,9 +32,16 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 
 import org.json.JSONObject;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /** Native panel for choosing a presentation already prepared by Ventas. */
 @CapacitorPlugin(name = "NativePresentationPicker")
 public class NativePresentationPicker extends Plugin {
+    private record Row(String id, String label, String detail) {}
+    private record Content(String title, List<Row> rows) {}
+    private record Prepared(Content content, FrameLayout overlay, int rootWidth) {}
+
     private static final class Session {
         final String requestId;
         final PluginCall call;
@@ -54,39 +61,74 @@ public class NativePresentationPicker extends Plugin {
     private final Handler main = new Handler(Looper.getMainLooper());
     // The overlay and its session belong to the activity's main thread.
     private Session active;
+    private Prepared prepared;
     private boolean stopped;
+
+    @PluginMethod
+    public void prepare(PluginCall call) {
+        Content content = readContent(call);
+        if (content == null) {
+            call.reject("Invalid presentation picker");
+            return;
+        }
+        main.post(() -> {
+            AppCompatActivity activity = getActivity();
+            if (!available(activity) || active != null) {
+                call.resolve();
+                return;
+            }
+            try {
+                FrameLayout root = activity.findViewById(android.R.id.content);
+                if (prepared == null || !matches(prepared, content, root)) {
+                    clearPrepared();
+                    FrameLayout overlay = buildOverlay(activity, root, content);
+                    overlay.setVisibility(View.INVISIBLE);
+                    attach(root, overlay);
+                    prepared = new Prepared(content, overlay, root.getWidth());
+                }
+                call.resolve();
+            } catch (RuntimeException error) {
+                clearPrepared();
+                call.reject("Could not prepare presentation picker", error);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void discardPrepared(PluginCall call) {
+        main.post(() -> {
+            clearPrepared();
+            call.resolve();
+        });
+    }
 
     @PluginMethod
     public void show(PluginCall call) {
         String requestId = call.getString("requestId");
-        String title = call.getString("title");
-        JSArray rows = call.getArray("rows");
-        if (blank(requestId) || blank(title) || rows == null || rows.length() == 0) {
+        Content content = readContent(call);
+        if (blank(requestId) || content == null) {
             call.reject("Invalid presentation picker");
             return;
         }
+        main.post(() -> open(requestId, content, call));
+    }
 
-        String[] optionIds = new String[rows.length()];
-        CharSequence[] labels = new CharSequence[rows.length()];
+    private static Content readContent(PluginCall call) {
+        String title = call.getString("title");
+        JSArray rows = call.getArray("rows");
+        if (blank(title) || rows == null || rows.length() == 0) return null;
+
+        List<Row> options = new ArrayList<>(rows.length());
         for (int index = 0; index < rows.length(); index++) {
             JSONObject row = rows.optJSONObject(index);
             if (row == null || !(row.opt("id") instanceof String)
-                    || !(row.opt("label") instanceof String) || !(row.opt("detail") instanceof String)) {
-                call.reject("Invalid presentation option");
-                return;
-            }
+                    || !(row.opt("label") instanceof String) || !(row.opt("detail") instanceof String)) return null;
             String id = row.optString("id");
             String label = row.optString("label");
-            String detail = row.optString("detail");
-            if (blank(id) || blank(label)) {
-                call.reject("Invalid presentation option");
-                return;
-            }
-            optionIds[index] = id;
-            labels[index] = blank(detail) ? label : label + "\n" + detail;
+            if (blank(id) || blank(label)) return null;
+            options.add(new Row(id, label, row.optString("detail")));
         }
-
-        main.post(() -> open(requestId, title, optionIds, labels, call));
+        return new Content(title, options);
     }
 
     @PluginMethod
@@ -98,9 +140,18 @@ public class NativePresentationPicker extends Plugin {
         });
     }
 
-    private void open(String requestId, String title, String[] optionIds, CharSequence[] labels, PluginCall call) {
+    private boolean available(AppCompatActivity activity) {
+        return !stopped && activity != null && !activity.isFinishing() && !activity.isDestroyed();
+    }
+
+    private static boolean matches(Prepared candidate, Content content, FrameLayout root) {
+        return candidate.content().equals(content) && candidate.overlay().getParent() == root
+                && candidate.rootWidth() == root.getWidth();
+    }
+
+    private void open(String requestId, Content content, PluginCall call) {
         AppCompatActivity activity = getActivity();
-        if (stopped || activity == null || activity.isFinishing() || activity.isDestroyed()) {
+        if (!available(activity)) {
             call.reject("Presentation picker activity is unavailable");
             return;
         }
@@ -110,55 +161,14 @@ public class NativePresentationPicker extends Plugin {
         Trace.beginSection("POS:showNativePresentation");
         try {
             FrameLayout root = activity.findViewById(android.R.id.content);
-            session.overlay = new FrameLayout(activity);
-            session.overlay.setClickable(true);
-            session.overlay.setFocusableInTouchMode(true);
-            session.overlay.setOnKeyListener((view, keyCode, event) -> {
-                if (keyCode != KeyEvent.KEYCODE_ESCAPE) return false;
-                if (event.getAction() == KeyEvent.ACTION_UP) finish(session);
-                return true;
-            });
-
-            LinearLayout panel = new LinearLayout(activity);
-            panel.setOrientation(LinearLayout.VERTICAL);
-            panel.setPadding(dp(activity, 16), dp(activity, 12), dp(activity, 16), dp(activity, 8));
-            panel.setBackground(rounded(Color.WHITE, dp(activity, 14), Color.rgb(218, 225, 235)));
-            FrameLayout.LayoutParams panelLayout = new FrameLayout.LayoutParams(
-                    Math.min(dp(activity, 420), Math.max(dp(activity, 100), root.getWidth() - dp(activity, 32))),
-                    ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
-            session.overlay.addView(panel, panelLayout);
-
-            TextView heading = new TextView(activity);
-            heading.setText(title);
-            heading.setTextColor(Color.rgb(24, 38, 60));
-            heading.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
-            heading.setTypeface(heading.getTypeface(), android.graphics.Typeface.BOLD);
-            heading.setPadding(dp(activity, 8), dp(activity, 4), dp(activity, 8), dp(activity, 8));
-            panel.addView(heading);
-
-            ScrollView scroll = new ScrollView(activity);
-            LinearLayout options = new LinearLayout(activity);
-            options.setOrientation(LinearLayout.VERTICAL);
-            scroll.addView(options);
-            panel.addView(scroll, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-            for (int index = 0; index < labels.length; index++) {
-                String optionId = optionIds[index];
-                Button row = button(activity, labels[index]);
-                row.setOnClickListener(view -> {
-                    session.optionId = optionId;
-                    finish(session);
-                });
-                options.addView(row, new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            }
-
-            Button close = button(activity, "Cerrar");
-            close.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-            close.setOnClickListener(view -> finish(session));
-            panel.addView(close);
-
             session.background = root.getChildAt(0);
+            if (prepared != null && matches(prepared, content, root)) {
+                session.overlay = prepared.overlay();
+                prepared = null;
+            } else {
+                clearPrepared();
+                session.overlay = buildOverlay(activity, root, content);
+            }
             session.backCallback = new OnBackPressedCallback(true) {
                 @Override
                 public void handleOnBackPressed() {
@@ -167,8 +177,8 @@ public class NativePresentationPicker extends Plugin {
             };
             activity.getOnBackPressedDispatcher().addCallback(session.backCallback);
             active = session;
-            root.addView(session.overlay, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            if (session.overlay.getParent() == null) attach(root, session.overlay);
+            session.overlay.setVisibility(View.VISIBLE);
             // Blurring the search field before submitting the first frame can
             // invalidate the WebView while Android is drawing the selector.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && root.isHardwareAccelerated()) {
@@ -184,6 +194,70 @@ public class NativePresentationPicker extends Plugin {
         } finally {
             Trace.endSection();
         }
+    }
+
+    private FrameLayout buildOverlay(AppCompatActivity activity, FrameLayout root, Content content) {
+        FrameLayout overlay = new FrameLayout(activity);
+        overlay.setClickable(true);
+        overlay.setFocusableInTouchMode(true);
+        overlay.setOnKeyListener((view, keyCode, event) -> {
+            if (keyCode != KeyEvent.KEYCODE_ESCAPE) return false;
+            if (event.getAction() == KeyEvent.ACTION_UP) finishOverlay(overlay, null);
+            return true;
+        });
+
+        LinearLayout panel = new LinearLayout(activity);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(activity, 16), dp(activity, 12), dp(activity, 16), dp(activity, 8));
+        panel.setBackground(rounded(Color.WHITE, dp(activity, 14), Color.rgb(218, 225, 235)));
+        FrameLayout.LayoutParams panelLayout = new FrameLayout.LayoutParams(
+                Math.min(dp(activity, 420), Math.max(dp(activity, 100), root.getWidth() - dp(activity, 32))),
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        overlay.addView(panel, panelLayout);
+
+        TextView heading = new TextView(activity);
+        heading.setText(content.title());
+        heading.setTextColor(Color.rgb(24, 38, 60));
+        heading.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        heading.setTypeface(heading.getTypeface(), android.graphics.Typeface.BOLD);
+        heading.setPadding(dp(activity, 8), dp(activity, 4), dp(activity, 8), dp(activity, 8));
+        panel.addView(heading);
+
+        ScrollView scroll = new ScrollView(activity);
+        LinearLayout options = new LinearLayout(activity);
+        options.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(options);
+        panel.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        for (Row option : content.rows()) {
+            Button row = button(activity, blank(option.detail()) ? option.label() : option.label() + "\n" + option.detail());
+            row.setOnClickListener(view -> finishOverlay(overlay, option.id()));
+            options.addView(row, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+
+        Button close = button(activity, "Cerrar");
+        close.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        close.setOnClickListener(view -> finishOverlay(overlay, null));
+        panel.addView(close);
+        return overlay;
+    }
+
+    private static void attach(FrameLayout root, FrameLayout overlay) {
+        root.addView(overlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    private void finishOverlay(FrameLayout overlay, String optionId) {
+        if (active == null || active.overlay != overlay) return;
+        active.optionId = optionId;
+        finish(active);
+    }
+
+    private void clearPrepared() {
+        if (prepared == null) return;
+        removeOverlay(prepared.overlay());
+        prepared = null;
     }
 
     private void focusPicker(Session session) {
@@ -222,10 +296,12 @@ public class NativePresentationPicker extends Plugin {
         return Math.round(value * context.getResources().getDisplayMetrics().density);
     }
 
+    private static void removeOverlay(FrameLayout overlay) {
+        if (overlay != null && overlay.getParent() instanceof ViewGroup root) root.removeView(overlay);
+    }
+
     private static void detach(Session session) {
-        if (session.overlay != null && session.overlay.getParent() instanceof ViewGroup root) {
-            root.removeView(session.overlay);
-        }
+        removeOverlay(session.overlay);
         if (session.backCallback != null) session.backCallback.remove();
         if (session.backgroundAccessibilityChanged) {
             session.background.setImportantForAccessibility(session.previousAccessibility);
@@ -249,12 +325,14 @@ public class NativePresentationPicker extends Plugin {
     @Override
     protected void handleOnStop() {
         stopped = true;
+        clearPrepared();
         finish(active);
     }
 
     @Override
     protected void handleOnDestroy() {
         stopped = true;
+        clearPrepared();
         finish(active);
     }
 

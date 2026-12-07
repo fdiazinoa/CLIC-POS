@@ -33,27 +33,47 @@ export function nativePresentationRows(props: Pick<Props, 'dto' | 'variantId' | 
   });
 }
 
+interface NativePresentationContent {
+  title: string;
+  rows: Array<{ id: string; label: string; detail: string }>;
+}
+
 interface NativePresentationPickerPlugin {
-  show(options: {
-    requestId: string;
-    title: string;
-    rows: Array<{ id: string; label: string; detail: string }>;
-  }): Promise<{ optionId?: string }>;
+  prepare(options: NativePresentationContent): Promise<void>;
+  discardPrepared(): Promise<void>;
+  show(options: NativePresentationContent & { requestId: string }): Promise<{ optionId?: string }>;
   dismiss(options: { requestId: string }): Promise<void>;
 }
 
 const nativePicker = registerPlugin<NativePresentationPickerPlugin>('NativePresentationPicker');
 let pickerSequence = 0;
 
+export function nativePresentationContent(props: Parameters<typeof nativePresentationRows>[0] & Pick<Props, 'itemName'>) {
+  return {
+    title: `${props.itemName} · Presentación`,
+    rows: nativePresentationRows(props).map(({ format, label, detail }) => ({ id: format.id, label, detail })),
+  };
+}
+
+export function usePreparedNativePresentation(content: NativePresentationContent | null) {
+  const serialized = content?.rows.length ? JSON.stringify(content) : '';
+  useEffect(() => {
+    if (Capacitor.getPlatform() !== 'android' || !Capacitor.isPluginAvailable('NativePresentationPicker')) return;
+    if (serialized) {
+      void nativePicker.prepare(JSON.parse(serialized)).catch(() => {});
+      return () => { void nativePicker.discardPrepared().catch(() => {}); };
+    }
+  }, [serialized]);
+}
+
 function NativeArticleFormatSelector(props: Props) {
   const [useWeb, setUseWeb] = useState(false);
   const latest = useRef(props);
   latest.current = props;
-  const title = `${props.itemName} · Presentación`;
-  const rows = nativePresentationRows(props);
+  const { title, rows } = nativePresentationContent(props);
   const active = !useWeb && !props.confirming && !props.confirmationMessage && rows.length > 0;
   const { nativeContext } = props;
-  const rowsKey = JSON.stringify(rows.map(({ format, label, detail }) => ({ id: format.id, label, detail })));
+  const rowsKey = JSON.stringify(rows);
 
   useLayoutEffect(() => {
     if (!active) return;

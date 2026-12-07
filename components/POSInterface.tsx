@@ -39,7 +39,7 @@ import {collectClosedTransactionIds,selectPendingSessionTransactions} from '../s
 import {reservationInvoiceId,reservationAdvancePayment,validateV3ReservationPricing,assertV3ReservationLines} from '../services/sync/LargeMasterSyncV3ReservationAuthority';
 import type {V3RecoveredReservation} from '../services/sync/LargeMasterSyncV3ReservationRecovery';
 import {requiresProductStockAvailability} from '../utils/productStockPolicy';
-import ArticleFormatSelector from './ArticleFormatSelector';
+import ArticleFormatSelector, { nativePresentationContent, usePreparedNativePresentation } from './ArticleFormatSelector';
 import InventoryPresentationDialogHost, { createInventoryPresentationPicker } from './InventoryPresentationDialogHost';
 import { formatsEnabled, assertFormatsPostingClosed } from '../services/articleFormats/activation';
 import { resolveFormatBarcode, formatPrice, toBaseQuantity } from '../services/articleFormats/domain';
@@ -5594,6 +5594,24 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    // Alias for compatibility if needed, though netSubtotal is what we usually display as "Subtotal"
    const cartSubtotal = grossLineTotal; // This represents the sum of list prices
    const baseCurrency = (config.currencies || []).find(c => c.isBase) || (config.currencies || [])[0];
+   const salePresentationProps = (product: Product, master: InventoryPresentationMaster) => ({
+      itemName: product.name,
+      dto: presentationSelectorDTO(master),
+      variantId: null,
+      tariffId: activeTariffId,
+      baseTariffPrice: getProductPrice(product),
+      stockBase: getScopedProductStock(product) - (committedByProduct[product.id] || 0)
+         - cart.filter(line => line.id === product.id).reduce((sum, line) => sum + presentationInventoryQuantity(line), 0),
+      currencySymbol: baseCurrency.symbol,
+   });
+   const preparedPreview = supportsRetailRelease && !isReturnMode && retailPreviewKey && retailPreviewReady
+      ? retailPreview?.snapshot ?? null : null;
+   const nextPresentationProduct = preparedPreview
+      ? filteredProducts.find(product => isInventoryPresentationEligible(product)
+         && readPreparedSalePresentation(preparedPreview, product.id)) : undefined;
+   const nextPresentationMaster = nextPresentationProduct ? preparedPreview?.masters[nextPresentationProduct.id] : undefined;
+   usePreparedNativePresentation(nextPresentationProduct && nextPresentationMaster
+      ? nativePresentationContent(salePresentationProps(nextPresentationProduct, nextPresentationMaster)) : null);
    const getCartItemTaxSummary = useCallback((item: CartItem) => {
       if (isSelectedCustomerTaxExempt) return 'Cliente exento';
       const lineTaxBreakdown = calculateTaxBreakdownFromItems([item], config, {
@@ -11116,14 +11134,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
             {({ product, deferFocus }) => product.inventoryPresentationMaster && <>
                {renderPresentationWarning(!hasFormattedPresentationLine)}
                <ArticleFormatSelector
-                  itemName={product.name}
-                  dto={presentationSelectorDTO(product.inventoryPresentationMaster)}
-                  variantId={null}
-                  tariffId={activeTariffId}
-                  baseTariffPrice={getProductPrice(product)}
-                  stockBase={getScopedProductStock(product) - (committedByProduct[product.id] || 0)
-                     - cart.filter(line => line.id === product.id).reduce((sum, line) => sum + presentationInventoryQuantity(line), 0)}
-                  currencySymbol={baseCurrency.symbol}
+                  {...salePresentationProps(product, product.inventoryPresentationMaster)}
                   deferFocus={deferFocus}
                   localPanel={deferFocus}
                   nativeContext={`${product.id}:${product.inventoryPresentationMaster.masterRevision}:${activeTariffId}`}
