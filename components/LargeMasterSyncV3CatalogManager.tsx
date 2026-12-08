@@ -44,7 +44,8 @@ const resolvedClassification = (row: V3CatalogArticle, key: typeof classificatio
   masters: ReadonlyArray<Map<string, string | undefined>>) => {
   const raw = row[key];
   const id = key === 'posCategoryId' ? normalizeV3CategoryKey(raw) : raw;
-  return { raw: id ? raw : undefined, id, name: id ? masters[index].get(id) : undefined };
+  const syncedLabel = key === 'posCategoryId' ? row.posCategoryLabel?.trim() : undefined;
+  return { raw: id ? raw : undefined, id, name: syncedLabel || (id ? masters[index].get(id) : undefined) };
 };
 
 function ArticleDetail({ row, masters, pricing }: {
@@ -109,7 +110,7 @@ function ArticleDetail({ row, masters, pricing }: {
           return <div key={key} className="flex items-baseline justify-between gap-3">
             <dt className="shrink-0 text-[9.5px] font-bold text-slate-500">{label}</dt>
             <dd className="min-w-0 break-words text-right text-[9.5px] font-extrabold text-slate-700">
-              {!resolved.id ? 'Sin asignar' : resolved.name || <>{'Nombre no disponible'} <span className="block break-all text-[8.5px] font-semibold text-slate-400">ID: {resolved.raw}</span></>}
+              {resolved.name || (!resolved.id ? 'Sin asignar' : <>{'Nombre no disponible'} <span className="block break-all text-[8.5px] font-semibold text-slate-400">ID: {resolved.raw}</span></>)}
             </dd>
           </div>;
         })}
@@ -196,7 +197,7 @@ export function V3CatalogPageView({ state, config, pricing }: {
                         className="block w-full text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5b21f0]">
                         <span className="block truncate text-[11.5px] font-extrabold tracking-[-0.01em] text-slate-900">{row.name}</span>
                         <span className="mt-0.5 block truncate text-[8.8px] font-semibold text-slate-400">
-                          {row.sku || row.id}{row.barcode ? ` · ${row.barcode}` : ''} · {row.categoryId?.trim() || 'Sin categoría'}
+                          {row.sku || row.id}{row.barcode ? ` · ${row.barcode}` : ''} · {row.posCategoryLabel?.trim() ? `POS: ${row.posCategoryLabel.trim()}` : row.categoryId?.trim() || 'Sin categoría'}
                         </span>
                       </button>
                     </td>
