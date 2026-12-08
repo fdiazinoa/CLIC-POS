@@ -257,6 +257,33 @@ test('five administrative IDs remain distinct from SKU/ERP category and filter b
  }finally{f.sql.close();}
 });
 
+test('matches a POS category key or exact UUID and displays its synchronized label', async () => {
+  const f = fixture(4);
+  try {
+    const uuid = '58b57216-a283-42d0-8da7-de60560a5d0b';
+    const otherUuid = '60b57216-a283-42d0-8da7-de60560a5d0b';
+    const update = f.sql.prepare('UPDATE master_v3_articles SET sku=?, category_id=?, pos_category_id=?, pos_category_key=?, pos_category_label=? WHERE sync_version=2 AND article_id=?');
+    update.run('QA2696POS01', 'ERP-CATEGORY', uuid, 'bebidas', 'Bebidas', 'P000001');
+    update.run('ALT', null, otherUuid, 'bebidas', 'Bebidas', 'P000002');
+    update.run('UUID-LOOKALIKE', null, '', uuid, uuid, 'P000003');
+
+    const reader = await LargeMasterSyncV3CatalogRead.open(() => f.context, f.deps);
+    const page = await reader.page({ query: 'QA2696POS01', posCategoryId: '  Bebidas  ' });
+    assert.equal(page.filteredTotal, 1);
+    assert.equal(page.rows[0].posCategoryId, uuid);
+    assert.equal(page.rows[0].posCategoryLabel, 'Bebidas');
+    assert.equal(page.rows[0].categoryId, 'ERP-CATEGORY');
+    assert.deepEqual((await reader.page({ posCategoryId: uuid.toUpperCase() })).rows.map(row => row.sku), ['QA2696POS01']);
+    assert.equal((await reader.page({ posCategoryId: 'ERP-CATEGORY' })).filteredTotal, 0);
+    assert.equal((await f.store.readAdministrativeCatalogPage(version, {
+      ...f.request, posCategoryId: 'Bebidas', operationalCategoryKeys: [otherUuid],
+    })).rows[0].sku, 'ALT');
+    const markup = renderToStaticMarkup(<V3CatalogPageView state={{ status: 'ready', page }}/>);
+    assert.match(markup, /QA2696POS01 · POS: Bebidas/);
+    assert.equal(f.writes(), 0);
+  } finally { f.sql.close(); }
+});
+
 test('MS0001 displays 50 from ERP after refresh without adopting SQLite inventory or adding the local ledger', async () => {
   const f = fixture();
   try {
