@@ -74,6 +74,8 @@ type SyncInboxResponse = {
     message?: string;
     duplicate?: boolean;
     sync_id?: string;
+    applied?: boolean;
+    sync_status?: string;
 };
 
 type SyncOutboxEvent = {
@@ -630,7 +632,7 @@ const postJson = async <T>(path: string, body: Record<string, unknown>): Promise
     return readJson<T>(response);
 };
 
-const getJson = async <T>(path: string, query: Record<string, string | number | null | undefined>): Promise<T> => {
+const getJson = async <T>(path: string, query: Record<string, string | number | null | undefined>, signal?: AbortSignal): Promise<T> => {
     const baseUrl = getSyncApiBase();
     if (!baseUrl) {
         throw new Error('ERP sync lifecycle URL is not configured');
@@ -644,6 +646,7 @@ const getJson = async <T>(path: string, query: Record<string, string | number | 
 
     const response = await fetch(`${baseUrl}${path}?${searchParams.toString()}`, {
         method: 'GET',
+        signal,
         headers: {
             'Content-Type': 'application/json',
         },
@@ -1170,6 +1173,23 @@ export const processErpSyncOutbox = async (
         outboxProcessingPromise = null;
     }
 };
+
+export const isErpSaleApplied = (response: SyncInboxResponse | null) =>
+    response?.applied === true && response.sync_status === 'APPLIED';
+
+export async function getRecentAppliedErpSales(): Promise<string[]> {
+    const binding = getStoredErpSyncBinding();
+    if (!isConfigured() || !binding.terminalId || !binding.tenantId) return [];
+
+    const result = await getJson<{ sales?: { transaction_id?: string; status?: string; tenant_id?: string; terminal_id?: string }[] }>(
+        '/inbox/sales', { terminal_id: binding.terminalId, tenant_id: binding.tenantId, limit: 100 },
+        AbortSignal.timeout(8000)
+    );
+    return (result.sales ?? []).flatMap(sale =>
+        sale.status === 'APPLIED' && sale.tenant_id === binding.tenantId &&
+        sale.terminal_id === binding.terminalId && sale.transaction_id ? [sale.transaction_id] : []
+    );
+}
 
 export const postSalePostedToErp = async (transaction: SalePostedInput): Promise<SyncInboxResponse | null> => {
     assertLegacyFormatPayload(transaction);

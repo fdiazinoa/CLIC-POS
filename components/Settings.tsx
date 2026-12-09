@@ -51,6 +51,8 @@ import { ImportWizard } from './ImportWizard/ImportWizard';
 import LoyaltySettings from './LoyaltySettings';
 import WalletIntegrations from './WalletIntegrations';
 import SyncSettings from './SyncSettings';
+import MsMallSettings from './MsMallSettings';
+import { msMallSupported } from '../services/msmall/msMallIntegration';
 import ProductionAreaManager from './ProductionAreaManager';
 import LabelDesigner from './LabelDesigner';
 import CustomerManagement from './CustomerManagement';
@@ -112,7 +114,7 @@ interface SettingsProps {
   onUpdateRooms?: (rooms: Room[]) => void;
 }
 
-type SettingsView = 'HOME' | 'CATALOG' | 'WAREHOUSES' | 'PAYMENTS' | 'RECEIPT' | 'TERMINALS' | 'TEAM' | 'HARDWARE' | 'SECURITY' | 'LOGS' | 'EXCHANGE' | 'EMAIL' | 'TIPS' | 'DOCUMENTS' | 'PROMOTIONS' | 'IMPORT_EXPORT' | 'LOYALTY' | 'WALLET_KEYS' | 'SYNC' | 'LAYOUT' | 'PRODUCTION_AREAS' | 'LABELS' | 'CUSTOMERS' | 'REPORTS' | 'AGENDA' | 'SPACES';
+type SettingsView = 'HOME' | 'CATALOG' | 'WAREHOUSES' | 'PAYMENTS' | 'RECEIPT' | 'TERMINALS' | 'TEAM' | 'HARDWARE' | 'SECURITY' | 'LOGS' | 'EXCHANGE' | 'EMAIL' | 'TIPS' | 'DOCUMENTS' | 'PROMOTIONS' | 'IMPORT_EXPORT' | 'LOYALTY' | 'WALLET_KEYS' | 'SYNC' | 'MSMALL' | 'LAYOUT' | 'PRODUCTION_AREAS' | 'LABELS' | 'CUSTOMERS' | 'REPORTS' | 'AGENDA' | 'SPACES';
 
 type ReceivableRepairSummary = {
   scannedTransactions: number;
@@ -462,6 +464,11 @@ const Settings: React.FC<SettingsProps> = (props) => {
             onClose={() => setCurrentView('HOME')}
           />
         );
+
+      case 'MSMALL':
+        return msMallSupported() && hasPermission('SETTINGS_ACCESS')
+          ? <MsMallSettings terminalId={props.terminalId || 'T1'} onClose={() => setCurrentView('HOME')} />
+          : null;
 
       case 'SYNC':
         return (
@@ -825,6 +832,13 @@ const Settings: React.FC<SettingsProps> = (props) => {
                   />
                 </div>
               </section>
+
+              {msMallSupported() && <section>
+                <h2 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-6 border-b border-slate-100 pb-2">Integraciones</h2>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+                  <SettingsCard icon={Cloud} label="MsMall" description="Envío de facturas" color="bg-blue-700" onClick={() => setCurrentView('MSMALL')} locked={!hasPermission('SETTINGS_ACCESS')} />
+                </div>
+              </section>}
 
               <section>
                 <h2 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-6 border-b border-slate-100 pb-2">Sistema y Auditoría</h2>

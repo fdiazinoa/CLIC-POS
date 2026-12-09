@@ -44,7 +44,8 @@ import { parseScaleBarcode } from './utils/barcodeParser';
 import { useKioskMode } from './hooks/useKioskMode';
 import { useBarcodeScanner } from './hooks/useBarcodeScanner';
 import { db } from './utils/db'; // Import Local DB
-import { dbAdapter } from './services/db'; // Import Adapter for Healthcheck
+import { dbAdapter } from './services/db';
+import { persistMsMallClose } from './services/msmall/msMallIntegration'; // Import Adapter for Healthcheck
 import { retryDatabaseStartup } from './services/db/StartupRetry';
 import { syncManager } from './services/sync/SyncManager';
 import { apiSyncAdapter } from './services/sync/ApiSyncAdapter';
@@ -2947,6 +2948,7 @@ const AppContent: React.FC = () => {
     // 1. Robust Terminal ID Discovery
     const currentTerminal = (config.terminals || []).find(t => t.config?.currentDeviceId === deviceId);
     const terminalId = currentTerminal?.id || 'T1';
+    let closeSaved = false;
 
     try {
       console.log(`📊 Z-Report: Starting closure for terminal ${terminalId} (Device: ${deviceId})`);
@@ -3100,7 +3102,9 @@ const AppContent: React.FC = () => {
       };
 
       console.log("💾 Saving Z-Report:", newZReport);
-      await db.saveDocument('zReports', newZReport);
+      const baseCurrency = (config.currencies.find(currency => currency.isBase) || config.currencies[0])?.code;
+      await persistMsMallClose(newZReport, terminalTransactions, baseCurrency);
+      closeSaved = true;
       setZReports(prev => [...prev, newZReport].sort((a, b) => new Date(b.closedAt).getTime() - new Date(a.closedAt).getTime()));
 
       if (syncManager.isInitialized) {
@@ -3154,7 +3158,9 @@ const AppContent: React.FC = () => {
       ]);
     } catch (error) {
       console.error('❌ Z-Report closure failed:', error);
-      alert('El cierre terminó con incidencias de sincronización. Se volverá al POS y el reporte quedará en cola para sincronizar.');
+      alert(closeSaved
+        ? 'El cierre se guardó con incidencias de sincronización. Consulta el historial antes de repetirlo.'
+        : 'No se pudo guardar el cierre. Revisa la base local antes de volver a intentarlo.');
     } finally {
       setCurrentView('POS');
       backgroundSyncManager.triggerSync().catch(console.error);
@@ -4381,6 +4387,8 @@ const AppContent: React.FC = () => {
                   date: new Date().toISOString(),
                   items: cart,
                   total: total,
+                  currencyCode: (config.currencies.find(currency => currency.isBase) || config.currencies[0])?.code,
+                  exchangeRate: 1,
                   payments: [{
                     method: method,
                     amount: total,

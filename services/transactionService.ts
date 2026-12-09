@@ -232,6 +232,8 @@ class TransactionService {
             customerId: data.customerId,
             customerName: data.customerName,
             customerSnapshot: data.customerSnapshot,
+            currencyCode: data.currencyCode,
+            exchangeRate: data.exchangeRate,
             taxAmount: normalizedFiscalAmounts.taxAmount,
             netAmount: normalizedFiscalAmounts.netAmount,
             discountAmount: data.discountAmount,

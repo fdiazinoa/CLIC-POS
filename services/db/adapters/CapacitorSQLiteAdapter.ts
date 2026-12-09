@@ -121,18 +121,31 @@ export class CapacitorSQLiteAdapter implements DatabaseAdapter {
 
     async saveDocument<T extends { id: string }>(collectionName: string, doc: T): Promise<void> {
         return this.serializeWrite(async () => {
-        const docs = await this.readStoredDocuments(collectionName);
-        const nextDocs = Array.isArray(docs) ? [...docs] : [];
-        const index = nextDocs.findIndex((item: T) => item.id === doc.id);
-
-        if (index >= 0) {
-            nextDocs[index] = doc;
-        } else {
-            nextDocs.push(doc);
-        }
-
-        await this.writeStoredDocuments(collectionName, nextDocs);
+            const docs = await this.readStoredDocuments(collectionName);
+            await this.writeStoredDocuments(collectionName, this.upsertStoredDocument(docs, doc));
         });
+    }
+
+    async saveDocumentSet(entries: { collection: string; document: { id: string } }[]): Promise<void> {
+        return this.serializeWrite(async () => {
+            const updated = new Map<string, { id: string }[]>();
+            for (const { collection, document } of entries) {
+                const docs = updated.get(collection) ?? await this.readStoredDocuments(collection);
+                updated.set(collection, this.upsertStoredDocument(docs, document));
+            }
+            await this.ensureDb().executeSet([...updated].map(([collection, docs]) => ({
+                statement: 'INSERT OR REPLACE INTO collections (key, value, updatedAt) VALUES (?, ?, ?)',
+                values: [collection, JSON.stringify(docs), new Date().toISOString()],
+            })), true);
+        });
+    }
+
+    private upsertStoredDocument<T extends { id: string }>(docs: T[], document: T): T[] {
+        const index = docs.findIndex(item => item.id === document.id);
+        if (index < 0) return [...docs, document];
+        const updated = [...docs];
+        updated[index] = document;
+        return updated;
     }
 
     async bulkUpsert<T extends { id: string }>(collectionName: string, docs: T[]): Promise<void> {
