@@ -26,6 +26,10 @@ const need=(value:unknown,code='INVENTORY_PRESENTATION_CACHE_INVALID')=>{if(!val
 /** Local commercial cache only. Complete revisions are never replaced or deleted. */
 export class InventoryPresentationStore {
  private migration:Promise<void>|undefined;
+ private barcodeIndex?: {
+  sessionId: string;
+  entries: Promise<Map<string, {itemId: string; formatId: string} | null>>;
+ };
  constructor(private readonly sql:PresentationSQL){}
  migrate(){return this.migration||(this.migration=this.sql.executeSchema(INVENTORY_PRESENTATIONS_SCHEMA).catch(error=>{this.migration=undefined;throw error;}));}
  async begin(sessionId:string,bindingKey:string,origin:string,context:PresentationContext){
@@ -109,6 +113,33 @@ export class InventoryPresentationStore {
   return Object.fromEntries(await Promise.all(rows.map(async row=>[row.item_id,await validateInventoryPresentationMaster(JSON.parse(row.content),{itemId:row.item_id})])));
  }
  async master(bindingKey:string,itemId:string):Promise<InventoryPresentationMaster|null>{return (await this.masters(bindingKey,[itemId]))[itemId]||null;}
+ async findSaleBarcode(bindingKey:string,sessionId:string,code:string){
+  // Complete selections are immutable. Index each active session once without loading products into the UI.
+  if(this.barcodeIndex?.sessionId!==sessionId){
+   const entries=this.sql.query<{barcode:string;item_id:string;format_id:string}>(`
+    SELECT x.item_id, json_extract(f.value,'$.id') AS format_id, json_extract(f.value,'$.barcode') AS barcode
+    FROM inventory_presentation_selection x
+    JOIN json_each(x.content,'$.formats') f
+    WHERE x.session_id=? AND json_extract(f.value,'$.active')=1
+      AND json_extract(f.value,'$.allowSale')=1 AND json_extract(f.value,'$.barcode')<>''`,[sessionId])
+    .then(rows=>{
+     const index=new Map<string,{itemId:string;formatId:string}|null>();
+     for(const row of rows)index.set(row.barcode,index.has(row.barcode)?null:{itemId:row.item_id,formatId:row.format_id});
+     return index;
+    }).catch(error=>{
+     if(this.barcodeIndex?.entries===entries)this.barcodeIndex=undefined;
+     throw error;
+    });
+   this.barcodeIndex={sessionId,entries};
+  }
+  const entry=(await this.barcodeIndex.entries).get(code);
+  need(entry!==null,'INVENTORY_PRESENTATION_BARCODE_AMBIGUOUS');
+  if(!entry)return null;
+  const result=await this.salePreviews(bindingKey,[entry.itemId]);
+  const master=result?.masters[entry.itemId];
+  const format=master?.formats.find(f=>f.id===entry.formatId&&f.active&&f.allowSale&&f.barcode===code);
+  return master&&format?{master,format}:null;
+ }
  async retainedMany(contextKey:string,revisions:string[]):Promise<Record<string,InventoryPresentationMaster>>{
   need(revisions.length<=200,'INVENTORY_PRESENTATION_QUERY_LIMIT');if(!revisions.length)return {};
   const rows=await this.sql.query<{master_revision:string;content:string}>(`SELECT DISTINCT m.master_revision,m.content FROM inventory_presentation_masters m JOIN inventory_presentation_selection x ON x.master_revision=m.master_revision AND x.item_id=m.item_id AND x.content=m.content JOIN inventory_presentation_sessions s ON s.id=x.session_id AND s.context_key=m.context_key AND s.state='COMPLETE' WHERE m.context_key=? AND m.master_revision IN (${revisions.map(()=>'?').join(',')})`,[contextKey,...revisions]);

@@ -75,7 +75,7 @@ test('literal variant card callback sends selected identity through actual provi
 test('literal submitted barcode callback retains the selected variant through actual provisional validation',async()=>{
  const {product,variant,line}=fixture();let validated:any;
  const boundary={resolveCode:async()=>({product,quantity:1,price:120,modifiers:line.modifiers,selectedVariant:variant})};
- const invoke=callback('resolveSubmittedCode',{v3Operational:boundary,uiLifetime:{current:{capture:()=>()=>true}},presentationMasters:{},products:[],addContext:{current:boundary},scanQueue:{current:{run:(_guard:any,run:any)=>run()}},assertV3UIContext:(guard:any)=>assert.equal(guard(),true),isWeightedProduct:()=>false,productHasRestaurantConfiguration:()=>false,isReturnMode:false,addToCart:async(p:any,_q:number,price:number,labels:string[],_tracking:any,v:any)=>{validated=await addValidation(p,price,labels,v);return true;}});
+ const invoke=callback('resolveSubmittedCode',{v3Operational:boundary,uiLifetime:{current:{capture:()=>()=>true}},resolvePresentationScan:async()=>null,addContext:{current:boundary},scanQueue:{current:{run:(_guard:any,run:any)=>run()}},assertV3UIContext:(guard:any)=>assert.equal(guard(),true),isWeightedProduct:()=>false,productHasRestaurantConfiguration:()=>false,isReturnMode:false,addToCart:async(p:any,_q:number,price:number,labels:string[],_tracking:any,v:any)=>{validated=await addValidation(p,price,labels,v);return true;}});
  assert.equal((await invoke('BLUE-CODE')).added,true);assert.equal(validated.variantId,'blue');assert.equal(validated.originalPrice,120);
 });
 test('selector attribute order and barcode record order are both derived exclusively from pinned values',()=>{
