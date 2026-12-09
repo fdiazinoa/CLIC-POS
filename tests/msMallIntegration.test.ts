@@ -83,15 +83,21 @@ test('MsMall requires ERP confirmation for closing, date range and scheduled sal
     customerName: 'Excluded from export',
   } as Transaction;
   await dbAdapter.saveDocument('transactions', { ...sale, terminalId: 'CAJA 1' });
-  await dbAdapter.saveDocument('transactions', { ...sale, id: 'refund-1', terminalId: 'CAJA 1', documentType: 'REFUND' });
-  await dbAdapter.saveDocument('transactions', { ...sale, id: 'refund-2', terminalId: 'CAJA 1', ncfType: 'B04' });
+  await dbAdapter.saveDocument('transactions', {
+    ...sale, id: 'refund-1', terminalId: 'CAJA 1', documentType: 'REFUND',
+    ncfType: 'E34', ncf: 'E340000000001',
+  });
+  await dbAdapter.saveDocument('transactions', {
+    ...sale, id: 'refund-2', terminalId: 'CAJA 1', ncfType: 'B04',
+    ncf: 'B0400000001', total: -118, taxAmount: -18, netAmount: -100,
+  });
 
   await service.flushMsMallQueue({ terminalId: 'CAJA 1' });
   assert.equal(requests.length, 2, 'an uncommitted Z must not send');
   await dbAdapter.saveDocument('zReports', report);
   await service.flushMsMallQueue({ terminalId: 'CAJA 1', force: true });
   assert.equal(requests.length, 2, 'manual retry must not bypass a missing ERP confirmation');
-  assert.equal((await service.getMsMallStatus()).waitingForErp, 1);
+  assert.equal((await service.getMsMallStatus()).waitingForErp, 3);
   await service.rememberAppliedMsMallSales([sale.id]);
   await service.flushMsMallQueue({ primaryIdle: () => false });
   assert.equal(requests.length, 2, 'MsMall must yield while the ERP sync is running');
@@ -110,6 +116,16 @@ test('MsMall requires ERP confirmation for closing, date range and scheduled sal
   failUpload = false;
   await service.flushMsMallQueue({ force: true });
   assert.deepEqual(requests.at(-1)!.data, sent);
+  assert.equal((await service.getMsMallStatus()).waitingForErp, 2);
+  await service.rememberAppliedMsMallSales(['refund-1', 'refund-2']);
+  await service.flushMsMallQueue({ force: true });
+  const refundRows = requests.at(-1)!.data.rows;
+  assert.deepEqual(refundRows.map((row: any) => row.documento_numero), ['refund-1', 'refund-2']);
+  for (const [index, row] of refundRows.entries()) {
+    assert.equal(row.documento_tipo, 'nota_credito');
+    assert.equal(row.comprobante, index === 0 ? 'E340000000001' : 'B0400000001');
+    assert.deepEqual([row.total_bruto, row.total_impuesto, row.total_neto], [-118, -18, -100]);
+  }
   const completed = await service.getMsMallStatus();
   assert.equal(completed.pending, 0);
   assert.ok(completed.lastSent);
@@ -120,26 +136,31 @@ test('MsMall requires ERP confirmation for closing, date range and scheduled sal
   const readApplied = new DurableOutboxRepository({
     commitFinancialTransaction: async () => {},
     executeSQL: async (sql: string, params?: any[]) => {
-      assert.match(sql, /event_type = 'SALE_POSTED' AND status = 'APPLIED_ERP'/);
-      assert.deepEqual(JSON.parse(params![0]), ['history-1']);
+      assert.match(sql, /event_type IN \('SALE_POSTED', 'SALES_CREDIT_NOTE_POSTED'\) AND status = 'APPLIED_ERP'/);
+      assert.deepEqual(JSON.parse(params![0]), ['history-1', 'history-refund']);
       assert.deepEqual(params!.slice(1, 5), ['tenant-qa', '123e4567-e89b-42d3-a456-426614174000', 'company-qa', 'store-qa']);
-      return [{ columns: ['aggregate_id'], values: [['history-1']] }];
+      return [{ columns: ['aggregate_id'], values: [['history-1'], ['history-refund']] }];
     },
   } as any);
   await dbAdapter.saveDocument('transactionHistory', { ...sale, id: 'history-1', terminalId: 'CAJA 1' });
+  await dbAdapter.saveDocument('transactionHistory', {
+    ...sale, id: 'history-refund', documentType: 'REFUND', terminalId: 'CAJA 1',
+  });
   await dbAdapter.saveDocument('transactionHistory', {
     ...sale, id: 'missing-amounts', terminalId: 'CAJA 1', taxAmount: undefined, netAmount: undefined,
   });
   await dbAdapter.saveDocument('transactionHistory', { ...sale, id: 'other-cashier', terminalId: 'CAJA 2' });
   await dbAdapter.saveDocument('transactions', { ...sale, id: 'other-day', terminalId: 'CAJA 1', date: '2026-12-09T04:00:00Z' });
   await assert.rejects(service.queueMsMallDateRange('CAJA 1', '2026-02-30', '2026-03-04'), /rango válido/);
-  assert.deepEqual(await service.queueMsMallDateRange('CAJA 1', '2026-12-08', '2026-12-08'), { queued: 1, blocked: 1 });
+  assert.deepEqual(await service.queueMsMallDateRange('CAJA 1', '2026-12-08', '2026-12-08'), { queued: 2, blocked: 1 });
   assert.deepEqual(await service.queueMsMallDateRange('CAJA 1', '2026-12-08', '2026-12-08'), { queued: 0, blocked: 0 });
   await service.flushMsMallQueue({ force: true, refreshErpStatus: ids => readApplied.findErpAppliedSales(ids, {
     tenantId: 'tenant-qa', terminalId: '123e4567-e89b-42d3-a456-426614174000',
     companyId: 'company-qa', storeId: 'store-qa',
   }) });
-  assert.deepEqual(requests.at(-1)!.data.rows.map((row: any) => row.documento_numero), ['history-1']);
+  assert.deepEqual(requests.at(-1)!.data.rows.map((row: any) => [row.documento_numero, row.documento_tipo]), [
+    ['history-1', 'ticket'], ['history-refund', 'nota_credito'],
+  ]);
 
   for (const frequency of ['30', '60', '90'] as const) {
     await service.saveMsMallSettings({ ...settings, frequency: 'close' }, '');
@@ -148,6 +169,8 @@ test('MsMall requires ERP confirmation for closing, date range and scheduled sal
     const invoiceId = `interval-${frequency}`;
     const invoice = { ...sale, id: invoiceId, terminalId: 'CAJA 1', date: new Date(intervalFrom + 1000).toISOString() };
     await dbAdapter.saveDocument('transactions', invoice);
+    const intervalRefundId = `interval-refund-${frequency}`;
+    await dbAdapter.saveDocument('transactions', { ...invoice, id: intervalRefundId, documentType: 'REFUND' });
     await service.rememberAppliedMsMallSales([invoiceId]);
     const due = intervalFrom + Number(frequency) * 60_000;
     const before = requests.length;
@@ -163,6 +186,11 @@ test('MsMall requires ERP confirmation for closing, date range and scheduled sal
     const after = requests.length;
     await service.flushMsMallQueue({ terminalId: 'CAJA 1', now: due + 1000 });
     assert.equal(requests.length, after);
+    await service.rememberAppliedMsMallSales([intervalRefundId]);
+    await service.flushMsMallQueue({ terminalId: 'CAJA 1', now: due + 1000 });
+    assert.deepEqual(requests.at(-1)!.data.rows.map((row: any) => [row.documento_numero, row.documento_tipo]), [
+      [intervalRefundId, 'nota_credito'],
+    ]);
   }
 
   binding.set('clic_erp_sync_store_id', 'other-store');

@@ -8,8 +8,13 @@ export const msMallOptionalFields = {
 
 export type MsMallOptionalField = keyof typeof msMallOptionalFields;
 
-export const isMsMallSale = (tx: Pick<Transaction, 'documentType' | 'ncfType'>) =>
-  (tx.documentType === 'TICKET' || !tx.documentType) && tx.ncfType !== 'B04';
+type DocumentKind = Pick<Transaction, 'documentType' | 'ncfType'>;
+
+const isMsMallRefund = (tx: DocumentKind) =>
+  tx.documentType === 'REFUND' || tx.ncfType === 'B04' || tx.ncfType === 'E34';
+
+export const isMsMallSale = (tx: DocumentKind) =>
+  tx.documentType === 'TICKET' || !tx.documentType || tx.documentType === 'REFUND';
 
 export function msMallSaleRows(
   transactions: Pick<Transaction, 'id' | 'date' | 'total' | 'displayId' | 'documentType' | 'ncf' | 'electronicNcf' |
@@ -37,14 +42,19 @@ export function msMallSaleRows(
           (fields.includes('tasa_cambio') && (rate === undefined || !Number.isFinite(rate) || rate <= 0))) {
         throw new Error('Hay una factura del lote sin moneda o tasa de emisión.');
       }
+      const refund = isMsMallRefund(tx);
+      const exportAmount = (value: number) => {
+        const rounded = Math.round((refund ? Math.abs(value) : value) * 100) / 100;
+        return refund && rounded !== 0 ? -rounded : rounded;
+      };
       return [{
         documento_numero: tx.id,
-        documento_tipo: 'ticket',
+        documento_tipo: refund ? 'nota_credito' : 'ticket',
         fecha_venta: `${parts.year}-${parts.month}-${parts.day}`,
         hora_venta: `${parts.hour}:${parts.minute}:${parts.second}`,
-        total_bruto: Math.round(tx.total * 100) / 100,
-        total_impuesto: Math.round(tax * 100) / 100,
-        total_neto: Math.round(net * 100) / 100,
+        total_bruto: exportAmount(tx.total),
+        total_impuesto: exportAmount(tax),
+        total_neto: exportAmount(net),
         ticket_numero: tx.displayId || tx.id,
         ...(fields.includes('comprobante') && (tx.electronicNcf || tx.ncf) ? { comprobante: tx.electronicNcf || tx.ncf } : {}),
         ...(fields.includes('moneda') ? { moneda: currency } : {}),

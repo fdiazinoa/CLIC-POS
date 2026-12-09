@@ -3,6 +3,7 @@ import {
   AlertCircle,
   CheckCircle2,
   CreditCard,
+  FileOutput,
   History,
   Key,
   Plus,
@@ -37,11 +38,40 @@ import {
   ingenicoAzulWebApiService,
 } from '../services/payments/IngenicoAzulWebApiService';
 import { printGatewayReceipt } from '../utils/printer';
+import { getMsMallSettings, msMallFrequencies } from '../services/msmall/msMallIntegration';
 
 interface IntegrationSettingsProps {
   config: BusinessConfig;
   onUpdateConfig: (newConfig: BusinessConfig) => void;
   onClose: () => void;
+  onOpenMsMall?: () => void;
+}
+
+type MsMallConnection = Awaited<ReturnType<typeof getMsMallSettings>>;
+
+function MsMallIntegrationCard({ connection, onOpen }: { connection: MsMallConnection; onOpen: () => void }) {
+  const { settings, hasSecret } = connection;
+  const status = !hasSecret
+    ? 'Revisa la vinculación de esta caja'
+    : settings.enabled
+      ? `Envío activo · ${msMallFrequencies[settings.frequency]}`
+      : 'Conexión guardada · Envío desactivado';
+
+  return (
+    <section aria-label="Integración MsMall" className="flex flex-wrap items-center gap-4 rounded-3xl border border-blue-200 bg-white p-5 shadow-sm">
+      <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-blue-50 text-blue-700">
+        <FileOutput size={24} aria-hidden="true" />
+      </div>
+      <div className="min-w-0 flex-1">
+        <h2 className="text-lg font-bold text-gray-800">MsMall</h2>
+        <p className="text-sm text-slate-500">Envío de facturas y devoluciones</p>
+        <p role="status" className="mt-1 text-sm font-semibold text-slate-700">{status}</p>
+      </div>
+      <button type="button" onClick={onOpen} className="rounded-xl bg-blue-600 px-4 py-2 text-sm font-bold text-white hover:bg-blue-700">
+        Administrar MsMall
+      </button>
+    </section>
+  );
 }
 
 type TestResult = {
@@ -110,7 +140,7 @@ const createDefaultIntegration = (
   auditEvents: [],
 });
 
-const IntegrationSettings: React.FC<IntegrationSettingsProps> = ({ config, onUpdateConfig, onClose }) => {
+const IntegrationSettings: React.FC<IntegrationSettingsProps> = ({ config, onUpdateConfig, onClose, onOpenMsMall }) => {
   const [integrations, setIntegrations] = useState<PaymentIntegrationDefinition[]>(config.integrations || []);
   const [editingIntegration, setEditingIntegration] = useState<PaymentIntegrationDefinition | null>(null);
   const [isEditorOpen, setIsEditorOpen] = useState(false);
@@ -119,6 +149,11 @@ const IntegrationSettings: React.FC<IntegrationSettingsProps> = ({ config, onUpd
   const [auditIntegrationId, setAuditIntegrationId] = useState<string | null>(null);
   const [azulTerminalModal, setAzulTerminalModal] = useState<AzulTerminalModalState | null>(null);
   const [hasPendingIntegrationChanges, setHasPendingIntegrationChanges] = useState(false);
+  const [msMallConnection, setMsMallConnection] = useState<MsMallConnection>();
+  const showMsMall = Boolean(onOpenMsMall);
+  const configuredMsMall = showMsMall && msMallConnection?.settings.clientId ? msMallConnection : undefined;
+  const providerCount = integrations.length + Number(Boolean(configuredMsMall));
+  const msMallEnabled = Boolean(configuredMsMall?.hasSecret && configuredMsMall.settings.enabled);
 
   const enabledCount = useMemo(() => integrations.filter(integration => integration.isEnabled).length, [integrations]);
   const selectedAuditIntegration = useMemo(
@@ -130,6 +165,17 @@ const IntegrationSettings: React.FC<IntegrationSettingsProps> = ({ config, onUpd
     if (hasPendingIntegrationChanges) return;
     setIntegrations(config.integrations || []);
   }, [config.integrations, hasPendingIntegrationChanges]);
+
+  useEffect(() => {
+    if (!showMsMall) return;
+    let mounted = true;
+    void getMsMallSettings().then(saved => {
+      if (mounted) setMsMallConnection(saved);
+    }).catch(() => {
+      if (mounted) setMsMallConnection(undefined);
+    });
+    return () => { mounted = false; };
+  }, [showMsMall]);
 
   const handleCreate = () => {
     setEditingIntegration(createDefaultIntegration());
@@ -555,7 +601,6 @@ const IntegrationSettings: React.FC<IntegrationSettingsProps> = ({ config, onUpd
       <div className="flex shrink-0 items-center justify-between border-b border-gray-200 bg-white px-8 py-6">
         <div>
           <h1 className="text-2xl font-black text-gray-800">Integraciones</h1>
-          <p className="text-sm text-gray-500">Configura proveedores de cobro para asignarlos luego a las formas de pago.</p>
         </div>
         <div className="flex gap-3">
           <button onClick={onClose} className="rounded-lg px-4 py-2 font-bold text-gray-500 hover:bg-gray-100">
@@ -575,13 +620,13 @@ const IntegrationSettings: React.FC<IntegrationSettingsProps> = ({ config, onUpd
           <div className="grid gap-4 md:grid-cols-3">
             <div className="rounded-3xl border border-blue-100 bg-blue-50 p-5">
               <p className="text-xs font-bold uppercase tracking-widest text-blue-500">Proveedores</p>
-              <p className="mt-2 text-3xl font-black text-blue-900">{integrations.length}</p>
+              <p className="mt-2 text-3xl font-black text-blue-900">{providerCount}</p>
               <p className="mt-1 text-sm text-blue-700">Configurados en esta terminal.</p>
             </div>
             <div className="rounded-3xl border border-emerald-100 bg-emerald-50 p-5">
               <p className="text-xs font-bold uppercase tracking-widest text-emerald-500">Activos</p>
-              <p className="mt-2 text-3xl font-black text-emerald-900">{enabledCount}</p>
-              <p className="mt-1 text-sm text-emerald-700">Listos para asignarse a tarjeta integrada.</p>
+              <p className="mt-2 text-3xl font-black text-emerald-900">{enabledCount + Number(msMallEnabled)}</p>
+              <p className="mt-1 text-sm text-emerald-700">Habilitados en esta terminal.</p>
             </div>
             <div className="rounded-3xl border border-slate-200 bg-white p-5">
               <p className="text-xs font-bold uppercase tracking-widest text-slate-400">Escalable</p>
@@ -591,26 +636,35 @@ const IntegrationSettings: React.FC<IntegrationSettingsProps> = ({ config, onUpd
           </div>
 
           <section>
-            <div className="mb-6 flex items-center justify-between">
+            <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
               <h2 className="flex items-center gap-2 text-lg font-bold text-gray-700">
                 <Settings2 size={20} className="text-blue-500" /> Proveedores configurados
               </h2>
-              <button
-                onClick={handleCreate}
-                className="flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2 text-sm font-bold text-white hover:bg-blue-700"
-              >
-                <Plus size={18} /> Nueva Integración
-              </button>
+              <div className="flex flex-wrap gap-3">
+                {onOpenMsMall && !configuredMsMall && (
+                  <button type="button" onClick={onOpenMsMall} className="rounded-xl border border-blue-200 bg-white px-4 py-2 text-sm font-bold text-blue-700 hover:bg-blue-50">
+                    Configurar MsMall
+                  </button>
+                )}
+                <button
+                  onClick={handleCreate}
+                  className="flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2 text-sm font-bold text-white hover:bg-blue-700"
+                >
+                  <Plus size={18} /> Nueva Integración
+                </button>
+              </div>
             </div>
 
-            {integrations.length === 0 ? (
+            {providerCount === 0 ? (
               <div className="rounded-3xl border border-dashed border-gray-300 bg-white p-10 text-center">
                 <CreditCard className="mx-auto mb-3 text-gray-300" size={32} />
                 <h3 className="text-lg font-black text-gray-700">Todavía no hay integraciones</h3>
-                <p className="mt-2 text-sm text-gray-500">Crea primero AZUL aquí y luego podrás asignarla en Métodos de Pago.</p>
               </div>
             ) : (
               <div className="space-y-3">
+                {configuredMsMall && onOpenMsMall && (
+                  <MsMallIntegrationCard connection={configuredMsMall} onOpen={onOpenMsMall} />
+                )}
                 {integrations.map((integration) => (
                   <div
                     key={integration.id}

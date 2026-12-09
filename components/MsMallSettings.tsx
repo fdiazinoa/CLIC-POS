@@ -86,13 +86,9 @@ export default function MsMallSettings({ onClose, terminalId }: { onClose: () =>
           event.preventDefault();
           void run(async () => {
             await saveMsMallSettings(settings, secret);
-            const saved = await getMsMallSettings();
-            setSettings(saved.settings);
-            setSavedSettings(saved.settings);
-            setHasSecret(saved.hasSecret);
-            setSecret('');
             void backgroundSyncManager.triggerSync().catch(() => {});
-          }, 'Conexión guardada.');
+            onClose();
+          });
         }}>
           <fieldset disabled={!ready || busy} className="space-y-5">
             <section className="space-y-4 rounded-xl border bg-white p-5">
@@ -100,7 +96,7 @@ export default function MsMallSettings({ onClose, terminalId }: { onClose: () =>
               <p className="text-sm text-slate-600">Usa la cuenta de servicio creada en MsMall para el mall y local de esta caja.</p>
               <label className="flex items-center gap-2">
                 <input type="checkbox" checked={settings.enabled} onChange={event => setSettings({ ...settings, enabled: event.target.checked })} />
-                Activar envío de facturas
+                Activar envío de documentos
               </label>
               <div className="grid gap-4 md:grid-cols-2">
                 {Object.entries(connectionFields).map(([key, label]) => {
@@ -127,7 +123,7 @@ export default function MsMallSettings({ onClose, terminalId }: { onClose: () =>
               </div>
             </section>
             <section className="space-y-4 rounded-xl border bg-white p-5">
-              <h2 className="font-bold">Envío de facturas</h2>
+              <h2 className="font-bold">Envío de facturas y devoluciones</h2>
               <label className="block space-y-1 text-sm font-medium">
                 <span>Frecuencia automática</span>
                 <select className={inputClass} value={settings.frequency} onChange={event =>
@@ -136,8 +132,8 @@ export default function MsMallSettings({ onClose, terminalId }: { onClose: () =>
                     <option key={value} value={value}>{msMallFrequencies[value]}</option>)}
                 </select>
               </label>
-              <p className="text-sm text-slate-600">Los intervalos incluyen facturas nuevas de la caja abierta. MsMall espera la confirmación del ERP.</p>
-              <p className="text-sm text-slate-600">Incluye fecha, hora, número de ticket, total bruto, impuesto y total neto. Los documentos de devolución quedan fuera de este envío.</p>
+              <p className="text-sm text-slate-600">Los intervalos incluyen documentos nuevos de la caja abierta. MsMall espera la confirmación del ERP.</p>
+              <p className="text-sm text-slate-600">Incluye fecha, hora, número de ticket, total bruto, impuesto y total neto. Las devoluciones se envían como notas de crédito con importes negativos.</p>
               <div className="flex flex-wrap gap-4">
                 {Object.entries(msMallOptionalFields).map(([field, label]) => (
                   <label key={field} className="flex items-center gap-2 text-sm">
@@ -165,10 +161,10 @@ export default function MsMallSettings({ onClose, terminalId }: { onClose: () =>
             const { queued, blocked } = await queueMsMallDateRange(terminalId, from, to);
             setStatus(await getMsMallStatus());
             await backgroundSyncManager.triggerSync();
-            if (!queued && !blocked) return 'No hay facturas nuevas para enviar en ese rango.';
+            if (!queued && !blocked) return 'No hay documentos nuevos para enviar en ese rango.';
             return [
-              queued ? `${queued} factura(s) en cola a la espera del ERP.` : '',
-              blocked ? `${blocked} factura(s) con datos incompletos. Consulta Estado de envíos.` : '',
+              queued ? `${queued} documento(s) en cola a la espera del ERP.` : '',
+              blocked ? `${blocked} documento(s) con datos incompletos. Consulta Estado de envíos.` : '',
             ].filter(Boolean).join(' ');
           });
         }}>
@@ -195,7 +191,7 @@ export default function MsMallSettings({ onClose, terminalId }: { onClose: () =>
             {status.previousDestination} lote(s) pendiente(s) de una conexión anterior.
           </p>}
           {status.sourceChanged && <p className="text-sm text-amber-800">La caja cambió de vinculación en el ERP. Vuelve a configurar MsMall para esta sucursal.</p>}
-          {status.waitingForErp > 0 && <p className="text-sm text-amber-800">Facturas pendientes de confirmación del ERP · {status.waitingForErp}</p>}
+          {status.waitingForErp > 0 && <p className="text-sm text-amber-800">Documentos pendientes de confirmación del ERP · {status.waitingForErp}</p>}
           {status.error && <p className="text-sm text-amber-800">{status.error}</p>}
           {!!status.pending && <button
             type="button" className={buttonClass} disabled={!canSend || busy}

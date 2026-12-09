@@ -354,7 +354,7 @@ export class DurableOutboxRepository {
             !source.companyId || !source.storeId) return [];
         const result = await this.requireSql()(
             `SELECT DISTINCT aggregate_id FROM sync_outbox_v2
-             WHERE event_type = 'SALE_POSTED' AND status = 'APPLIED_ERP'
+             WHERE event_type IN ('SALE_POSTED', 'SALES_CREDIT_NOTE_POSTED') AND status = 'APPLIED_ERP'
                AND erp_applied_at IS NOT NULL AND json_valid(payload_json)
                AND aggregate_id IN (SELECT value FROM json_each(?))
                AND (

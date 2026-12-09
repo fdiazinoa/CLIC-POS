@@ -544,21 +544,12 @@ const Settings: React.FC<SettingsProps> = (props) => {
 
       case 'INTEGRATIONS':
         return (
-          <div className="flex h-full min-h-0 flex-col">
-            {msMallSupported() && hasPermission('SETTINGS_ACCESS') && (
-              <div className="shrink-0 border-b border-slate-200 bg-white px-5 py-3">
-                <button type="button" className="rounded-lg border border-slate-300 px-4 py-2 font-semibold"
-                  onClick={() => setCurrentView('MSMALL')}>MsMall</button>
-              </div>
-            )}
-            <div className="min-h-0 flex-1">
-              <IntegrationSettings
-                config={props.config}
-                onUpdateConfig={props.onUpdateConfig}
-                onClose={() => setCurrentView('HOME')}
-              />
-            </div>
-          </div>
+          <IntegrationSettings
+            config={props.config}
+            onUpdateConfig={props.onUpdateConfig}
+            onClose={() => setCurrentView('HOME')}
+            onOpenMsMall={msMallSupported() && hasPermission('SETTINGS_ACCESS') ? () => setCurrentView('MSMALL') : undefined}
+          />
         );
 
       case 'EXCHANGE':
