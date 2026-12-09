@@ -22,11 +22,11 @@ export default function MsMallSettings({ onClose, terminalId }: { onClose: () =>
   const [settings, setSettings] = useState(defaultMsMallSettings);
   const [secret, setSecret] = useState('');
   const [savedSettings, setSavedSettings] = useState<Settings>();
+  const [hasSecret, setHasSecret] = useState(false);
   const settingsDirty = !!secret || JSON.stringify(settings) !== JSON.stringify(savedSettings);
   const canSend = !!savedSettings?.enabled && hasSecret && !settingsDirty;
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
-  const [hasSecret, setHasSecret] = useState(false);
   const [status, setStatus] = useState<Awaited<ReturnType<typeof getMsMallStatus>>>();
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);

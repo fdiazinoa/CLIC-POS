@@ -1930,7 +1930,6 @@ export interface Transaction {
     isTaxExempt?: boolean;
   };
 
-  currency?: string;                // Moneda persistida por el commit financiero V3
   currencyCode?: string;            // Moneda de emisión del documento
   exchangeRate?: number;            // Tasa de emisión de la moneda del documento
 
