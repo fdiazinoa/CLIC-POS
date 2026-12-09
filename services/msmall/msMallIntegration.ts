@@ -292,12 +292,16 @@ function knownDocumentIds(jobs: CloseJob[], bindingId: string) {
     .flatMap(job => [...(job.sentDocumentIds ?? []), ...job.rows.map(row => row.documento_numero), ...(job.blockedDocumentId ? [job.blockedDocumentId] : [])]));
 }
 
-async function queueSales(connection: Connection, terminalId: string, matches: (sale: Transaction) => boolean) {
+async function queueSales(connection: Connection, terminalId: string, matches: (sale: Transaction) => boolean, singleTicket = false) {
   const terminalSales = await readTerminalSales(terminalId);
   if (!terminalSales) return { queued: 0, blocked: 0 };
   return withQueueWrite(async () => {
     const known = knownDocumentIds(await getJobs(), connection.bindingId);
-    const selected = terminalSales.sales.filter(sale => !known.has(sale.id) && matches(sale));
+    const matching = terminalSales.sales.filter(matches);
+    if (singleTicket && matching.length > 1) {
+      throw new Error('Hay más de un documento con ese número de ticket. Reduce el rango de fechas.');
+    }
+    const selected = matching.filter(sale => !known.has(sale.id));
     if (!selected.length) return { queued: 0, blocked: 0 };
     const jobs: CloseJob[] = [];
     const rows = msMallSaleRows(selected, terminalSales.baseCurrency, connection.timeZone, connection.fields,
@@ -311,7 +315,7 @@ async function queueSales(connection: Connection, terminalId: string, matches: (
   });
 }
 
-export async function queueMsMallDateRange(terminalId: string, from: string, to: string) {
+export async function queueMsMallDateRange(terminalId: string, from: string, to: string, ticketNumber = '') {
   const isValidDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) &&
     Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
   if (!isValidDate(from) || !isValidDate(to) || from > to) {
@@ -321,11 +325,13 @@ export async function queueMsMallDateRange(terminalId: string, from: string, to:
   if (!connection?.enabled) throw new Error('Activa y guarda la conexión antes de enviar.');
   if (!isCurrentSource(connection)) throw new Error('La conexión de MsMall corresponde a otra vinculación del ERP.');
   const date = new Intl.DateTimeFormat('sv-SE', { timeZone: connection.timeZone });
+  const ticket = ticketNumber.trim().toUpperCase();
   return queueSales(connection, terminalId, sale => {
+    if (ticket && (sale.displayId || sale.id).trim().toUpperCase() !== ticket) return false;
     if (!Number.isFinite(Date.parse(sale.date))) return false;
     const day = date.format(new Date(sale.date));
     return day >= from && day <= to;
-  });
+  }, Boolean(ticket));
 }
 
 let lastIntervalScan: string | undefined;

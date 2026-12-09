@@ -27,6 +27,7 @@ export default function MsMallSettings({ onClose, terminalId }: { onClose: () =>
   const canSend = !!savedSettings?.enabled && hasSecret && !settingsDirty;
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
+  const [ticketNumber, setTicketNumber] = useState('');
   const [status, setStatus] = useState<Awaited<ReturnType<typeof getMsMallStatus>>>();
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -158,7 +159,7 @@ export default function MsMallSettings({ onClose, terminalId }: { onClose: () =>
         <form className="space-y-4 rounded-xl border bg-white p-5" onSubmit={event => {
           event.preventDefault();
           void run(async () => {
-            const { queued, blocked } = await queueMsMallDateRange(terminalId, from, to);
+            const { queued, blocked } = await queueMsMallDateRange(terminalId, from, to, ticketNumber);
             setStatus(await getMsMallStatus());
             await backgroundSyncManager.triggerSync();
             if (!queued && !blocked) return 'No hay documentos nuevos para enviar en ese rango.';
@@ -178,6 +179,11 @@ export default function MsMallSettings({ onClose, terminalId }: { onClose: () =>
             <label className="space-y-1 text-sm font-medium">
               <span>Hasta</span>
               <input className={inputClass} type="date" required value={to} min={from || undefined} onChange={event => setTo(event.target.value)} />
+            </label>
+            <label className="space-y-1 text-sm font-medium">
+              <span>No. de ticket (opcional)</span>
+              <input className={inputClass} value={ticketNumber} autoCapitalize="characters" spellCheck={false}
+                onChange={event => setTicketNumber(event.target.value)} />
             </label>
             <button type="submit" className={buttonClass}>Enviar</button>
           </fieldset>

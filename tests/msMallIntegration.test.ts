@@ -162,6 +162,20 @@ test('MsMall requires ERP confirmation for closing, date range and scheduled sal
     ['history-1', 'ticket'], ['history-refund', 'nota_credito'],
   ]);
 
+  await assert.rejects(service.queueMsMallDateRange('CAJA 1', '2026-12-08', '2026-12-08', 'T-123'), /más de un documento/);
+  const manualTicket = { ...sale, id: 'manual-only', displayId: 'T-ONLY', terminalId: 'CAJA 1', date: '2026-12-10T15:00:00Z' };
+  await dbAdapter.saveDocument('transactions', manualTicket);
+  await dbAdapter.saveDocument('transactions', { ...manualTicket, id: 'manual-neighbor', displayId: 'T-OTHER' });
+  await service.rememberAppliedMsMallSales(['manual-neighbor']);
+  assert.deepEqual(await service.queueMsMallDateRange('CAJA 1', '2026-12-10', '2026-12-10', ' t-only '), { queued: 1, blocked: 0 });
+  const beforeManual = requests.length;
+  await service.flushMsMallQueue({ force: true });
+  assert.equal(requests.length, beforeManual);
+  await service.rememberAppliedMsMallSales(['manual-only']);
+  await service.flushMsMallQueue({ force: true });
+  assert.deepEqual(requests.at(-1)!.data.rows.map((row: any) => row.documento_numero), ['manual-only']);
+  assert.deepEqual(await service.queueMsMallDateRange('CAJA 1', '2026-12-10', '2026-12-10', 'T-ONLY'), { queued: 0, blocked: 0 });
+
   for (const frequency of ['30', '60', '90'] as const) {
     await service.saveMsMallSettings({ ...settings, frequency: 'close' }, '');
     await service.saveMsMallSettings({ ...settings, frequency }, '');
