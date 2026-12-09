@@ -45,7 +45,7 @@ import { useKioskMode } from './hooks/useKioskMode';
 import { useBarcodeScanner } from './hooks/useBarcodeScanner';
 import { db } from './utils/db'; // Import Local DB
 import { dbAdapter } from './services/db';
-import { flushMsMallQueue, msMallSupported, persistMsMallClose } from './services/msmall/msMallIntegration'; // Import Adapter for Healthcheck
+import { persistMsMallClose } from './services/msmall/msMallIntegration'; // Import Adapter for Healthcheck
 import { retryDatabaseStartup } from './services/db/StartupRetry';
 import { syncManager } from './services/sync/SyncManager';
 import { apiSyncAdapter } from './services/sync/ApiSyncAdapter';
@@ -2944,18 +2944,6 @@ const AppContent: React.FC = () => {
     }
   };
 
-  useEffect(() => {
-    if (!isDataLoaded || !msMallSupported()) return;
-    const flush = () => { void flushMsMallQueue().catch(() => {}); };
-    flush();
-    window.addEventListener('online', flush);
-    const timer = window.setInterval(flush, 60_000);
-    return () => {
-      window.clearInterval(timer);
-      window.removeEventListener('online', flush);
-    };
-  }, [isDataLoaded]);
-
   const handleZReport = async (cashCounted: number, notes: string, reportData?: any) => {
     // 1. Robust Terminal ID Discovery
     const currentTerminal = (config.terminals || []).find(t => t.config?.currentDeviceId === deviceId);
@@ -3161,7 +3149,6 @@ const AppContent: React.FC = () => {
       await db.save('transactions', remainingTransactions);
       await db.save('cashMovements', remainingCashMovements);
       await db.save('collections', remainingCollections);
-      void flushMsMallQueue().catch(() => {});
 
       // 8. Global Reset (bounded wait to avoid UI freeze)
       console.log(`⚙️ Sending Global Reset for Terminal ${terminalId} to Master...`);

@@ -3,7 +3,8 @@ import { db } from '../../utils/db';
 import { dbAdapter } from '../db';
 import { apiSyncAdapter } from './ApiSyncAdapter';
 import { permissionService } from './PermissionService';
-import { postSalePostedToErp } from '../../utils/erpSyncLifecycle';
+import { getRecentAppliedErpSales, isErpSaleApplied, postSalePostedToErp } from '../../utils/erpSyncLifecycle';
+import { flushMsMallQueue, rememberAppliedMsMallSales } from '../msmall/msMallIntegration';
 import { InventoryLedgerEntry, CashMovement, ZReport, SyncStatus } from '../../types';
 
 export interface SyncState {
@@ -15,6 +16,7 @@ export interface SyncState {
 
 class BackgroundSyncManager {
     private isProcessing = false;
+    private retryMsMall = false;
     private interval: any = null;
     private listeners: Set<(state: SyncState) => void> = new Set();
     private state: SyncState = {
@@ -123,13 +125,15 @@ class BackgroundSyncManager {
         this.updateState({ isSyncing: true, hasError: false });
 
         const collectionErrors: string[] = [];
+        const appliedErpSales: string[] = [];
 
         try {
             // 1) Transactions first to prioritize sales visibility at central terminal.
             await this.processCollection<any>('transactions', async (item) => {
                 await apiSyncAdapter.pushTransaction(item);
                 try {
-                    await postSalePostedToErp(item);
+                    const response = await postSalePostedToErp(item);
+                    if (isErpSaleApplied(response)) appliedErpSales.push(item.id);
                 } catch (erpMirrorError) {
                     console.warn('⚠️ BackgroundSyncManager: ERP sale mirror failed, preserving local sync flow:', erpMirrorError);
                 }
@@ -174,8 +178,29 @@ class BackgroundSyncManager {
             this.updateState({ isSyncing: false, hasError: true });
         } finally {
             this.isProcessing = false;
+            void this.syncMsMallAfterErp(appliedErpSales).catch(() => {
+                console.warn('[MsMall] No se pudo procesar la cola secundaria.');
+            });
             await this.updatePendingCount();
         }
+    }
+
+    private async syncMsMallAfterErp(appliedErpSales: string[]) {
+        await rememberAppliedMsMallSales(appliedErpSales);
+        if (this.isProcessing || !navigator.onLine) return;
+        const force = this.retryMsMall;
+        this.retryMsMall = false;
+        await flushMsMallQueue({
+            force,
+            terminalId: permissionService.getTerminalId() || 'T1',
+            primaryIdle: () => !this.isProcessing && navigator.onLine,
+            refreshErpStatus: getRecentAppliedErpSales,
+        });
+    }
+
+    async retryMsMallAfterErp() {
+        this.retryMsMall = true;
+        await this.triggerSync();
     }
 
     /**

@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
 import { ArrowLeft } from 'lucide-react';
 import {
-  defaultMsMallSettings, flushMsMallQueue, getMsMallSettings, getMsMallStatus,
-  saveMsMallSettings, testMsMallConnection, type MsMallSettings as Settings,
+  defaultMsMallSettings, getMsMallSettings, getMsMallStatus, msMallFrequencies, queueMsMallDateRange,
+  saveMsMallSettings, testMsMallConnection, type MsMallFrequency, type MsMallSettings as Settings,
 } from '../services/msmall/msMallIntegration';
+import { backgroundSyncManager } from '../services/sync/BackgroundSyncManager';
 import { msMallOptionalFields, type MsMallOptionalField } from '../services/msmall/saleRows';
 
 const connectionFields = {
@@ -17,9 +18,14 @@ const connectionFields = {
 const inputClass = 'w-full rounded-lg border border-slate-300 bg-white px-3 py-2';
 const buttonClass = 'rounded-lg border border-slate-300 px-4 py-2 font-semibold disabled:opacity-50';
 
-export default function MsMallSettings({ onClose }: { onClose: () => void }) {
+export default function MsMallSettings({ onClose, terminalId }: { onClose: () => void; terminalId: string }) {
   const [settings, setSettings] = useState(defaultMsMallSettings);
   const [secret, setSecret] = useState('');
+  const [savedSettings, setSavedSettings] = useState<Settings>();
+  const settingsDirty = !!secret || JSON.stringify(settings) !== JSON.stringify(savedSettings);
+  const canSend = !!savedSettings?.enabled && !settingsDirty;
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
   const [hasSecret, setHasSecret] = useState(false);
   const [status, setStatus] = useState<Awaited<ReturnType<typeof getMsMallStatus>>>();
   const [ready, setReady] = useState(false);
@@ -31,6 +37,7 @@ export default function MsMallSettings({ onClose }: { onClose: () => void }) {
     void getMsMallSettings().then(result => {
       if (!mounted) return;
       setSettings(result.settings);
+      setSavedSettings(result.settings);
       setHasSecret(result.hasSecret);
       setReady(true);
     }).catch(() => {
@@ -47,12 +54,12 @@ export default function MsMallSettings({ onClose }: { onClose: () => void }) {
     return () => { mounted = false; window.clearInterval(timer); };
   }, []);
 
-  async function run(action: () => Promise<void>, success: string) {
+  async function run(action: () => Promise<void | string>, success = '') {
     setBusy(true);
     setNotice(undefined);
     try {
-      await action();
-      setNotice({ text: success });
+      const result = await action();
+      setNotice({ text: result || success });
     } catch (error) {
       setNotice({ text: (error as Error).message, error: true });
     } finally {
@@ -81,9 +88,10 @@ export default function MsMallSettings({ onClose }: { onClose: () => void }) {
             await saveMsMallSettings(settings, secret);
             const saved = await getMsMallSettings();
             setSettings(saved.settings);
+            setSavedSettings(saved.settings);
             setHasSecret(saved.hasSecret);
             setSecret('');
-            void flushMsMallQueue().catch(() => {});
+            void backgroundSyncManager.triggerSync().catch(() => {});
           }, 'Conexión guardada.');
         }}>
           <fieldset disabled={!ready || busy} className="space-y-5">
@@ -120,7 +128,15 @@ export default function MsMallSettings({ onClose }: { onClose: () => void }) {
             </section>
             <section className="space-y-4 rounded-xl border bg-white p-5">
               <h2 className="font-bold">Envío de facturas</h2>
-              <p className="text-sm"><strong>Frecuencia</strong> · Al confirmar el cierre Z</p>
+              <label className="block space-y-1 text-sm font-medium">
+                <span>Frecuencia automática</span>
+                <select className={inputClass} value={settings.frequency} onChange={event =>
+                  setSettings({ ...settings, frequency: event.target.value as MsMallFrequency })}>
+                  {(['close', '30', '60', '90'] as const).map(value =>
+                    <option key={value} value={value}>{msMallFrequencies[value]}</option>)}
+                </select>
+              </label>
+              <p className="text-sm text-slate-600">Los intervalos incluyen facturas nuevas de la caja abierta. MsMall espera la confirmación del ERP.</p>
               <p className="text-sm text-slate-600">Incluye fecha, hora, número de ticket, total bruto, impuesto y total neto. Los documentos de devolución quedan fuera de este envío.</p>
               <div className="flex flex-wrap gap-4">
                 {Object.entries(msMallOptionalFields).map(([field, label]) => (
@@ -143,22 +159,49 @@ export default function MsMallSettings({ onClose }: { onClose: () => void }) {
           </fieldset>
         </form>
 
+        <form className="space-y-4 rounded-xl border bg-white p-5" onSubmit={event => {
+          event.preventDefault();
+          void run(async () => {
+            const { queued, blocked } = await queueMsMallDateRange(terminalId, from, to);
+            setStatus(await getMsMallStatus());
+            await backgroundSyncManager.triggerSync();
+            if (!queued && !blocked) return 'No hay facturas nuevas para enviar en ese rango.';
+            return [
+              queued ? `${queued} factura(s) en cola a la espera del ERP.` : '',
+              blocked ? `${blocked} factura(s) con datos incompletos. Consulta Estado de envíos.` : '',
+            ].filter(Boolean).join(' ');
+          });
+        }}>
+          <h2 className="font-bold">Envío a demanda</h2>
+          {settingsDirty && ready && <p className="text-sm text-slate-600">Guarda los cambios de conexión antes de enviar.</p>}
+          <fieldset disabled={!canSend || busy} className="flex flex-wrap items-end gap-4">
+            <label className="space-y-1 text-sm font-medium">
+              <span>Desde</span>
+              <input className={inputClass} type="date" required value={from} max={to || undefined} onChange={event => setFrom(event.target.value)} />
+            </label>
+            <label className="space-y-1 text-sm font-medium">
+              <span>Hasta</span>
+              <input className={inputClass} type="date" required value={to} min={from || undefined} onChange={event => setTo(event.target.value)} />
+            </label>
+            <button type="submit" className={buttonClass}>Enviar</button>
+          </fieldset>
+        </form>
+
         {!!status && <section className="space-y-2 rounded-xl border bg-white p-5">
           <h2 className="font-bold">Estado de envíos</h2>
-          <p className="text-sm">Cierres pendientes · {status.pending}</p>
+          <p className="text-sm">Lotes pendientes · {status.pending}</p>
           {status.lastSent && <p className="text-sm">Último envío confirmado · {new Date(status.lastSent).toLocaleString('es-DO')}</p>}
           {!!status.previousDestination && <p className="text-sm text-amber-800">
-            {status.previousDestination} cierre(s) pendiente(s) de una conexión anterior.
+            {status.previousDestination} lote(s) pendiente(s) de una conexión anterior.
           </p>}
+          {status.waitingForErp > 0 && <p className="text-sm text-amber-800">Facturas pendientes de confirmación del ERP · {status.waitingForErp}</p>}
           {status.error && <p className="text-sm text-amber-800">{status.error}</p>}
           {!!status.pending && <button
-            type="button" className={buttonClass} disabled={busy}
-            onClick={() => void run(async () => {
-              await flushMsMallQueue(true);
-              const result = await getMsMallStatus();
-              setStatus(result);
-              if (result.error) throw new Error(result.error);
-            }, 'Estado de envíos actualizado.')}
+            type="button" className={buttonClass} disabled={!canSend || busy}
+            onClick={() => void run(
+              () => backgroundSyncManager.retryMsMallAfterErp(),
+              'Reintento programado después de la sincronización con el ERP.',
+            )}
           >Reintentar pendientes</button>}
         </section>}
         {notice && <p role={notice.error ? 'alert' : 'status'} className={notice.error ? 'text-red-700' : 'text-emerald-700'}>

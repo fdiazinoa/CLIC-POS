@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Transaction, ZReport } from '../types';
 
-test('MsMall verifies credentials with no sales and retries the exact committed close', async () => {
+test('MsMall requires ERP confirmation for closing, date range and scheduled sales', async () => {
   const requests: Array<{ url: string; data: any; headers: Record<string, string>; disableRedirects: boolean }> = [];
   let storedCredentials: string | undefined;
   let failUpload = true;
   Object.assign(globalThis, {
     androidBridge: {},
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
     Capacitor: {
       PluginHeaders: [
         { name: 'MsMallCredentials', methods: [{ name: 'read', rtype: 'promise' }, { name: 'write', rtype: 'promise' }] },
@@ -40,6 +41,11 @@ test('MsMall verifies credentials with no sales and retries the exact committed 
     docs.set(doc.id, doc);
     collections.set(name, docs);
   };
+
+  dbAdapter.bulkUpsert = async (name, documents) => {
+    for (const document of documents) await dbAdapter.saveDocument(name, document);
+  };
+  dbAdapter.getDocument = async (name, id) => collections.get(name)?.get(id) ?? null;
 
   let failLocalWrite = true;
   dbAdapter.saveDocumentSet = async entries => {
@@ -84,6 +90,12 @@ test('MsMall verifies credentials with no sales and retries the exact committed 
     { ...sale, id: 'refund-2', documentType: undefined, ncfType: 'B04' },
   ], 'DOP');
   assert.equal((await dbAdapter.getCollection('zReports')).length, 1);
+  await service.flushMsMallQueue({ force: true });
+  assert.equal(requests.length, 2, 'manual retry must not bypass a missing ERP confirmation');
+  assert.equal((await service.getMsMallStatus()).waitingForErp, 1);
+  await service.rememberAppliedMsMallSales([sale.id]);
+  await service.flushMsMallQueue({ primaryIdle: () => false });
+  assert.equal(requests.length, 2, 'MsMall must yield while the ERP sync is running');
   await service.flushMsMallQueue();
   const failed = await service.getMsMallStatus();
   assert.equal(failed.pending, 1);
@@ -97,7 +109,7 @@ test('MsMall verifies credentials with no sales and retries the exact committed 
     ticket_numero: 'T-123', comprobante: 'E320000000001', moneda: 'USD', tasa_cambio: 61.25,
   }]);
   failUpload = false;
-  await service.flushMsMallQueue(true);
+  await service.flushMsMallQueue({ force: true });
   assert.deepEqual(requests.at(-1)!.data, sent);
   const completed = await service.getMsMallStatus();
   assert.equal(completed.pending, 0);
@@ -105,4 +117,44 @@ test('MsMall verifies credentials with no sales and retries the exact committed 
   const previousCount = requests.length;
   await service.flushMsMallQueue();
   assert.equal(requests.length, previousCount);
+  const { isErpSaleApplied } = await import('../utils/erpSyncLifecycle');
+  assert.equal(isErpSaleApplied({ status: 'accepted', sync_status: 'PENDING', applied: false }), false);
+  assert.equal(isErpSaleApplied({ status: 'accepted', sync_status: 'FAILED', applied: false }), false);
+  assert.equal(isErpSaleApplied({ status: 'accepted', sync_status: 'APPLIED', applied: true }), true);
+
+  await dbAdapter.saveDocument('transactionHistory', { ...sale, id: 'history-1', terminalId: 'CAJA 1' });
+  await dbAdapter.saveDocument('transactionHistory', {
+    ...sale, id: 'missing-amounts', terminalId: 'CAJA 1', taxAmount: undefined, netAmount: undefined,
+  });
+  await dbAdapter.saveDocument('transactionHistory', { ...sale, id: 'other-cashier', terminalId: 'CAJA 2' });
+  await dbAdapter.saveDocument('transactions', { ...sale, id: 'other-day', terminalId: 'CAJA 1', date: '2026-12-09T04:00:00Z' });
+  await assert.rejects(service.queueMsMallDateRange('CAJA 1', '2026-02-30', '2026-03-04'), /rango válido/);
+  assert.deepEqual(await service.queueMsMallDateRange('CAJA 1', '2026-12-08', '2026-12-08'), { queued: 1, blocked: 1 });
+  assert.deepEqual(await service.queueMsMallDateRange('CAJA 1', '2026-12-08', '2026-12-08'), { queued: 0, blocked: 0 });
+  await service.flushMsMallQueue({ force: true, refreshErpStatus: async () => ['history-1'] });
+  assert.deepEqual(requests.at(-1)!.data.rows.map((row: any) => row.documento_numero), ['history-1']);
+
+  for (const frequency of ['30', '60', '90'] as const) {
+    await service.saveMsMallSettings({ ...settings, frequency: 'close' }, '');
+    await service.saveMsMallSettings({ ...settings, frequency }, '');
+    const { intervalFrom } = JSON.parse(storedCredentials!);
+    const invoiceId = `interval-${frequency}`;
+    const invoice = { ...sale, id: invoiceId, terminalId: 'CAJA 1', date: new Date(intervalFrom + 1000).toISOString() };
+    await dbAdapter.saveDocument('transactions', invoice);
+    await service.rememberAppliedMsMallSales([invoiceId]);
+    const due = intervalFrom + Number(frequency) * 60_000;
+    const before = requests.length;
+    await service.persistMsMallClose({ id: `close-${frequency}`, terminalId: 'CAJA 1' } as ZReport, [invoice], 'DOP');
+    await service.flushMsMallQueue({ terminalId: 'CAJA 1', now: due - 1 });
+    assert.equal(requests.length, before);
+    await service.flushMsMallQueue({ terminalId: 'CAJA 1', now: due });
+    assert.ok(requests.length > before);
+    assert.deepEqual(requests.at(-1)!.data.rows.map((row: any) => row.documento_numero), [invoiceId]);
+    const after = requests.length;
+    await service.flushMsMallQueue({ terminalId: 'CAJA 1', now: due + 1000 });
+    assert.equal(requests.length, after);
+  }
+
+  await service.saveMsMallSettings({ ...settings, enabled: false }, '');
+  await assert.rejects(service.queueMsMallDateRange('CAJA 1', '2026-12-08', '2026-12-08'), /Activa/);
 });

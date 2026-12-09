@@ -467,7 +467,7 @@ const Settings: React.FC<SettingsProps> = (props) => {
 
       case 'MSMALL':
         return msMallSupported() && hasPermission('SETTINGS_ACCESS')
-          ? <MsMallSettings onClose={() => setCurrentView('HOME')} />
+          ? <MsMallSettings terminalId={props.terminalId || 'T1'} onClose={() => setCurrentView('HOME')} />
           : null;
 
       case 'SYNC':
@@ -836,7 +836,7 @@ const Settings: React.FC<SettingsProps> = (props) => {
               {msMallSupported() && <section>
                 <h2 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-6 border-b border-slate-100 pb-2">Integraciones</h2>
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
-                  <SettingsCard icon={Cloud} label="MsMall" description="Facturas al cierre Z" color="bg-blue-700" onClick={() => setCurrentView('MSMALL')} locked={!hasPermission('SETTINGS_ACCESS')} />
+                  <SettingsCard icon={Cloud} label="MsMall" description="Envío de facturas" color="bg-blue-700" onClick={() => setCurrentView('MSMALL')} locked={!hasPermission('SETTINGS_ACCESS')} />
                 </div>
               </section>}
 
