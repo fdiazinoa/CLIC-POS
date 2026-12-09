@@ -4,7 +4,8 @@ import {requiresProductStockAvailability} from '../../utils/productStockPolicy';
 import Decimal from 'decimal.js';
 import type {CartItem,Transaction,BusinessConfig} from '../../types';
 import type {PresentationCommitProof} from './runtime';
-import {canonicalPresentationJson,inventoryPresentationRevision,validateInventoryPresentation} from './contract';
+import {canonicalPresentationJson,inventoryPresentationRevision,presentationUnitPrice,validateInventoryPresentation,type InventoryPresentationMaster} from './contract';
+import {assertV3TariffConversion,readV3TariffFxQuote} from '../sync/LargeMasterSyncV3TariffFx';
 import {presentationAuthority} from './authority';
 import {validatePresentationContext} from './client';
 import {presentationInventoryQuantity} from './selection';
@@ -39,7 +40,17 @@ export async function assertPresentationCommit(transaction:Transaction,proof:Pre
   if(!expected||rows.length!==1||rows[0].content!==expected||line.quantity<=0||line.variantId||line.variantSku||descriptor.tariffId!==line.v3SaleAuthority?.tariffId||line.v3SaleAuthority?.warehouseId!==authority.scope.warehouseId)throw Error('INVENTORY_PRESENTATION_COMMIT_PROOF_CHANGED');
   const delivered=await read<{content:string}>("SELECT DISTINCT x.content FROM inventory_presentation_selection x JOIN inventory_presentation_sessions s ON s.id=x.session_id WHERE s.context_key=? AND s.binding_key=? AND s.state='COMPLETE' AND x.master_revision=? AND x.item_id=? LIMIT 2",[proof.contextKey,proof.bindingKey,descriptor.masterRevision,line.id]);
   if(delivered.length!==1||delivered[0].content!==expected)throw Error('INVENTORY_PRESENTATION_COMMIT_PROOF_CHANGED');
-  await validateInventoryPresentation(line as CartItem&{inventoryPresentation:unknown},JSON.parse(expected));
+  const master=JSON.parse(expected) as InventoryPresentationMaster;
+  await validateInventoryPresentation(line as CartItem&{inventoryPresentation:unknown},master);
+  if(line.tariffConversion){
+   const sourceTariffs=await read<{record_json:string}>('SELECT record_json FROM master_v3_tariffs WHERE sync_version=? AND tariff_id=? AND active=1',[line.v3SaleAuthority!.syncVersion,descriptor.tariffId]);
+   const quote=sourceTariffs.length===1?readV3TariffFxQuote(JSON.parse(sourceTariffs[0].record_json)):undefined;
+   const prices=await read<{price:number}>('SELECT price FROM master_v3_prices WHERE sync_version=? AND article_id=? AND tariff_id=?',[line.v3SaleAuthority!.syncVersion,line.id,descriptor.tariffId]);
+   const rawPrice=prices.length===1?prices[0].price:NaN;
+   const format=master.formats.find(row=>row.id===descriptor.format.id)!;
+   assertV3TariffConversion(line,quote?{...quote,sourceUnitPrice:rawPrice,
+    sourceCommercialPrice:presentationUnitPrice(format,descriptor.tariffId,master)}:undefined,descriptor.tariffId);
+  }
  }
  for(const line of selected){if(line.type!=='SERVICE'&&line.isInventoriable===true&&requiresProductStockAvailability(line)&&!requirements.some(r=>r.productId===line.id&&r.warehouseId===authority.scope.warehouseId))throw Error('INVENTORY_PRESENTATION_BASE_DEMAND_REQUIRED');}
  for(const requirement of requirements){

@@ -1,4 +1,5 @@
 import { assertSealedReturnOriginalLine } from '../fiscal/RetainedReturnLine';
+import { configuredFiscalBaseCurrency } from '../fiscal/DopFiscalSettlement';
 import { markSettingsReturnV3Failure, measureSettingsReturnQa } from '../../settingsReturnQaTrace';
 import { markInteractionStage, measureInteractionStage, type PosInteractionTrace } from '../../utils/interactionPerformance';
 import { v3ConfigScopeChangeReason, v3OperationalConfigContext, type V3OperationalAuthorityConfig } from './LargeMasterSyncV3OperationalConfigScope';
@@ -6,6 +7,7 @@ import {readOfflineV3OperationalAuthority,type V3LocalOperationalIdentity,type V
 import {readOperationalCatalogBindingProof} from './OperationalTerminalConfig';
 import {resolveSyncTarget} from './SyncProfile';
 import {assertInventoryPresentationEligible} from '../inventoryPresentations/eligibility';
+import { presentationUnitPrice } from '../inventoryPresentations/contract';
 import Decimal from 'decimal.js';
 import {createPresentationRuntime,presentationAuthority,validatePresentationCart} from '../inventoryPresentations/runtime';
 import {presentationInventoryQuantity} from '../inventoryPresentations/selection';
@@ -31,6 +33,7 @@ import { LargeMasterSyncV3Error, type LargeMasterSyncV3Store, type LargeMasterSy
 import { requiresV3SaleAvailability, type V3FinancialIntent } from './LargeMasterSyncV3RefundAuthority';
 import type { DurableDocumentMutation } from '../db/DatabaseAdapter';
 import { validateV3PinnedLineSource } from './LargeMasterSyncV3LineSource';
+import { assertV3TariffConversion } from './LargeMasterSyncV3TariffFx';
 import { largeMasterSyncV3DownloadOrigin } from './LargeMasterSyncV3DownloadOrigin';
 import { createLargeMasterSyncV3SessionCoordinator } from './LargeMasterSyncV3SetupCompletion';
 import type { LargeMasterSyncV3Metric } from './LargeMasterSyncV3Client';
@@ -540,11 +543,16 @@ export class LargeMasterSyncV3OperationalSession {
     const currentCatalog = await prepare('ADD_CATALOG_OPEN', () => this.catalogAfterAssert(tariffId, warehouseId));
     // Reuse reads only inside this validation. Each line still checks its own authority and price.
     const currentArticles = new Map<string, ReturnType<typeof currentCatalog.get>>();
-    const readCurrentArticle = (id: string, trace?: PosInteractionTrace) => {
-      let article = currentArticles.get(id);
+    // A previously issued source with no conversion must never acquire the current FX quote
+    // retroactively. Neither a new sale nor an uncommitted retained cart can take this route.
+    const historicalPriceAlreadyIssued = (line: CartItem) => (refund || fiscalDeliveryOnly) && !line.tariffConversion;
+    const readCurrentArticle = (line: CartItem, trace?: PosInteractionTrace) => {
+      const historical = historicalPriceAlreadyIssued(line);
+      const key = JSON.stringify([line.id, historical]);
+      let article = currentArticles.get(key);
       if (!article) {
-        article = currentCatalog.get(id, trace, !!addTrace && !refund && !retained && !fiscalDeliveryOnly);
-        currentArticles.set(id, article);
+        article = currentCatalog.get(line.id, trace, !!addTrace && !refund && !retained && !fiscalDeliveryOnly, historical);
+        currentArticles.set(key, article);
       }
       return article;
     };
@@ -565,7 +573,7 @@ export class LargeMasterSyncV3OperationalSession {
         assertSealedReturnOriginalLine(retained.items, line, sealedReturnPreparation);
       } else if (refund) assertV3RetainedLine(line, retained, true);
       if (stamp.syncId === this.ready.runtime.version.syncId && stamp.syncVersion === this.ready.runtime.version.syncVersion) {
-        return readCurrentArticle(line.id, trace);
+        return readCurrentArticle(line, trace);
       }
       if (!refund) assertV3RetainedLine(line, retained);
       // Delivery of an already committed invoice is distinct from a new sale/refund checkout.
@@ -595,7 +603,7 @@ export class LargeMasterSyncV3OperationalSession {
         runtime: LargeMasterSyncV3Runtime.retained(this.store, { syncId: stamp.syncId, syncVersion: stamp.syncVersion, contractVersion: 2 }),
         inventoryVersion: anchor.version, inventoryCursor: anchor.cursor,
         inventorySyncId: anchor.syncId, inventorySyncVersion: anchor.syncVersion }, tariffId, warehouseId));
-      return sourceCatalogs.get(key)!.get(line.id, trace);
+      return sourceCatalogs.get(key)!.get(line.id, trace, false, historicalPriceAlreadyIssued(line));
     };
     // Only an independently read retained account permits mixed source generations.
     const fiscalLines = retained ? lines.map(line => ({ ...line, v3SaleAuthority: authority })) : lines;
@@ -610,17 +618,28 @@ export class LargeMasterSyncV3OperationalSession {
       const source = addTrace && addTrace.stages.ADD_CATALOG_READ_START === undefined
         ? await measureInteractionStage(addTrace, 'ADD_CATALOG_READ_START', 'ADD_CATALOG_READ_END', () => sourceFor(line, addTrace))
         : await sourceFor(line);
-      const current = currentGeneration ? source : await readCurrentArticle(line.id);
+      const current = currentGeneration ? source : await readCurrentArticle(line);
       if (intent === 'SALE' && !current) throw new LargeMasterSyncV3Error('SYNC_V3_ARTICLE_UNAVAILABLE');
       if (!source || source.product.appliedTaxIds?.join('|') !== line.appliedTaxIds?.join('|')) {
         throw new LargeMasterSyncV3Error('SYNC_V3_ARTICLE_UNAVAILABLE');
       }
+      let expectedConversion = source.product.tariffConversion;
       if(line.inventoryPresentation&&presentationProof){
         assertInventoryPresentationEligible(source.product);
         const master=JSON.parse(presentationProof.masters[line.inventoryPresentation.masterRevision]||'null');
         const base=master?.basePrices?.find((row:any)=>row.tariffId===tariffId);
-        if(!base||!new Decimal(base.price).eq(source.product.price)||base.taxIncluded!==source.authority.taxIncluded)throw Error('INVENTORY_PRESENTATION_CATALOG_PRICE_CHANGED');
+        if(!base||!new Decimal(base.price).eq(expectedConversion?.sourceUnitPrice ?? source.product.price)||base.taxIncluded!==source.authority.taxIncluded)throw Error('INVENTORY_PRESENTATION_CATALOG_PRICE_CHANGED');
+        if (expectedConversion) {
+          const format = master.formats.find((row: { id: string }) => row.id === line.inventoryPresentation!.format.id);
+          if (!format) throw Error('INVENTORY_PRESENTATION_CATALOG_PRICE_CHANGED');
+          expectedConversion = { ...expectedConversion, sourceCommercialPrice: presentationUnitPrice(format, tariffId, master) };
+        }
+      } else if (fiscalDeliveryOnly && line.inventoryPresentation && expectedConversion && line.tariffConversion) {
+        // Delivery uses the already committed commercial amount; its draft proof was checked by the writer.
+        expectedConversion = { ...expectedConversion, sourceCommercialPrice: line.tariffConversion.sourceCommercialPrice };
       }
+      if (expectedConversion && configuredFiscalBaseCurrency(config) !== 'DOP') throw Error('SYNC_V3_TARIFF_FX_BASE_REQUIRED');
+      assertV3TariffConversion(line, expectedConversion, tariffId);
       validateV3PinnedLineSource(line, source.product, source.authority);
       onValidatedSource?.(line, source.product);
       if (!source.product.activeInWarehouses?.includes(warehouseId)) throw new LargeMasterSyncV3Error('SYNC_V3_WAREHOUSE_UNAVAILABLE');

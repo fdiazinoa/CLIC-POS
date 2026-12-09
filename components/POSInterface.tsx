@@ -5,6 +5,7 @@ import {compileDispatchCheckoutSource,dispatchCatalogueView,dispatchTrackingOpti
 import {dispatchCommercialSource,dispatchPaymentIntents} from '../services/db/CompanyDispatchEscrowStore';
 import {synchronizeNativeCompanyDispatch} from '../services/dispatch/CompanyDispatchRuntime';
 import { describeV3Error } from '../utils/v3ErrorMessages';
+import { assertStandaloneV3TariffFxLines, convertV3TariffPrice, isV3UsdTariff } from '../services/sync/LargeMasterSyncV3TariffFx';
 import { describePresentationError } from '../utils/presentationErrorMessages';
 import { describeFiscalCheckoutFailure } from '../utils/fiscalCheckoutErrorMessages';
 import { alternativeWarehouseForLines } from '../utils/warehouseScope';
@@ -1005,7 +1006,8 @@ const ProductGridCard = React.memo(({
    const outOfStock = isProductOutOfStock(product);
    const imageSrc = showProductImages ? resolveProductImageSrc(product) : '';
    const hasPromotion = hasPromotionForProduct(product);
-   const price = getProductPrice(product);
+   const price = product.tariffConversion?.sourceUnitPrice ?? getProductPrice(product);
+   const currencySymbol = product.tariffConversion ? 'US$' : baseCurrencySymbol;
    const graphicTone = resolveProductGraphicTone(product);
    const graphicNameSize = productName.length > 34
       ? 'text-[1.05rem]'
@@ -1039,7 +1041,7 @@ const ProductGridCard = React.memo(({
          }
          role={compactHandheld ? 'button' : undefined}
          tabIndex={compactHandheld ? 0 : undefined}
-         aria-label={compactHandheld ? `${productName}, ${baseCurrencySymbol}${price.toFixed(2)}${outOfStock ? ', sin stock' : ''}${warehouseSaleBlocked ? ', sin almacén en esta caja' : ''}` : undefined}
+         aria-label={compactHandheld ? `${productName}, ${currencySymbol}${price.toFixed(2)}${outOfStock ? ', sin stock' : ''}${warehouseSaleBlocked ? ', sin almacén en esta caja' : ''}` : undefined}
          onKeyDown={compactHandheld ? (event) => {
             if (event.target !== event.currentTarget) return;
             if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onProductClick(product); }
@@ -1077,7 +1079,7 @@ const ProductGridCard = React.memo(({
                {!isWeighted && hasVariants && <Layers size={16} aria-label="Tiene variantes" />}
             </div>
             <h3 className="handheld-product-name">{productName}</h3>
-            <div className="handheld-product-price"><strong>{baseCurrencySymbol}{price.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong><span aria-hidden="true">+</span></div>
+            <div className="handheld-product-price"><strong>{currencySymbol}{price.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong><span aria-hidden="true">+</span></div>
             {hasPromotion && <button type="button" className="handheld-promotion" onClick={(event) => { event.stopPropagation(); onOpenPromotion(product); }}>Ver oferta</button>}
             {warehouseSaleBlocked && <span className="handheld-warehouse-label">Sin almacén en esta caja</span>}
          </> : <>
@@ -1192,7 +1194,7 @@ const ProductGridCard = React.memo(({
                      ? 'text-[1.42rem]'
                      : isCompactMobileCard
                         ? 'text-[1.3rem]'
-                        : 'text-[1.5rem]'}`}>{baseCurrencySymbol}{price.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+                        : 'text-[1.5rem]'}`}>{currencySymbol}{price.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
             </div>
          </div>
          {warehouseSaleBlocked && (
@@ -3680,12 +3682,16 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    }, [activeTariffTokens, productPriceIndex, products]);
 
    const getTariffPrice = useCallback((p: Product) => {
+      if (v3Operational && isV3UsdTariff(activeTariff?.currency)) {
+         return p.v3SaleAuthority?.tariffId === activeTariffId && p.tariffConversion ? p.price : null;
+      }
+      if (p.tariffConversion && p.v3SaleAuthority?.tariffId === activeTariffId) return p.price;
       const issued=dispatchView.catalogues[p.id]?.commercialItem.metadata?.tariffs?.find((row:any)=>row.tariffId===activeTariffId);if(issued?.price!=null&&Number.isFinite(Number(issued.price)))return Number(issued.price);
       if (p?.id && productTariffPriceById.has(p.id)) {
          return productTariffPriceById.get(p.id) ?? null;
       }
       return resolveActiveTariffPrice(p, activeTariffTokens, productPriceIndex);
-   }, [activeTariffTokens, productPriceIndex, productTariffPriceById,activeTariffId,dispatchView]);
+   }, [activeTariffTokens, productPriceIndex, productTariffPriceById,activeTariffId,activeTariff?.currency,dispatchView,v3Operational]);
 
    const productHasBasePrice = useCallback((p: Product) => {
       const price = Number(p?.price);
@@ -3936,6 +3942,9 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       };
       try {
       if (v3Operational) {
+         if (isV3UsdTariff(activeTariff?.currency) && getTariffPrice(product) === null) {
+            throw Error('SYNC_V3_TARIFF_FX_REQUIRED');
+         }
          if (consignmentPatch || modifiers?.length && !restaurantConfig && !selectedVariant) {
             throw new Error('SYNC_V3_ADVANCED_ARTICLE_CONTRACT_REQUIRED');
          }
@@ -4073,7 +4082,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
          if (failed) finishInteraction(trace, 'failed');
          else if (!trace.renderTarget) finishInteraction(trace, 'cancelled');
       }
-   }, [dispatchProjection?.mode, activeTable?.currentOrderId, activeTable?.id, activeDirectV3TicketId, activeTableSellerId, activeTerminalConfig, authorizeSubtotalizedEdit, blockRecoveredUberOrderMutation, canAddItemToCart, cart, ensureSalesWithOpenZPermission, getProductPrice, onUpdateCart, v3Operational, rejectFormatQuickReturn, isReturnMode]);
+   }, [dispatchProjection?.mode, activeTable?.currentOrderId, activeTable?.id, activeDirectV3TicketId, activeTableSellerId, activeTerminalConfig, activeTariff?.currency, authorizeSubtotalizedEdit, blockRecoveredUberOrderMutation, canAddItemToCart, cart, ensureSalesWithOpenZPermission, getProductPrice, getTariffPrice, onUpdateCart, v3Operational, rejectFormatQuickReturn, isReturnMode]);
    const addToCart = useCallback((...args: Parameters<typeof performAddToCart>[1]) => {
       if (rejectFormatQuickReturn(args[0],isReturnMode || Number(args[1] ?? 1) < 0)) return Promise.resolve(false);
       const cardTrace = activeAddTraceRef.current;
@@ -4101,6 +4110,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
 
    const addSelectedFormat = useCallback(async (product: Product, format: ArticleFormat, price: number, quantity = 1, modifiers: string[] = [],trackingData?:Parameters<typeof trackingSelectionsForCart>[0]) => {
       if (rejectFormatQuickReturn(product,isReturnMode || quantity < 0)) { setFormatSelection(null); return false; }
+      if (product.tariffConversion) { setErrorToast(describeV3Error(Error('SYNC_V3_TARIFF_FX_CHECKOUT_UNSUPPORTED'))); return false; }
       if (!articleFormatsEnabled) { setErrorToast('Presentaciones pendientes de habilitación'); return false; }
       const context = v3Operational;
       if (context?.canAddCatalogItem?.() === false) return false;
@@ -4140,8 +4150,10 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
          if(isReturnMode||quantity<=0)assertInventoryPresentationReturnAllowed(product);
          const selected=master.formats.find(f=>f.id===formatId&&f.active&&f.allowSale);if(!selected)throw Error('INVENTORY_PRESENTATION_SALE_NOT_ALLOWED');
          const {inventoryPresentationMaster:_overlay,...source}=product;
-         const price=presentationUnitPrice(selected,activeTariffId,master);
-         const line={...source,price,originalPrice:price,inventoryPresentation:{schemaVersion:1 as const,itemId:master.itemId,variantId:null,format:presentationFormatSnapshot(selected),commercialQuantity:quantity,baseQuantity:presentationBaseQuantity(quantity,selected.factor),tariffId:activeTariffId,masterRevision:master.masterRevision}};
+         const sourceCommercialPrice=presentationUnitPrice(selected,activeTariffId,master);
+         const tariffConversion=product.tariffConversion?{...product.tariffConversion,sourceCommercialPrice}:undefined;
+         const price=tariffConversion?convertV3TariffPrice(sourceCommercialPrice,tariffConversion):sourceCommercialPrice;
+         const line={...source,price,originalPrice:price,...(tariffConversion?{tariffConversion}:{}),inventoryPresentation:{schemaVersion:1 as const,itemId:master.itemId,variantId:null,format:presentationFormatSnapshot(selected),commercialQuantity:quantity,baseQuantity:presentationBaseQuantity(quantity,selected.factor),tariffId:activeTariffId,masterRevision:master.masterRevision}};
          clearPresentationSelection();return addToCart(line as CartItem,quantity,price);
       }catch(error){setErrorToast(error instanceof Error?error.message:String(error));return Promise.resolve(false);}
    },[activeTariffId,isReturnMode,addToCart,clearPresentationSelection]);
@@ -5707,10 +5719,10 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       dto: presentationSelectorDTO(master),
       variantId: null,
       tariffId: activeTariffId,
-      baseTariffPrice: getProductPrice(product),
+      baseTariffPrice: product.tariffConversion?.sourceUnitPrice ?? getProductPrice(product),
       stockBase: getScopedProductStock(product) - (committedByProduct[product.id] || 0)
          - cart.filter(line => line.id === product.id).reduce((sum, line) => sum + presentationInventoryQuantity(line), 0),
-      currencySymbol: baseCurrency.symbol,
+      currencySymbol: product.tariffConversion ? 'US$' : baseCurrency.symbol,
    });
    const getCartItemTaxSummary = useCallback((item: CartItem) => {
       if (isSelectedCustomerTaxExempt) return 'Cliente exento';
@@ -7113,6 +7125,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                   items: documentItems,
                   total: documentTotal,
                   ...(v3Operational&&!hasReturns&&baseCurrency.code==='DOP'?{currency:'DOP'}:{}),
+                  ...(documentItems.some(line => line.tariffConversion) ? { exchangeRate: 1 } : {}),
                   payments: paymentsForTransaction,
                   ...documentConsignmentFields,
                   consignmentSyncStatus: documentConsignmentFields.consignmentId ? 'PENDING' : undefined,
@@ -7671,7 +7684,17 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       return assertNewCheckoutFiscalAuthority();
    };
    const assertNewCheckoutFiscalAuthority = async (assertAdmissionCurrent?:()=>void) => {
-      if(processedCart.some(line=>line.inventoryPresentation!==undefined)){
+      const usdCheckout = processedCart.some(line => line.tariffConversion)
+         || v3Operational && isV3UsdTariff(activeTariff?.currency);
+      if (usdCheckout) {
+         if (!v3Operational) throw Error('SYNC_V3_TARIFF_FX_REQUIRED');
+         if (baseCurrency.code !== 'DOP') throw Error('SYNC_V3_TARIFF_FX_BASE_REQUIRED');
+         if (activeTable || isOrderTakerMode || hasV3ReservationCart || activeV3Reservation || activeRecoveredReservation
+             || activeDirectV3TicketId || dispatchProjection?.mode === 'WAREHOUSE_DISPATCH' || activePaymentFraction
+             || redeemedCoupon || discountAmount !== 0 || cartTip !== 0) throw Error('SYNC_V3_TARIFF_FX_CHECKOUT_UNSUPPORTED');
+         assertStandaloneV3TariffFxLines(processedCart);
+      }
+      if(usdCheckout||processedCart.some(line=>line.inventoryPresentation!==undefined)){
          if(!v3Operational||isOrderTakerMode)throw Error('INVENTORY_PRESENTATION_CHECKOUT_REQUIRED');
          await (v3Operational.validateCheckout ?? v3Operational.validate)(processedCart);assertAdmissionCurrent?.();
       }
@@ -7913,6 +7936,9 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       const nativeDispatchState=await dbAdapter.readDispatchActivePoolState?.();
       if(dispatchProjection?.phase==='PREPARING'||nativeDispatchState==='FROZEN')throw Error('La caja está cerrando la transición de despacho. Sincroniza los efectos pendientes y espera la activación de la política.');
       const dispatchCheckout=dispatchProjection?.mode==='WAREHOUSE_DISPATCH'||nativeDispatchState==='WAREHOUSE_DISPATCH';
+      if ((dispatchCheckout || voluntaryTip !== 0) && processedCart.some(line => line.tariffConversion)) {
+         throw Error('SYNC_V3_TARIFF_FX_CHECKOUT_UNSUPPORTED');
+      }
       if(dispatchCheckout&&voluntaryTip!==0)throw Error('DISPATCH_SERVICE_CHARGE_NOT_READY');
       if(dispatchCheckout&&(!dbAdapter.readDispatchCheckoutAuthority||!dbAdapter.prepareDispatchPrecharge||!dbAdapter.markDispatchEffectPossible||!v3Operational))throw Error('El despacho requiere la base local nativa y sus cupos instalados antes de cobrar.');
       recordCheckoutDiagnostic('PREP_AUTHORITY_START');
@@ -10281,8 +10307,8 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                                        <span
                                           className={`shrink-0 font-black ${whBlocked ? 'text-gray-600' : 'text-gray-900'}`}
                                        >
-                                          {baseCurrency.symbol}
-                                          {getProductPrice(product).toLocaleString('en-US', {
+                                          {product.tariffConversion ? 'US$' : baseCurrency.symbol}
+                                          {(product.tariffConversion?.sourceUnitPrice ?? getProductPrice(product)).toLocaleString('en-US', {
                                              minimumFractionDigits: 2,
                                              maximumFractionDigits: 2
                                           })}
@@ -10523,6 +10549,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                                              {hasDiscount && <span className="text-[10px] text-red-500 font-bold line-through">{baseCurrency.symbol}{displayWeightPrice(item, item.originalPrice!).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: item.weightPresentation ? 8 : 2 })}</span>}
                                           </div>
                                           <span className="text-[9px] font-bold text-gray-500 uppercase tracking-tighter">{lineTaxSummary}</span>
+                                          {item.tariffConversion && <span className="text-[10px] font-semibold text-slate-500">Tarifa US${item.tariffConversion.sourceCommercialPrice.toFixed(2)}</span>}
                                           {item.consignmentDocumentNo && (
                                              <span className="mt-1 inline-flex w-fit rounded-full bg-cyan-50 px-2 py-0.5 text-[9px] font-black uppercase tracking-wide text-cyan-700">
                                                 Cons. {item.consignmentDocumentNo}
@@ -10714,7 +10741,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                                        </span>
                                        <span className="shrink-0 text-slate-300">&middot;</span>
                                        <span className="truncate">
-                                          {item.weightPresentation
+                                          {item.tariffConversion ? `Tarifa US$${item.tariffConversion.sourceCommercialPrice.toFixed(2)}` : item.weightPresentation
                                              ? weightLineLabel(item, baseCurrency.symbol, item.price, quantityPresentation.salesDecimals)
                                              : `${baseCurrency.symbol}${item.price.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}${item.quantity > 1 ? ' c/u' : ''}`}
                                        </span>
