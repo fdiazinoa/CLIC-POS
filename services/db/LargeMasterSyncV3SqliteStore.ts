@@ -1116,12 +1116,18 @@ export class LargeMasterSyncV3SqliteStore implements LargeMasterSyncV3Store {
     requireOperationalVersion(runtime);
     // Only category metadata crosses the bridge, irrespective of article count.
     const result = await this.connection().query(`SELECT CASE WHEN a.pos_category_id <> '' THEN a.pos_category_id ELSE a.pos_category_key END AS category_key,
-      MIN(a.pos_category_label) AS label FROM master_v3_articles a INDEXED BY idx_master_v3_articles_pos_category
+      MIN(a.pos_category_label) AS label,
+      MAX(CASE WHEN a.pos_category_id <> '' THEN 1 ELSE 0 END) AS has_explicit_id
+      FROM master_v3_articles a INDEXED BY idx_master_v3_articles_pos_category
       WHERE a.sync_version = ? AND a.active = 1 AND a.sellable = 1 AND (a.pos_category_id <> '' OR a.pos_category_key <> '')
       AND EXISTS (SELECT 1 FROM master_v3_prices p WHERE p.sync_version = a.sync_version
         AND p.article_id = a.article_id AND p.tariff_id = ? AND p.price >= 0)
       GROUP BY category_key ORDER BY category_key`, [runtime.syncVersion, tariffId]);
-    return rows(result).map(row => ({ key: String(row.category_key), label: String(row.label) }));
+    return rows(result).map(row => ({
+      key: String(row.category_key),
+      label: String(row.label),
+      hasExplicitId: row.has_explicit_id == null ? undefined : Number(row.has_explicit_id) === 1,
+    }));
   }
 
   async searchOperationalArticles(runtime: LargeMasterSyncV3RuntimeVersion, query: string, categoryId: V3CategoryFilter = null, limit = 60): Promise<Record<string, unknown>[]> {
