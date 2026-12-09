@@ -67,10 +67,11 @@ test('native rows use the sale order and describe the same price and base units 
 test('Tickets opens its web picker only from an explicit search result click', () => {
   const pos = readFileSync(new URL('../components/POSInterface.tsx', import.meta.url), 'utf8');
   const searchStart = pos.indexOf('/* RETAIL MODE SEARCH BAR */');
-  const resultClick = pos.indexOf('handleProductClick(product, preview, isCurrent)', searchStart);
+  const resultClick = pos.indexOf('handleProductClick(product, matchingRetailPreview, isCurrent)', searchStart);
+  assert.ok(searchStart >= 0 && resultClick > searchStart);
   const search = pos.slice(searchStart, pos.indexOf('</button>', resultClick));
   assert.match(search, /onChange=\{\(e\) => handleCatalogSearchInput\(e.target.value\)\}/);
-  assert.match(search, /onClick=\{\(\) => \{[\s\S]+?handleProductClick\(product, preview, isCurrent\)/);
+  assert.match(search, /onClick=\{\(\) => \{[\s\S]+?handleProductClick\(product, matchingRetailPreview, isCurrent\)/);
   assert.doesNotMatch(search, /onPointer(?:Down|Up)/);
   assert.doesNotMatch(pos, /usePreparedNativePresentation/);
   assert.match(pos, /<InventoryPresentationDialogHost[\s\S]+?confirming=\{confirmingPresentation\}/);
