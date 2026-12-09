@@ -22,7 +22,7 @@ import {readTableFiscalSaleContext} from '../services/fiscal/OfflineTableFiscalC
 import {tableFiscalSourceDigest,type TableFiscalSaleContext} from '../services/fiscal/OfflineFiscalLease';
 import {fiscalWorkflowScopeKey} from '../services/fiscal/FiscalWorkflowV2Types';
 import {isInventoryPresentationEligible,assertInventoryPresentationEligible} from '../services/inventoryPresentations/eligibility';
-import {createPresentationRuntime,presentationAuthority,readPreparedSalePresentation,readSalePresentation,readVerifiedSalePresentation,type PresentationRuntime,type SalePresentationPreview} from '../services/inventoryPresentations/runtime';
+import {createPresentationRuntime,presentationAuthority,readPreparedSalePresentation,readSalePresentation,readSalePresentationBarcode,readVerifiedSalePresentation,type PresentationRuntime,type SalePresentationPreview} from '../services/inventoryPresentations/runtime';
 import {presentationFormatSnapshot,presentationBaseQuantity,presentationUnitPrice,type InventoryPresentationMaster} from '../services/inventoryPresentations/contract';
 import {normalizePresentationDraft,presentationInventoryQuantity,resizeInventoryPresentationLine,presentationSelectorDTO,assertInventoryPresentationReturnAllowed} from '../services/inventoryPresentations/selection';
 import {prepareFiscalFormatRuntime} from '../services/fiscal/FiscalWorkflowV2FormatRuntime';
@@ -279,6 +279,7 @@ export interface V3OperationalPOSBoundary {
    categories?: readonly V3OperationalCategory[];
    search(query: string, categoryId?: string | null, categoryKeys?: { ids: readonly string[]; aliases: readonly string[] }): Promise<void>;
    resolveCode(code: string): Promise<import('../services/sync/LargeMasterSyncV3OperationalSession').V3CodeMatch | null>;
+   resolvePresentationProduct?(itemId: string): Promise<Product | null>;
    canAddCatalogItem?(): boolean;
    validate(lines: CartItem[], reference?: import('../services/sync/LargeMasterSyncV3RetainedCheckout').V3RetainedReference, trace?: PosInteractionTrace): Promise<void>;
    validateCheckout?: V3OperationalPOSBoundary['validate'];
@@ -4622,9 +4623,9 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
          setErrorToast(null);
          setSuccessToast(message);
          playScanFeedbackSound('added');
-      } else if (!inCamera && feedback === 'not-found') {
+      } else if (!inCamera && (feedback === 'not-found' || feedback === 'rejected')) {
          setSuccessToast(null);
-         setErrorToast(message);
+         if (feedback === 'not-found') setErrorToast(message);
          playScanFeedbackSound('not-found');
       }
       if (feedback === 'not-found' && !missingScanLock.current) {
@@ -4636,14 +4637,32 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       return { success: feedback === 'added' || feedback === 'handled', message, feedback };
    }, []);
 
+   const resolvePresentationScan = useCallback(async (code: string) => {
+      const preparation = presentationPreparationRef.current;
+      if (!preparation || presentationRuntimeRef.current !== preparation.runtime || !v3Operational?.resolvePresentationProduct) return null;
+      const mounted = uiLifetime.current.capture();
+      const assertCurrent = () => assertV3UIContext(() => mounted() && addContext.current === v3Operational
+         && presentationPreparationRef.current === preparation);
+      assertCurrent();
+      const selected = await readSalePresentationBarcode(preparation.runtime, code);
+      assertCurrent();
+      if (!selected) return null;
+      const product = await v3Operational.resolvePresentationProduct(selected.master.itemId);
+      assertCurrent();
+      if (!product) throw Error('SYNC_V3_ARTICLE_UNAVAILABLE');
+      return { product: { ...product, inventoryPresentationMaster: selected.master }, format: selected.format };
+   }, [v3Operational]);
+
    const resolveSubmittedCode = useCallback(async (raw: string) => {
       const context = v3Operational;
       const mounted = uiLifetime.current.capture();
       const resolveAndAdd = async () => {
          if (missingScanLock.current) return { match: null, added: false, pending: false };
-         const presentationMatches=Object.entries(presentationMasters).flatMap(([itemId,master])=>master.formats.filter(format=>format.active&&format.allowSale&&format.barcode&&format.barcode===raw).map(format=>({itemId,master,format})));
-         if(presentationMatches.length>1)throw Error('INVENTORY_PRESENTATION_BARCODE_AMBIGUOUS');
-         if(presentationMatches.length===1){const selected=presentationMatches[0],product=products.find(p=>p.id===selected.itemId);if(product){const match={product:{...product,inventoryPresentationMaster:selected.master},quantity:1,price:presentationUnitPrice(selected.format,activeTariffId,selected.master),modifiers:[]};const added=await addSelectedPresentation(match.product,selected.format.id);return {match,added:added===true,pending:added==='pending'};}}
+         const selected = await resolvePresentationScan(raw.trim());
+         if (selected) {
+            const added = await addSelectedPresentation(selected.product, selected.format.id);
+            return {match: selected, added: added === true, pending: added === 'pending'};
+         }
          const match: {product: Product; quantity: number; price: number; modifiers: string[]; selectedVariant?: ProductVariant; variantInfo?: string; format?: ArticleFormat} | null = context ? await context.resolveCode(raw) : findProductByAnyCode(raw);
          if (context) assertV3UIContext(() => mounted() && addContext.current === context);
          if (match && 'format' in match && match.format) {
@@ -4665,7 +4684,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
          return { match, added: added === true, pending: added === 'pending' };
       };
       return scanQueue.current.run(() => mounted() && addContext.current === context, resolveAndAdd);
-   }, [v3Operational, findProductByAnyCode, addToCart, isReturnMode, handleProductClick, addSelectedFormat,presentationMasters,products,activeTariffId,addSelectedPresentation]);
+   }, [v3Operational, findProductByAnyCode, addToCart, isReturnMode, handleProductClick, addSelectedFormat,resolvePresentationScan,addSelectedPresentation]);
 
    const submitSearchOnEnter = useMemo(createPosSearchEnterHandler, []);
    const handleSearchKeyDown = useCallback((event: React.KeyboardEvent<HTMLInputElement>) => {
@@ -4683,7 +4702,11 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
             } else if (!submitProductTextSearchRef.current?.(rawValue, searchInputRef)) {
                announceSaleScan('not-found', 'Código no encontrado');
             }
-         } catch (error: any) { setErrorToast(describeV3Error(error)); }
+         } catch (error: any) {
+            const message = describeV3Error(error);
+            setErrorToast(message);
+            announceSaleScan('rejected', message);
+         }
       });
    }, [submitSearchOnEnter, routeScannedCoupon, resolveSubmittedCode, v3Operational, announceSaleScan]);
 
@@ -4734,6 +4757,12 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
          // Not a JSON or invalid
       }
 
+      const selected = await resolvePresentationScan(trimmed);
+      if (selected) {
+         const added = await addSelectedPresentation(selected.product, selected.format.id);
+         return finishProduct(added, selected.product, 'Presentación rechazada');
+      }
+
       // 1. Try Scale Parser
       if (config.scaleLabelConfig?.isEnabled) {
          const scaleItem = parseScaleBarcode(trimmed, config.scaleLabelConfig);
@@ -4752,10 +4781,6 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
             return finishProduct(added, product);
          }
       }
-
-      const selectedPresentation=Object.entries(presentationMasters).flatMap(([itemId,master])=>master.formats.filter(f=>f.active&&f.allowSale&&f.barcode===trimmed&&f.barcode).map(format=>({itemId,master,format})));
-      if(selectedPresentation.length>1)throw Error('INVENTORY_PRESENTATION_BARCODE_AMBIGUOUS');
-      if(selectedPresentation.length===1){const selected=selectedPresentation[0],source=products.find(p=>p.id===selected.itemId);if(source){const added=await addSelectedPresentation({...source,inventoryPresentationMaster:selected.master},selected.format.id);return finishProduct(added, source, 'Presentación rechazada');}}
 
       // 2. Normal Barcode Search. Use the memoized code index instead of scanning
       // the whole catalog on every hardware scan.
@@ -4800,7 +4825,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
          if (trace.stages.HANDLER_END === undefined) markInteractionStage(trace, 'HANDLER_END');
          if (activeAddTraceRef.current === trace) activeAddTraceRef.current = null;
       }
-   }, [activeReservationByScanCode, addToCart, config.scaleLabelConfig, handleProductClick, getProductPrice, handleRecoverReservation, findProductByAnyCode, productCodeIndex, routeScannedCoupon, onOpenInvoiceActions, isReturnMode, v3Operational, addSelectedFormat,presentationMasters,products,addSelectedPresentation,announceSaleScan]);
+   }, [activeReservationByScanCode, addToCart, config.scaleLabelConfig, handleProductClick, getProductPrice, handleRecoverReservation, findProductByAnyCode, productCodeIndex, routeScannedCoupon, onOpenInvoiceActions, isReturnMode, v3Operational, addSelectedFormat,resolvePresentationScan,addSelectedPresentation,announceSaleScan]);
 
    const processBarcode = useCallback((...args: Parameters<typeof performBarcode>) => {
       const context = v3Operational;
@@ -4811,9 +4836,9 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       return operation.catch((error: any) => {
          const message = describeV3Error(error);
          setErrorToast(message);
-         return { success: false, message, feedback: 'rejected' as const };
+         return announceSaleScan('rejected', message, args[1]?.inCamera);
       });
-   }, [performBarcode, v3Operational]);
+   }, [performBarcode, v3Operational, announceSaleScan]);
 
    const isAnyModalOpen = !!(
       missingScanMessage ||

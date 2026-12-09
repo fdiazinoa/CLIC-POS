@@ -42,6 +42,15 @@ export function readPreparedSalePresentation(preview:SalePresentationPreview|nul
  try {preview.assertCurrent();return master;}catch{return null;}
 }
 
+export async function readSalePresentationBarcode(runtime: PresentationRuntime, code: string) {
+ const active = await runtime.client.cached();
+ if (!active) return null;
+ const match = await runtime.store.findSaleBarcode(active.bindingKey, active.sessionId, code);
+ const current = await runtime.client.cached();
+ if (current?.sessionId !== active.sessionId) throw Error('INVENTORY_PRESENTATION_CONTEXT_CHANGED');
+ return match;
+}
+
 export async function readVerifiedSalePresentation(
  runtime: PresentationRuntime,
  ready: Promise<boolean>,
