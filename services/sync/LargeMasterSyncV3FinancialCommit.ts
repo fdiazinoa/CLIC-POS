@@ -27,6 +27,7 @@ import { getLargeMasterSyncV3FinancialSession } from './LargeMasterSyncV3Financi
 import { LargeMasterSyncV3Error } from './LargeMasterSyncV3Types';
 import { buildV3RefundOriginalMutations } from './LargeMasterSyncV3RefundAuthority';
 import { validateV3FrozenLineFiscalAmounts } from './LargeMasterSyncV3LineSource';
+import { assertStandaloneV3TariffFxLines } from './LargeMasterSyncV3TariffFx';
 import { financialIdentity,financialOperationIdentity,type V3FinancialOptions } from '../db/LargeMasterSyncV3FinancialRetention';
 
 export const isV3FinancialDocument = (transaction: Partial<Transaction>): boolean =>
@@ -36,6 +37,17 @@ export const isV3FinancialDocument = (transaction: Partial<Transaction>): boolea
 export const validateV3FrozenFiscalAmounts = (transaction: Partial<Transaction>, retained?: V3RetainedContext): void => {
   if (!isV3FinancialDocument(transaction)) return;
   const lines = transaction.items || [];
+  if (lines.some(line => line.tariffConversion)) {
+    if (transaction.documentType !== 'TICKET' || transaction.currency !== 'DOP' || transaction.exchangeRate !== 1
+      || transaction.restaurantOrderId || transaction.restaurantTableId || transaction.reservationId
+      || transaction.v3RestoredTicketId || transaction.v3ReservationClaimId || transaction.originalTransactionId
+      || transaction.inventoryEffectsContract || transaction.trackingCheckoutId || transaction.consignmentId
+      || transaction.couponCode || transaction.coupons?.length || (transaction.discountAmount ?? 0) !== 0
+      || (transaction.serviceChargeAmount ?? 0) !== 0 || (transaction.voluntaryTipAmount ?? 0) !== 0) {
+      throw new LargeMasterSyncV3Error('SYNC_V3_TARIFF_FX_CHECKOUT_UNSUPPORTED');
+    }
+    assertStandaloneV3TariffFxLines(lines);
+  }
   const stamp = lines[0]?.v3SaleAuthority;
   if (!stamp || typeof stamp.taxIncluded !== 'boolean'
     || (transaction.isTaxIncluded !== undefined && transaction.isTaxIncluded !== stamp.taxIncluded)

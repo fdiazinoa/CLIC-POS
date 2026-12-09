@@ -8,6 +8,7 @@ import {
   type InventoryPresentationMaster, type PresentationFormat,
 } from '../services/inventoryPresentations/contract';
 import { repriceV3Cart } from '../services/sync/LargeMasterSyncV3CartTariff';
+import { validateV3FrozenFiscalAmounts } from '../services/sync/LargeMasterSyncV3FinancialCommit';
 import {
   assertStandaloneV3TariffFxLines, assertV3TariffConversion, convertV3TariffPrice, readV3TariffFxQuote,
 } from '../services/sync/LargeMasterSyncV3TariffFx';
@@ -110,4 +111,19 @@ test('checkout rejects a retained FX line if the current V3 boundary disappears'
     { compilerOptions: { target: ts.ScriptTarget.ES2022 } });
   const checkout = new Function('processedCart', 'v3Operational', outputText)([{ ...line, tariffConversion: conversion }], undefined);
   await assert.rejects(() => checkout(), /SYNC_V3_TARIFF_FX_REQUIRED/);
+});
+
+test('the financial writer only accepts the supported direct DOP document for an FX line', () => {
+  const document = {
+    documentType: 'TICKET', currency: 'DOP', exchangeRate: 1,
+    items: [{ ...line, price: 119.5, originalPrice: 119.5, tariffConversion: conversion }],
+    total: 141.01, netAmount: 119.5, taxAmount: 21.51,
+  } satisfies Partial<Transaction>;
+  assert.doesNotThrow(() => validateV3FrozenFiscalAmounts(document));
+  for (const unsupported of [
+    { currency: 'USD' }, { exchangeRate: 59.75 }, { discountAmount: 1 },
+    { restaurantTableId: 'table' }, { voluntaryTipAmount: 1 },
+  ]) {
+    assert.throws(() => validateV3FrozenFiscalAmounts({ ...document, ...unsupported }), /SYNC_V3_TARIFF_FX_CHECKOUT_UNSUPPORTED/);
+  }
 });
