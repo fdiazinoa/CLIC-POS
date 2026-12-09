@@ -64,6 +64,8 @@ const AuditLogViewer = React.lazy(() => import('./AuditLogViewer'));
 const InventoryTracking = React.lazy(() => import('./InventoryTracking'));
 const TeamHub = React.lazy(() => import('./TeamHub'));
 const PaymentSettings = React.lazy(() => import('./PaymentSettings'));
+import { msMallSupported } from '../services/msmall/msMallIntegration';
+
 const IntegrationSettings = React.lazy(() => import('./IntegrationSettings'));
 const DocumentSettings = React.lazy(() => import('./DocumentSettings'));
 const TaxSettings = React.lazy(() => import('./TaxSettings'));
@@ -72,6 +74,7 @@ const PromotionBuilder = React.lazy(() => import('./PromotionBuilder'));
 const ImportWizard = React.lazy(() => import('./ImportWizard/ImportWizard').then((module) => ({ default: module.ImportWizard })));
 const LoyaltySettings = React.lazy(() => import('./LoyaltySettings'));
 const WalletIntegrations = React.lazy(() => import('./WalletIntegrations'));
+const MsMallSettings = React.lazy(() => import('./MsMallSettings'));
 const SyncSettings = React.lazy(() => import('./SyncSettings'));
 const ProductionAreaManager = React.lazy(() => import('./ProductionAreaManager'));
 const ProductionSettingsOperatorBoundary = React.lazy(() => import('./ProductionSettingsOperatorBoundary'));
@@ -155,7 +158,7 @@ interface SettingsProps {
   erpLoyaltyAuthority?: boolean;
 }
 
-type SettingsView = 'POS_REPORTS' | 'INVENTORY_TRACKING' | 'CHECKOUT_TRACKING' | 'HOME' | 'CATALOG' | 'WAREHOUSES' | 'PAYMENTS' | 'INTEGRATIONS' | 'COMPANY' | 'RECEIPT' | 'TERMINALS' | 'TEAM' | 'HARDWARE' | 'SECURITY' | 'LOGS' | 'EXCHANGE' | 'EMAIL' | 'TIPS' | 'DOCUMENTS' | 'TAXES' | 'SERVICE_TYPES' | 'PROMOTIONS' | 'IMPORT_EXPORT' | 'LOYALTY' | 'WALLET_KEYS' | 'SYNC' | 'MASTER_NUMBER_RANGES' | 'FISCAL_DIAGNOSTICS' | 'PRESENTATION_DIAGNOSTICS' | 'KDS_REPORTS' | 'LAYOUT' | 'PRODUCTION_AREAS' | 'LABELS' | 'CUSTOMERS' | 'REPORTS' | 'AGENDA' | 'SPACES';
+type SettingsView = 'POS_REPORTS' | 'INVENTORY_TRACKING' | 'CHECKOUT_TRACKING' | 'HOME' | 'CATALOG' | 'WAREHOUSES' | 'PAYMENTS' | 'INTEGRATIONS' | 'MSMALL' | 'COMPANY' | 'RECEIPT' | 'TERMINALS' | 'TEAM' | 'HARDWARE' | 'SECURITY' | 'LOGS' | 'EXCHANGE' | 'EMAIL' | 'TIPS' | 'DOCUMENTS' | 'TAXES' | 'SERVICE_TYPES' | 'PROMOTIONS' | 'IMPORT_EXPORT' | 'LOYALTY' | 'WALLET_KEYS' | 'SYNC' | 'MASTER_NUMBER_RANGES' | 'FISCAL_DIAGNOSTICS' | 'PRESENTATION_DIAGNOSTICS' | 'KDS_REPORTS' | 'LAYOUT' | 'PRODUCTION_AREAS' | 'LABELS' | 'CUSTOMERS' | 'REPORTS' | 'AGENDA' | 'SPACES';
 
 const ORDER_TAKER_SETTINGS_VIEWS = new Set<SettingsView>([
   'HOME',
@@ -534,13 +537,28 @@ const Settings: React.FC<SettingsProps> = (props) => {
           />
         );
 
+      case 'MSMALL':
+        return msMallSupported() && hasPermission('SETTINGS_ACCESS')
+          ? <MsMallSettings terminalId={props.terminalId || 'T1'} onClose={() => setCurrentView('INTEGRATIONS')} />
+          : null;
+
       case 'INTEGRATIONS':
         return (
-          <IntegrationSettings
-            config={props.config}
-            onUpdateConfig={props.onUpdateConfig}
-            onClose={() => setCurrentView('HOME')}
-          />
+          <div className="flex h-full min-h-0 flex-col">
+            {msMallSupported() && hasPermission('SETTINGS_ACCESS') && (
+              <div className="shrink-0 border-b border-slate-200 bg-white px-5 py-3">
+                <button type="button" className="rounded-lg border border-slate-300 px-4 py-2 font-semibold"
+                  onClick={() => setCurrentView('MSMALL')}>MsMall</button>
+              </div>
+            )}
+            <div className="min-h-0 flex-1">
+              <IntegrationSettings
+                config={props.config}
+                onUpdateConfig={props.onUpdateConfig}
+                onClose={() => setCurrentView('HOME')}
+              />
+            </div>
+          </div>
         );
 
       case 'EXCHANGE':
@@ -1134,7 +1152,7 @@ const Settings: React.FC<SettingsProps> = (props) => {
                       <header className="mb-4 flex items-center justify-between border-b border-slate-200 pb-3"><h3 className="text-lg font-black text-slate-900">Finanzas y Legal</h3><button type="button" onClick={() => setOpenSettingsGroup(null)} className="rounded-lg border border-slate-200 px-3 py-1.5 text-sm font-bold text-slate-700 hover:bg-slate-50">Cerrar</button></header>
                       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
                   <SettingsCard icon={CreditCard} label="Métodos de Pago" description="Pasarelas, Tarjetas, QR" color="bg-indigo-500" onClick={() => setCurrentView('PAYMENTS')} locked={!hasPermission('SETTINGS_ACCESS')} />
-                  <SettingsCard icon={PlugZap} label="Integraciones" description="AZUL, CardNet y adquirentes" color="bg-sky-600" onClick={() => setCurrentView('INTEGRATIONS')} locked={!hasPermission('SETTINGS_ACCESS')} />
+                  <SettingsCard icon={PlugZap} label="Integraciones" description="AZUL, CardNet y MsMall" color="bg-sky-600" onClick={() => setCurrentView('INTEGRATIONS')} locked={!hasPermission('SETTINGS_ACCESS')} />
                   <SettingsCard icon={ArrowRightLeft} label="Divisas y Cambio" description="Multi-moneda y Tasas" color="bg-teal-500" onClick={() => setCurrentView('EXCHANGE')} locked={!hasPermission('SETTINGS_ACCESS')} />
                   <SettingsCard icon={Percent} label="Impuestos" description="ITBIS, Exentos y Cargos" color="bg-emerald-500" onClick={() => setCurrentView('TAXES')} locked={!hasPermission('SETTINGS_TAXES')} />
                   <SettingsCard icon={ShoppingBag} label="Tipo de servicio" description="En local, Para llevar y Delivery" color="bg-violet-600" onClick={() => setCurrentView('SERVICE_TYPES')} locked={!hasPermission('SETTINGS_TAXES')} />

@@ -1,0 +1,160 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type { Transaction, ZReport } from '../types';
+
+test('MsMall requires ERP confirmation for closing, date range and scheduled sales', async () => {
+  const requests: Array<{ url: string; data: any; headers: Record<string, string>; disableRedirects: boolean }> = [];
+  let storedCredentials: string | undefined;
+  let failUpload = true;
+  Object.assign(globalThis, {
+    androidBridge: {},
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    Capacitor: {
+      PluginHeaders: [
+        { name: 'MsMallCredentials', methods: [{ name: 'read', rtype: 'promise' }, { name: 'write', rtype: 'promise' }] },
+        { name: 'CapacitorHttp', methods: [{ name: 'post', rtype: 'promise' }] },
+      ],
+      nativePromise: async (plugin: string, method: string, options: any) => {
+        if (plugin === 'MsMallCredentials') {
+          if (method === 'read') return { value: storedCredentials };
+          storedCredentials = options.value;
+          return;
+        }
+        assert.equal(plugin, 'CapacitorHttp');
+        assert.equal(method, 'post');
+        requests.push(options);
+        if (options.url.endsWith('/auth/token')) {
+          return { status: 200, data: { access_token: 'test-token', expires_in: 3600 } };
+        }
+        if (options.data.rows.length && failUpload) return { status: 503 };
+        return { status: 200, data: { accepted: true, received: options.data.rows.length } };
+      },
+    },
+  });
+
+  const service = await import('../services/msmall/msMallIntegration');
+  const { dbAdapter } = await import('../services/db');
+  const collections = new Map<string, Map<string, any>>();
+  dbAdapter.getCollection = async name => [...(collections.get(name)?.values() ?? [])];
+  const storeDocument = async (name: string, doc: { id: string }) => {
+    const docs = collections.get(name) ?? new Map();
+    docs.set(doc.id, doc);
+    collections.set(name, docs);
+  };
+
+  dbAdapter.saveDocument = storeDocument;
+  dbAdapter.bulkUpsert = async (name, documents) => {
+    for (const document of documents) await storeDocument(name, document);
+  };
+  dbAdapter.getDocument = async (name, id) => collections.get(name)?.get(id) ?? null;
+
+  const settings = {
+    ...service.defaultMsMallSettings(), enabled: true,
+    mallId: 'fixture-mall', localId: 'fixture-local', clientId: 'fixture-client',
+    timeZone: 'America/Santo_Domingo',
+  };
+  await service.testMsMallConnection(settings, 'fixture-secret');
+  assert.equal(requests[0].data.client_secret, 'fixture-secret');
+  assert.equal(requests[0].disableRedirects, true);
+  assert.deepEqual(requests[1].data.rows, []);
+  assert.equal(requests[1].headers.Authorization, 'Bearer test-token');
+  await service.saveMsMallSettings(settings, 'fixture-secret');
+  const persisted = await service.getMsMallSettings();
+  assert.equal(persisted.hasSecret, true);
+  assert.equal(JSON.stringify(persisted).includes('fixture-secret'), false);
+  await assert.rejects(service.testMsMallConnection({ ...settings, url: 'https://example.test' }, ''), /Client Secret/);
+  assert.equal(requests.length, 2);
+
+  const report = {
+    id: 'close-1', terminalId: 'CAJA 1', closedAt: new Date().toISOString(),
+    recoveryMemberIds: { transactions: ['transaction-1', 'refund-1', 'refund-2'] },
+  } as ZReport;
+  const sale = {
+    id: 'transaction-1', displayId: 'T-123', documentType: 'TICKET',
+    date: '2026-12-09T02:30:10Z', total: 118, taxAmount: 18, netAmount: 100,
+    currencyCode: 'USD', exchangeRate: 61.25, ncf: 'E320000000001',
+    payments: [{ amount: 118, currencyCode: 'DOP' }],
+    customerName: 'Excluded from export',
+  } as Transaction;
+  await dbAdapter.saveDocument('transactions', { ...sale, terminalId: 'CAJA 1' });
+  await dbAdapter.saveDocument('transactions', { ...sale, id: 'refund-1', terminalId: 'CAJA 1', documentType: 'REFUND' });
+  await dbAdapter.saveDocument('transactions', { ...sale, id: 'refund-2', terminalId: 'CAJA 1', ncfType: 'B04' });
+
+  await service.flushMsMallQueue({ terminalId: 'CAJA 1' });
+  assert.equal(requests.length, 2, 'an uncommitted Z must not send');
+  await dbAdapter.saveDocument('zReports', report);
+  await service.flushMsMallQueue({ terminalId: 'CAJA 1', force: true });
+  assert.equal(requests.length, 2, 'manual retry must not bypass a missing ERP confirmation');
+  assert.equal((await service.getMsMallStatus()).waitingForErp, 1);
+  await service.rememberAppliedMsMallSales([sale.id]);
+  await service.flushMsMallQueue({ primaryIdle: () => false });
+  assert.equal(requests.length, 2, 'MsMall must yield while the ERP sync is running');
+  await service.flushMsMallQueue();
+  const failed = await service.getMsMallStatus();
+  assert.equal(failed.pending, 1);
+  assert.match(failed.error ?? '', /503/);
+  const sent = requests.at(-1)!.data;
+  assert.match(sent.meta.batch_id, /:close-1$/);
+  assert.deepEqual(sent.rows, [{
+    documento_numero: 'transaction-1', documento_tipo: 'ticket',
+    fecha_venta: '2026-12-08', hora_venta: '22:30:10',
+    total_bruto: 118, total_impuesto: 18, total_neto: 100,
+    ticket_numero: 'T-123', comprobante: 'E320000000001', moneda: 'USD', tasa_cambio: 61.25,
+  }]);
+  failUpload = false;
+  await service.flushMsMallQueue({ force: true });
+  assert.deepEqual(requests.at(-1)!.data, sent);
+  const completed = await service.getMsMallStatus();
+  assert.equal(completed.pending, 0);
+  assert.ok(completed.lastSent);
+  const previousCount = requests.length;
+  await service.flushMsMallQueue();
+  assert.equal(requests.length, previousCount);
+  const { DurableOutboxRepository } = await import('../services/sync/DurableOutboxRepository');
+  const readApplied = new DurableOutboxRepository({
+    commitFinancialTransaction: async () => {},
+    executeSQL: async (sql: string, params?: any[]) => {
+      assert.match(sql, /event_type = 'SALE_POSTED' AND status = 'APPLIED_ERP'/);
+      assert.deepEqual(JSON.parse(params![0]), ['history-1']);
+      return [{ columns: ['aggregate_id'], values: [['history-1']] }];
+    },
+  } as any);
+  await dbAdapter.saveDocument('transactionHistory', { ...sale, id: 'history-1', terminalId: 'CAJA 1' });
+  await dbAdapter.saveDocument('transactionHistory', {
+    ...sale, id: 'missing-amounts', terminalId: 'CAJA 1', taxAmount: undefined, netAmount: undefined,
+  });
+  await dbAdapter.saveDocument('transactionHistory', { ...sale, id: 'other-cashier', terminalId: 'CAJA 2' });
+  await dbAdapter.saveDocument('transactions', { ...sale, id: 'other-day', terminalId: 'CAJA 1', date: '2026-12-09T04:00:00Z' });
+  await assert.rejects(service.queueMsMallDateRange('CAJA 1', '2026-02-30', '2026-03-04'), /rango válido/);
+  assert.deepEqual(await service.queueMsMallDateRange('CAJA 1', '2026-12-08', '2026-12-08'), { queued: 1, blocked: 1 });
+  assert.deepEqual(await service.queueMsMallDateRange('CAJA 1', '2026-12-08', '2026-12-08'), { queued: 0, blocked: 0 });
+  await service.flushMsMallQueue({ force: true, refreshErpStatus: ids => readApplied.findErpAppliedSales(ids) });
+  assert.deepEqual(requests.at(-1)!.data.rows.map((row: any) => row.documento_numero), ['history-1']);
+
+  for (const frequency of ['30', '60', '90'] as const) {
+    await service.saveMsMallSettings({ ...settings, frequency: 'close' }, '');
+    await service.saveMsMallSettings({ ...settings, frequency }, '');
+    const { intervalFrom } = JSON.parse(storedCredentials!);
+    const invoiceId = `interval-${frequency}`;
+    const invoice = { ...sale, id: invoiceId, terminalId: 'CAJA 1', date: new Date(intervalFrom + 1000).toISOString() };
+    await dbAdapter.saveDocument('transactions', invoice);
+    await service.rememberAppliedMsMallSales([invoiceId]);
+    const due = intervalFrom + Number(frequency) * 60_000;
+    const before = requests.length;
+    await dbAdapter.saveDocument('zReports', {
+      id: `close-${frequency}`, terminalId: 'CAJA 1', closedAt: invoice.date,
+      recoveryMemberIds: { transactions: [invoiceId] },
+    });
+    await service.flushMsMallQueue({ terminalId: 'CAJA 1', now: due - 1 });
+    assert.equal(requests.length, before);
+    await service.flushMsMallQueue({ terminalId: 'CAJA 1', now: due });
+    assert.ok(requests.length > before);
+    assert.deepEqual(requests.at(-1)!.data.rows.map((row: any) => row.documento_numero), [invoiceId]);
+    const after = requests.length;
+    await service.flushMsMallQueue({ terminalId: 'CAJA 1', now: due + 1000 });
+    assert.equal(requests.length, after);
+  }
+
+  await service.saveMsMallSettings({ ...settings, enabled: false }, '');
+  await assert.rejects(service.queueMsMallDateRange('CAJA 1', '2026-12-08', '2026-12-08'), /Activa/);
+});

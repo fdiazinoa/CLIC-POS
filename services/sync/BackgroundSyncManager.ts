@@ -28,6 +28,8 @@ import {
     reportPendingMasterNumberRangeProgress,
 } from './MasterNumberRangeService';
 
+import { flushMsMallQueue } from '../msmall/msMallIntegration';
+
 export interface SyncState {
     pendingCount: number;
     blockedCount: number;
@@ -45,6 +47,7 @@ class BackgroundSyncManager {
     private retryTimeoutAt: number | null = null;
     private initialized = false;
     private remoteEnabled = true;
+    private retryMsMall = false;
     private remoteGeneration = 0;
     private listeners: Set<(state: SyncState) => void> = new Set();
     private onlineHandler: (() => void) | null = null;
@@ -642,7 +645,28 @@ class BackgroundSyncManager {
                 const durableDelay = durableRetryAt != null ? Math.max(1000, durableRetryAt - Date.now()) : defaultDelay;
                 this.scheduleSync(Math.min(defaultDelay, durableDelay));
             }
+            void this.syncMsMallAfterErp().catch(() => {
+                console.warn('[MsMall] No se pudo procesar la cola secundaria.');
+            });
         }
+    }
+
+    private async syncMsMallAfterErp() {
+        const primaryIdle = () => this.remoteEnabled && !this.isProcessing && !isPosSaleActive() && navigator.onLine;
+        if (!primaryIdle()) return;
+        const force = this.retryMsMall;
+        this.retryMsMall = false;
+        await flushMsMallQueue({
+            force,
+            terminalId: permissionService.getTerminalId() || 'T1',
+            primaryIdle,
+            refreshErpStatus: ids => durableOutboxRepository.findErpAppliedSales(ids),
+        });
+    }
+
+    async retryMsMallAfterErp() {
+        this.retryMsMall = true;
+        await this.triggerSync();
     }
 
     /**

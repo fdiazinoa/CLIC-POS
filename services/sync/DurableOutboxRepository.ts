@@ -346,6 +346,18 @@ export class DurableOutboxRepository {
         await this.refreshMetrics();
     }
 
+    async findErpAppliedSales(transactionIds: string[]): Promise<string[]> {
+        if (!transactionIds.length || !this.isSupported()) return [];
+        const result = await this.requireSql()(
+            `SELECT DISTINCT aggregate_id FROM sync_outbox_v2
+             WHERE event_type = 'SALE_POSTED' AND status = 'APPLIED_ERP'
+               AND erp_applied_at IS NOT NULL
+               AND aggregate_id IN (SELECT value FROM json_each(?))`,
+            [JSON.stringify(transactionIds)]
+        );
+        return rowsFromResult(result).map(row => String(row.aggregate_id));
+    }
+
     async hasPendingReturnEvents():Promise<boolean>{
         if(!this.isSupported())return false;
         const result=await this.requireSql()("SELECT 1 present FROM sync_outbox_v2 WHERE json_extract(payload_json,'$.fiscalReturnContract.profile')='ORDINARY_RETURN_DOP_V1' AND status IN('PENDING','SENDING','RETRY_WAIT','SYNCED_MASTER') LIMIT 1");
