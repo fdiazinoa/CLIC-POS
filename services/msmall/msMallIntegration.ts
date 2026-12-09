@@ -205,15 +205,25 @@ function saveJob(job: CloseJob) {
   return withQueueWrite(() => dbAdapter.saveDocument(QUEUE, job));
 }
 
-export async function rememberAppliedMsMallSales(ids: string[]): Promise<void> {
-  if (!ids.length || !msMallSupported()) return;
-  const connection = await readConnection();
-  if (!connection?.enabled || !isCurrentSource(connection)) return;
-  await dbAdapter.bulkUpsert(RECEIPTS, [...new Set(ids)].map(id => ({ id })));
+interface AppliedReceipt {
+  id: string;
+  sourceScope: string;
+  transactionId: string;
 }
 
-async function appliedSales(): Promise<Set<string>> {
-  return new Set((await dbAdapter.getCollection<{ id: string }>(RECEIPTS)).map(sale => sale.id));
+export async function rememberAppliedMsMallSales(ids: string[], scope = getMsMallSourceScope()): Promise<void> {
+  if (!ids.length || !scope || !msMallSupported()) return;
+  const connection = await readConnection();
+  if (!connection?.enabled || connection.sourceScope !== scope || !isCurrentSource(connection)) return;
+  await dbAdapter.bulkUpsert<AppliedReceipt>(RECEIPTS, [...new Set(ids)].map(transactionId => ({
+    id: JSON.stringify([scope, transactionId]), sourceScope: scope, transactionId,
+  })));
+}
+
+async function appliedSales(scope = getMsMallSourceScope()): Promise<Set<string>> {
+  if (!scope) return new Set();
+  return new Set((await dbAdapter.getCollection<AppliedReceipt>(RECEIPTS))
+    .filter(sale => sale.sourceScope === scope).map(sale => sale.transactionId));
 }
 
 async function readTerminalSales(terminalId: string, invoicesOnly = true) {
@@ -381,14 +391,15 @@ export function flushMsMallQueue({
     await queueMsMallInterval(connection, terminalId, now);
 
     const jobs = (await getJobs()).filter(job => job.bindingId === connection.bindingId);
-    const applied = await appliedSales();
+    const applied = await appliedSales(connection.sourceScope);
     const sent = new Set(jobs.flatMap(job => job.sentDocumentIds ?? []));
     if (refreshErpStatus && primaryIdle()) {
       const waiting = new Set(jobs.flatMap(job => job.rows.map(row => row.documento_numero))
         .filter(id => !applied.has(id) && !sent.has(id)));
       if (waiting.size) {
         const confirmed = (await refreshErpStatus([...waiting])).filter(id => waiting.has(id));
-        await rememberAppliedMsMallSales(confirmed);
+        if (!isCurrentSource(connection)) return;
+        await rememberAppliedMsMallSales(confirmed, connection.sourceScope);
         confirmed.forEach(id => applied.add(id));
       }
     }

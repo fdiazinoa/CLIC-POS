@@ -169,7 +169,11 @@ test('MsMall requires ERP confirmation for closing, date range and scheduled sal
   await assert.rejects(service.queueMsMallDateRange('CAJA 1', '2026-12-08', '2026-12-08'), /otra vinculación/);
   assert.equal((await service.getMsMallStatus()).sourceChanged, true);
   await assert.rejects(service.saveMsMallSettings(settings, ''), /Client Secret/);
+  await service.saveMsMallSettings(settings, 'other-fixture-secret');
+  const newScope = await service.queueMsMallDateRange('CAJA 1', '2026-12-08', '2026-12-08');
+  assert.ok(newScope.queued >= 2);
+  assert.equal((await service.getMsMallStatus()).waitingForErp, newScope.queued);
   binding.set('clic_erp_sync_store_id', 'store-qa');
-  await service.saveMsMallSettings({ ...settings, enabled: false }, '');
+  await service.saveMsMallSettings({ ...settings, enabled: false }, 'fixture-secret');
   await assert.rejects(service.queueMsMallDateRange('CAJA 1', '2026-12-08', '2026-12-08'), /Activa/);
 });
