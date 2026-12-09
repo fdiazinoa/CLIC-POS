@@ -25,6 +25,8 @@ const fixture = (options: {
   advanceInventoryAfterBalance?: boolean;
   article?: Record<string, unknown>;
   variants?: Record<string, unknown>[];
+  tariff?: Record<string, unknown>;
+  price?: number;
 } = {}) => {
   const version = { syncId: 'S1', syncVersion: 10, contractVersion: 2 };
   const calls: string[] = [];
@@ -40,7 +42,7 @@ const fixture = (options: {
       balanceRead = true;
       return { qtyOnHand: 8, qtyReserved: 2, qtyCommitted: 1 };
     },
-    async getOperationalTariffs() { return [{ id: 'T1', active: true, taxIncluded: true }]; },
+    async getOperationalTariffs() { return [{ id: 'T1', active: true, taxIncluded: true, ...options.tariff }]; },
     async getOperationalTaxes() {
       return [{ id: 'TX', name: 'ITBIS', rate: 0.18, type: 'SALES', active: true }];
     },
@@ -48,7 +50,7 @@ const fixture = (options: {
     async getOperationalArticle() { return options.article ?? article; },
     async getPrices(_ids: string[], tariffId: string) {
       calls.push(`prices:${tariffId}`);
-      return [{ articleId: 'A', tariffId: options.priceTariffId ?? 'T1', price: 125.5 }];
+      return [{ articleId: 'A', tariffId: options.priceTariffId ?? 'T1', price: options.price ?? 125.5 }];
     },
     async getOperationalVariants() {
       return options.variants ?? [{ id: 'V1', sku: 'SKU-A-RED', active: true, price: 130,
@@ -63,7 +65,7 @@ const fixture = (options: {
       }
       return { balances, variants };
     },
-    async findBarcode() { return { articleId: 'A', variantId: 'V1' }; },
+    async findBarcode() { return { articleId: 'A', variantId: options.variants?.length === 0 ? null : 'V1' }; },
   } as unknown as LargeMasterSyncV3Runtime;
   const ready: LargeMasterSyncV3CandidateReady = {
     runtime, inventoryVersion: 4, inventoryCursor: 'C4',
@@ -93,6 +95,40 @@ test('adapts a pinned V3 article, tariff, tax, variant and separate warehouse ba
   const barcode = await catalog.findBarcode('7460001');
   assert.equal(barcode?.variant?.id, 'V1');
   assert.equal(barcode?.item.authority.syncId, 'S1');
+});
+
+test('the same raw USD tariff survives text search and barcode while the sale uses DOP', async () => {
+  const fxQuote = { currency: 'USD', baseCurrency: 'DOP', rate: 59.75, source: 'tariff' };
+  const { ready } = fixture({ tariff: { currency: 'USD', fxQuote, taxIncluded: false }, price: 2, variants: [] });
+  const catalog = await LargeMasterSyncV3OperationalCatalog.open(ready, 'T1', 'W');
+  const [search] = await catalog.search('Agua');
+  const barcode = await catalog.findBarcode('7460001');
+  assert.ok(barcode);
+  for (const { product, authority } of [search, barcode.item]) {
+    assert.equal(product.price, 119.5);
+    assert.deepEqual(product.tariffs, [{ tariffId: 'T1', price: 2 }]);
+    assert.deepEqual(product.tariffConversion, { ...fxQuote, sourceUnitPrice: 2, sourceCommercialPrice: 2 });
+    assert.equal(authority.syncVersion, 10);
+    const line = { ...product, cartId: 'L', quantity: 1 };
+    const fiscal = calculateLineFiscalValuesForTransaction([line], { taxes: search.taxes } as BusinessConfig, { isTaxIncluded: false });
+    assert.equal(fiscal[0].taxAmount, 21.51);
+    assert.equal(fiscal[0].totalAmount, 141.01);
+  }
+});
+
+test('USD without a rate cannot sell, while old issued reads and DOP remain explicit', async () => {
+  const missing = fixture({ tariff: { currency: 'USD' }, price: 2, variants: [] });
+  const catalog = await LargeMasterSyncV3OperationalCatalog.open(missing.ready, 'T1', 'W');
+  await assert.rejects(() => catalog.search('Agua'), /SYNC_V3_TARIFF_FX_REQUIRED/);
+  await assert.rejects(() => catalog.findBarcode('7460001'), /SYNC_V3_TARIFF_FX_REQUIRED/);
+  await assert.rejects(() => catalog.get('A'), /SYNC_V3_TARIFF_FX_REQUIRED/);
+  assert.equal((await catalog.get('A', undefined, false, true))?.product.price, 2);
+  const dop = await LargeMasterSyncV3OperationalCatalog.open(fixture({
+    tariff: { currency: 'DOP' }, price: 85, variants: [],
+  }).ready, 'T1', 'W');
+  const item = await dop.get('A');
+  assert.equal(item?.product.price, 85);
+  assert.equal(item?.product.tariffConversion, undefined);
 });
 
 test('fails closed on stale inventory and a missing effective-tariff price', async () => {
