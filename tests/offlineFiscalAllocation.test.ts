@@ -70,6 +70,41 @@ async function input(f:Pick<Awaited<ReturnType<typeof fixture>>,'sql'|'store'>,c
  const birth:any={schemaVersion:3,authorizationKind:'OFFLINE_FISCAL_ALLOCATION_V2',authorizationId:c.allocation.authorizationId,authorityHash:c.allocation.authorityHash,transactionId:c.transactionId,checkoutId:c.checkoutId};
  return {documents:[{collectionName:'internalSequences',document:numbers.series,expectedDocument:JSON.stringify(series)},{collectionName:'globalSequenceCounter',document:numbers.counter,...(counter?{expectedDocument:JSON.stringify(counter)}:{requireAbsent:true})},{collectionName:'transactions',document:tx,requireAbsent:true},{collectionName:'transactionHistory',document:tx,requireAbsent:true},...(c.fiscalSaleContext?[{collectionName:'v3TicketSettlements',document:{id:c.fiscalSaleContext.accountId,transactionId:tx.id},requireAbsent:true,v3ExpectedRetainedDocument:{collection:'parkedTickets',id:c.fiscalSaleContext.accountId,expected:String(f.sql.prepare("SELECT data FROM documents WHERE collection_name='parkedTickets' AND doc_id=?").get(c.fiscalSaleContext.accountId)!.data)}}]:[])],outboxEvent:{eventId:uuid(10+Number(c.allocation.sequence)),eventType:'SALE_POSTED',aggregateType:'TRANSACTION',aggregateId:tx.id,schemaVersion:1,createdAt:tx.date,payload:{transaction:tx,fiscalWorkflowBirth:birth}},fiscalWorkflowCommits:[{checkoutId:c.checkoutId,transactionId:tx.id,birth}],fiscalAllocationPreconditions:await f.store.allocationCommitPreconditions!(c)};
 }
+test('an authenticated refresh corrects a stale forward offset without rewriting an issued sale', async t => {
+ const at=Date.now();
+ let localNow=at;
+ t.mock.method(Date,'now',()=>localNow);
+ const f=await fixture({download:false});
+ try{
+  const staleOffset=13*60*60_000+30*60_000;
+  await f.store.saveAllocation(f.grant,f.local,new Date(at+staleOffset).toISOString());
+  const client=f.client();
+  const original=await client.reserveOfflineCheckout(identity('original'),'original');
+  await client.recordPayment(original,'payment-'+original.checkoutId);
+  await f.adapter.commitFinancialTransaction(await input(f,original) as any);
+  await f.store.acknowledgeCheckout(original.checkoutId);
+  const outbox=()=>f.sql.prepare('SELECT event_id,payload_json FROM sync_outbox_v2').all();
+  const evidence=outbox();
+  assert.equal(original.offlineSaleDate,new Date(at+staleOffset).toISOString());
+
+  localNow+=10_000;
+  await f.store.saveAllocation(f.grant,f.local,new Date(localNow+staleOffset).toISOString());
+  assert.equal(f.count('pos_offline_fiscal_clock_refresh_v2'),0);
+  const serverNow=localNow-45;
+  await f.store.saveAllocation(f.grant,f.local,new Date(serverNow).toISOString());
+  assert.equal(f.sql.prepare('SELECT server_offset_ms FROM pos_offline_fiscal_allocations_v2').get()!.server_offset_ms,
+   staleOffset);
+
+  localNow-=1;
+  await assert.rejects(client.reserveOfflineCheckout(identity('next'),'next'),/CLOCK_ROLLBACK/);
+  localNow+=1;
+  const next=await client.reserveOfflineCheckout(identity('next'),'next');
+  assert.equal(next.offlineSaleDate,new Date(serverNow).toISOString());
+  assert.equal(next.allocation!.sequence,original.allocation!.sequence+1);
+  assert.deepEqual(outbox(),evidence);
+ }finally{f.sql.close();}
+});
+
 function seedRetainedE32Receipt(f:Awaited<ReturnType<typeof fixture>>,number:number,overrides:Record<string,unknown>={}){
  const ncf='E32'+String(number).padStart(10,'0');
  f.sql.exec('INSERT INTO article_format_wire_write_scope VALUES(1)');
