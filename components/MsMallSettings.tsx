@@ -23,7 +23,7 @@ export default function MsMallSettings({ onClose, terminalId }: { onClose: () =>
   const [secret, setSecret] = useState('');
   const [savedSettings, setSavedSettings] = useState<Settings>();
   const settingsDirty = !!secret || JSON.stringify(settings) !== JSON.stringify(savedSettings);
-  const canSend = !!savedSettings?.enabled && !settingsDirty;
+  const canSend = !!savedSettings?.enabled && hasSecret && !settingsDirty;
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
   const [hasSecret, setHasSecret] = useState(false);
@@ -194,6 +194,7 @@ export default function MsMallSettings({ onClose, terminalId }: { onClose: () =>
           {!!status.previousDestination && <p className="text-sm text-amber-800">
             {status.previousDestination} lote(s) pendiente(s) de una conexión anterior.
           </p>}
+          {status.sourceChanged && <p className="text-sm text-amber-800">La caja cambió de vinculación en el ERP. Vuelve a configurar MsMall para esta sucursal.</p>}
           {status.waitingForErp > 0 && <p className="text-sm text-amber-800">Facturas pendientes de confirmación del ERP · {status.waitingForErp}</p>}
           {status.error && <p className="text-sm text-amber-800">{status.error}</p>}
           {!!status.pending && <button

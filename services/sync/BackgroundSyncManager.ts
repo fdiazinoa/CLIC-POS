@@ -28,6 +28,7 @@ import {
     reportPendingMasterNumberRangeProgress,
 } from './MasterNumberRangeService';
 
+import { getStoredErpSyncBinding } from '../../utils/erpSyncLifecycle';
 import { flushMsMallQueue } from '../msmall/msMallIntegration';
 
 export interface SyncState {
@@ -660,7 +661,12 @@ class BackgroundSyncManager {
             force,
             terminalId: permissionService.getTerminalId() || 'T1',
             primaryIdle,
-            refreshErpStatus: ids => durableOutboxRepository.findErpAppliedSales(ids),
+            refreshErpStatus: ids => {
+                const binding = getStoredErpSyncBinding();
+                return durableOutboxRepository.findErpAppliedSales(ids, {
+                    ...binding, terminalId: binding.terminalUuid || binding.terminalId,
+                });
+            },
         });
     }
 

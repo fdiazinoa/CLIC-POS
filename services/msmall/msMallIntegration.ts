@@ -1,6 +1,7 @@
 import { Capacitor, CapacitorHttp, registerPlugin } from '@capacitor/core';
 import type { BusinessConfig, Transaction, ZReport } from '../../types';
 import { dbAdapter } from '../db';
+import { getStoredErpSyncBinding } from '../../utils/erpSyncLifecycle';
 import { isMsMallSale, msMallOptionalFields, msMallSaleRows, type MsMallOptionalField } from './saleRows';
 
 const QUEUE = 'msMallCloseQueue';
@@ -30,6 +31,7 @@ interface Connection extends MsMallSettings {
   credentialVersion: string;
   intervalFrom?: number;
   closeFrom?: number;
+  sourceScope: string;
 }
 
 interface CloseJob {
@@ -59,6 +61,17 @@ export function defaultMsMallSettings(): MsMallSettings {
   };
 }
 
+function getMsMallSourceScope(): string | undefined {
+  const { tenantId, companyId, storeId, terminalUuid, terminalId } = getStoredErpSyncBinding();
+  const terminal = terminalUuid || terminalId;
+  if (!tenantId || !companyId || !storeId || !terminal) return;
+  return JSON.stringify([tenantId, companyId, storeId, terminal]);
+}
+
+function isCurrentSource(connection: Connection) {
+  return !!connection.sourceScope && connection.sourceScope === getMsMallSourceScope();
+}
+
 async function readConnection(): Promise<Connection | undefined> {
   const { value } = await credentials.read();
   if (!value) return undefined;
@@ -69,8 +82,8 @@ async function readConnection(): Promise<Connection | undefined> {
 export async function getMsMallSettings() {
   const connection = await readConnection();
   if (!connection) return { settings: defaultMsMallSettings(), hasSecret: false };
-  const { clientSecret, bindingId: _bindingId, credentialVersion: _credentialVersion, intervalFrom: _intervalFrom, closeFrom: _closeFrom, ...settings } = connection;
-  return { settings, hasSecret: Boolean(clientSecret) };
+  const { clientSecret, bindingId: _bindingId, credentialVersion: _credentialVersion, intervalFrom: _intervalFrom, closeFrom: _closeFrom, sourceScope: _sourceScope, ...settings } = connection;
+  return { settings, hasSecret: Boolean(clientSecret) && isCurrentSource(connection) };
 }
 
 async function resolveConnection(settings: MsMallSettings, suppliedSecret: string): Promise<Connection> {
@@ -89,7 +102,10 @@ async function resolveConnection(settings: MsMallSettings, suppliedSecret: strin
   const clientId = settings.clientId.trim();
   const timeZone = settings.timeZone.trim();
   const current = suppliedSecret.trim() ? await readConnection().catch(() => undefined) : await readConnection();
-  const sameDestination = current?.url === url.origin && current.mallId === mallId && current.localId === localId;
+  const sourceScope = getMsMallSourceScope();
+  if (!sourceScope) throw new Error('Vincula esta caja a su sucursal y terminal del ERP antes de configurar MsMall.');
+  const sameDestination = current?.url === url.origin && current.mallId === mallId && current.localId === localId &&
+    current.sourceScope === sourceScope;
   const clientSecret = suppliedSecret.trim() || (sameDestination && current.clientId === clientId ? current.clientSecret : '');
   if (!Object.hasOwn(msMallFrequencies, settings.frequency)) {
     throw new Error('Selecciona una frecuencia de envío válida.');
@@ -104,7 +120,8 @@ async function resolveConnection(settings: MsMallSettings, suppliedSecret: strin
   }
   return {
     ...settings, url: url.origin, mallId, localId, clientId, clientSecret, timeZone,
-    bindingId: JSON.stringify([url.origin, mallId, localId]),
+    bindingId: JSON.stringify([sourceScope, url.origin, mallId, localId]),
+    sourceScope,
     credentialVersion: crypto.randomUUID(),
     closeFrom: settings.frequency === 'close' ?
       (sameDestination && current.enabled && current.frequency === 'close' ? current.closeFrom ?? Date.now() : Date.now()) :
@@ -189,7 +206,9 @@ function saveJob(job: CloseJob) {
 }
 
 export async function rememberAppliedMsMallSales(ids: string[]): Promise<void> {
-  if (!ids.length || !msMallSupported() || !(await readConnection())?.enabled) return;
+  if (!ids.length || !msMallSupported()) return;
+  const connection = await readConnection();
+  if (!connection?.enabled || !isCurrentSource(connection)) return;
   await dbAdapter.bulkUpsert(RECEIPTS, [...new Set(ids)].map(id => ({ id })));
 }
 
@@ -290,6 +309,7 @@ export async function queueMsMallDateRange(terminalId: string, from: string, to:
   }
   const connection = await readConnection();
   if (!connection?.enabled) throw new Error('Activa y guarda la conexión antes de enviar.');
+  if (!isCurrentSource(connection)) throw new Error('La conexión de MsMall corresponde a otra vinculación del ERP.');
   const date = new Intl.DateTimeFormat('sv-SE', { timeZone: connection.timeZone });
   return queueSales(connection, terminalId, sale => {
     if (!Number.isFinite(Date.parse(sale.date))) return false;
@@ -326,7 +346,8 @@ export async function getMsMallStatus() {
   const previousDestination = pending.filter(job => job.bindingId !== connection?.bindingId).length;
   const waitingForErp = new Set(pending.filter(job => job.bindingId === connection?.bindingId)
     .flatMap(job => job.rows.filter(row => !applied.has(row.documento_numero)).map(row => row.documento_numero))).size;
-  return { pending: pending.length, lastSent, previousDestination, waitingForErp,
+  const sourceChanged = !!connection?.enabled && !isCurrentSource(connection);
+  return { pending: pending.length, lastSent, previousDestination, waitingForErp, sourceChanged,
     error: pending.find(job => job.blocked)?.blocked || pending.find(job => job.lastError)?.lastError };
 }
 
@@ -355,7 +376,7 @@ export function flushMsMallQueue({
   if (activeFlush) return activeFlush;
   activeFlush = (async () => {
     const connection = await readConnection();
-    if (!connection?.enabled) return;
+    if (!connection?.enabled || !isCurrentSource(connection)) return;
     await queueMsMallCloses(connection, terminalId);
     await queueMsMallInterval(connection, terminalId, now);
 
@@ -376,7 +397,7 @@ export function flushMsMallQueue({
       if (!primaryIdle()) break;
       if (job.sentAt || job.settled || job.blocked || (!force && (job.nextAttempt ?? 0) > now)) continue;
       const current = await readConnection();
-      if (!current?.enabled || current.bindingId !== job.bindingId || !primaryIdle()) break;
+      if (!current?.enabled || current.bindingId !== job.bindingId || !isCurrentSource(current) || !primaryIdle()) break;
 
       const ready = job.rows.filter(row => applied.has(row.documento_numero) && !sent.has(row.documento_numero));
       const sentDocumentIds = [...(job.sentDocumentIds ?? [])];
@@ -387,7 +408,7 @@ export function flushMsMallQueue({
           for (let offset = 0; offset < ready.length; offset += CHUNK_SIZE) {
             if (!primaryIdle()) break;
             const latest = await readConnection();
-            if (!latest?.enabled || latest.credentialVersion !== current.credentialVersion || !primaryIdle()) break;
+            if (!latest?.enabled || latest.credentialVersion !== current.credentialVersion || !isCurrentSource(latest) || !primaryIdle()) break;
             const chunk = ready.slice(offset, offset + CHUNK_SIZE);
             await sendRows(current, token, chunk, {
               batch_id: job.id,

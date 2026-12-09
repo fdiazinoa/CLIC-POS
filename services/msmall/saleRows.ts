@@ -13,7 +13,7 @@ export const isMsMallSale = (tx: Pick<Transaction, 'documentType' | 'ncfType'>) 
 
 export function msMallSaleRows(
   transactions: Pick<Transaction, 'id' | 'date' | 'total' | 'displayId' | 'documentType' | 'ncf' | 'electronicNcf' |
-    'currencyCode' | 'exchangeRate' | 'taxAmount' | 'netAmount' | 'ncfType'>[],
+    'currency' | 'currencyCode' | 'exchangeRate' | 'taxAmount' | 'netAmount' | 'ncfType'>[],
   baseCurrency: string | undefined,
   timeZone: string,
   fields: readonly MsMallOptionalField[],
@@ -26,8 +26,8 @@ export function msMallSaleRows(
   return transactions.filter(isMsMallSale).flatMap(tx => {
     try {
       const parts = Object.fromEntries(formatter.formatToParts(new Date(tx.date)).map(part => [part.type, part.value]));
-      const currency = tx.currencyCode || baseCurrency;
-      const rate = tx.exchangeRate ?? (currency && currency === baseCurrency ? 1 : undefined);
+      const currency = tx.currencyCode || tx.currency || baseCurrency;
+      const rate = tx.exchangeRate ?? (currency && (currency === baseCurrency || tx.currency === 'DOP') ? 1 : undefined);
       const tax = tx.taxAmount ?? (tx.netAmount === undefined ? undefined : tx.total - tx.netAmount);
       const net = tx.netAmount ?? (tax === undefined ? undefined : tx.total - tax);
       if (!Number.isFinite(tx.total) || tax === undefined || !Number.isFinite(tax) || net === undefined || !Number.isFinite(net)) {

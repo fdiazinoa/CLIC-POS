@@ -6,9 +6,15 @@ test('MsMall requires ERP confirmation for closing, date range and scheduled sal
   const requests: Array<{ url: string; data: any; headers: Record<string, string>; disableRedirects: boolean }> = [];
   let storedCredentials: string | undefined;
   let failUpload = true;
+  const binding = new Map([
+    ['clic_erp_sync_tenant_id', 'tenant-qa'],
+    ['clic_erp_sync_company_id', 'company-qa'],
+    ['clic_erp_sync_store_id', 'store-qa'],
+    ['clic_erp_sync_terminal_uuid', '123e4567-e89b-42d3-a456-426614174000'],
+  ]);
   Object.assign(globalThis, {
     androidBridge: {},
-    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    localStorage: { getItem: (key: string) => binding.get(key) ?? null, setItem: () => {}, removeItem: () => {} },
     Capacitor: {
       PluginHeaders: [
         { name: 'MsMallCredentials', methods: [{ name: 'read', rtype: 'promise' }, { name: 'write', rtype: 'promise' }] },
@@ -116,6 +122,7 @@ test('MsMall requires ERP confirmation for closing, date range and scheduled sal
     executeSQL: async (sql: string, params?: any[]) => {
       assert.match(sql, /event_type = 'SALE_POSTED' AND status = 'APPLIED_ERP'/);
       assert.deepEqual(JSON.parse(params![0]), ['history-1']);
+      assert.deepEqual(params!.slice(1, 5), ['tenant-qa', '123e4567-e89b-42d3-a456-426614174000', 'company-qa', 'store-qa']);
       return [{ columns: ['aggregate_id'], values: [['history-1']] }];
     },
   } as any);
@@ -128,7 +135,10 @@ test('MsMall requires ERP confirmation for closing, date range and scheduled sal
   await assert.rejects(service.queueMsMallDateRange('CAJA 1', '2026-02-30', '2026-03-04'), /rango válido/);
   assert.deepEqual(await service.queueMsMallDateRange('CAJA 1', '2026-12-08', '2026-12-08'), { queued: 1, blocked: 1 });
   assert.deepEqual(await service.queueMsMallDateRange('CAJA 1', '2026-12-08', '2026-12-08'), { queued: 0, blocked: 0 });
-  await service.flushMsMallQueue({ force: true, refreshErpStatus: ids => readApplied.findErpAppliedSales(ids) });
+  await service.flushMsMallQueue({ force: true, refreshErpStatus: ids => readApplied.findErpAppliedSales(ids, {
+    tenantId: 'tenant-qa', terminalId: '123e4567-e89b-42d3-a456-426614174000',
+    companyId: 'company-qa', storeId: 'store-qa',
+  }) });
   assert.deepEqual(requests.at(-1)!.data.rows.map((row: any) => row.documento_numero), ['history-1']);
 
   for (const frequency of ['30', '60', '90'] as const) {
@@ -155,6 +165,11 @@ test('MsMall requires ERP confirmation for closing, date range and scheduled sal
     assert.equal(requests.length, after);
   }
 
+  binding.set('clic_erp_sync_store_id', 'other-store');
+  await assert.rejects(service.queueMsMallDateRange('CAJA 1', '2026-12-08', '2026-12-08'), /otra vinculación/);
+  assert.equal((await service.getMsMallStatus()).sourceChanged, true);
+  await assert.rejects(service.saveMsMallSettings(settings, ''), /Client Secret/);
+  binding.set('clic_erp_sync_store_id', 'store-qa');
   await service.saveMsMallSettings({ ...settings, enabled: false }, '');
   await assert.rejects(service.queueMsMallDateRange('CAJA 1', '2026-12-08', '2026-12-08'), /Activa/);
 });
