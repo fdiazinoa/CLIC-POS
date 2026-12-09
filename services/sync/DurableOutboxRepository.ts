@@ -360,13 +360,20 @@ export class DurableOutboxRepository {
                AND (
                  (json_extract(payload_json, '$.tenant_id') = ? AND json_extract(payload_json, '$.terminal_id') = ?
                    AND json_extract(payload_json, '$.company_id') = ? AND json_extract(payload_json, '$.store_id') = ?)
-                 OR CASE WHEN json_valid(json_extract(payload_json, '$.transaction.v3Binding'))
-                   THEN json_extract(json_extract(payload_json, '$.transaction.v3Binding'), '$[0]') = ?
-                     AND json_extract(json_extract(payload_json, '$.transaction.v3Binding'), '$[1]') = ?
-                   ELSE 0 END
+                 OR (
+                   COALESCE(json_extract(payload_json, '$.tenant_id'), ?) = ?
+                   AND COALESCE(json_extract(payload_json, '$.terminal_id'), ?) = ?
+                   AND COALESCE(json_extract(payload_json, '$.company_id'), ?) = ?
+                   AND COALESCE(json_extract(payload_json, '$.store_id'), ?) = ?
+                   AND CASE WHEN json_valid(json_extract(payload_json, '$.transaction.v3Binding'))
+                     THEN json_extract(json_extract(payload_json, '$.transaction.v3Binding'), '$[0]') = ?
+                       AND json_extract(json_extract(payload_json, '$.transaction.v3Binding'), '$[1]') = ?
+                     ELSE 0 END
+                 )
                )`,
             [JSON.stringify(transactionIds), source.tenantId, source.terminalId, source.companyId, source.storeId,
-                source.tenantId, source.terminalId]
+                source.tenantId, source.tenantId, source.terminalId, source.terminalId, source.companyId, source.companyId,
+                source.storeId, source.storeId, source.tenantId, source.terminalId]
         );
         return rowsFromResult(result).map(row => String(row.aggregate_id));
     }
