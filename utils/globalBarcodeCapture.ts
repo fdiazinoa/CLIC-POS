@@ -108,6 +108,7 @@ export function attachGlobalBarcodeCapture(win: Window, options: BarcodeCaptureO
     let burst = 0;
     let atomic = false;
     let clearingInput = false;
+    let pendingIdleSuffixAt: number | undefined;
     let completed: { target: HTMLElement | null; code: string; at: number } | undefined;
     let modalTarget: HTMLElement | null = null;
     let modalLastAt = 0;
@@ -115,7 +116,7 @@ export function attachGlobalBarcodeCapture(win: Window, options: BarcodeCaptureO
     let modalAwaitingInput = false;
     const resetModalBurst = () => { modalTarget = null; modalLastAt = 0; modalBurst = 0; modalAwaitingInput = false; };
     const tableModalOpen = () => Boolean(win.document.querySelector('[data-table-map-persistent-host="true"][aria-modal="true"]'));
-    const appendModalCharacters = (el: HTMLElement, length: number) => {
+    const appendModalCharacters = (el: HTMLElement | null, length: number) => {
         const now = Date.now();
         if (modalTarget !== el || now - modalLastAt > prefixTimeout) resetModalBurst();
         modalTarget = el;
@@ -143,7 +144,7 @@ export function attachGlobalBarcodeCapture(win: Window, options: BarcodeCaptureO
         !isEditable(el) || (el?.dataset?.barcodeScannerTarget === 'true' &&
             !(el as HTMLInputElement).readOnly && !(el as HTMLInputElement).disabled)
     );
-    const emit = () => {
+    const emit = (hasSuffix = false) => {
         if (!eligible(target) || code.trim().length < 3) { cancel(); return false; }
         const value = code.trim();
         const scannedTarget = target;
@@ -166,6 +167,7 @@ export function attachGlobalBarcodeCapture(win: Window, options: BarcodeCaptureO
             }
         }
         completed = { target: scannedTarget, code: value, at: Date.now() };
+        pendingIdleSuffixAt = hasSuffix ? undefined : completed.at;
         options.onScan(value);
         return true;
     };
@@ -181,14 +183,32 @@ export function attachGlobalBarcodeCapture(win: Window, options: BarcodeCaptureO
     const consume = (event: KeyboardEvent) => { event.preventDefault(); event.stopPropagation(); };
     const onKey = (event: KeyboardEvent) => {
         const el = event.target as HTMLElement | null;
-        if (tableModalOpen()) {
+        const acknowledgement = win.document.querySelector<HTMLButtonElement>('[data-pos-scan-ack]');
+        if (acknowledgement || tableModalOpen()) {
             // The sales scan is blocked by the modal, but the HID suffix must
             // not activate its focused button. Track only a live keydown burst;
             // an ordinary Enter with no scanner burst keeps its native action.
             reset();
             completed = undefined;
             if (event.isComposing || event.ctrlKey || event.altKey || event.metaKey || event.repeat) {
-                resetModalBurst();
+                if (acknowledgement) { consume(event); event.stopImmediatePropagation(); }
+                else resetModalBurst();
+                return;
+            }
+            if (acknowledgement) {
+                // Do not let a new scanner burst or a delayed suffix acknowledge the warning.
+                const now = Date.now();
+                const scannerSuffix = modalBurst > 0
+                    || (pendingIdleSuffixAt !== undefined && now - pendingIdleSuffixAt < 500);
+                consume(event);
+                event.stopImmediatePropagation();
+                if (isEnterKey(event) || event.key === 'Tab') {
+                    pendingIdleSuffixAt = undefined;
+                    resetModalBurst();
+                    if (isEnterKey(event) && !scannerSuffix) acknowledgement.click();
+                } else if (event.key.length === 1 || event.key === 'Unidentified') {
+                    appendModalCharacters(el, 1);
+                }
                 return;
             }
             if (isEnterKey(event) || event.key === 'Tab') {
@@ -215,12 +235,13 @@ export function attachGlobalBarcodeCapture(win: Window, options: BarcodeCaptureO
         if (event.repeat) return;
         if (isEnterKey(event) || event.key === 'Tab') {
             if (target === el && (atomic || (burst >= 3 && burst === code.length))) {
-                if (emit()) consume(event);
+                if (emit(true)) consume(event);
             } else if (completed?.target === el && Date.now() - completed.at < 500 &&
                 (!isEditable(el) || !(el as HTMLInputElement).value || (el as HTMLInputElement).value === completed.code)) {
                 // Consume the suffix of a scan already delivered by idle/IME.
                 consume(event);
                 completed = undefined;
+                pendingIdleSuffixAt = undefined;
             } else reset();
             return;
         }
@@ -240,6 +261,10 @@ export function attachGlobalBarcodeCapture(win: Window, options: BarcodeCaptureO
     const onInput = (event: Event) => {
         if (clearingInput) return;
         const el = event.target as HTMLInputElement | null;
+        if (win.document.querySelector('[data-pos-scan-ack]')) {
+            appendModalCharacters(el, 1);
+            return;
+        }
         if (tableModalOpen()) {
             const input = event as InputEvent;
             if (modalAwaitingInput && el?.tagName === 'INPUT' && input.inputType === 'insertText' &&
