@@ -10,7 +10,7 @@ import {nativeFixture,id} from './articleFormatsNativeFixture';
 import {buildInventoryPresentationMaster,presentationRevision} from './fixtures/inventoryPresentations/erp/server/services/inventoryPresentations.js';
 import {createInventoryPresentationClient,capturePresentationAuth,PRESENTATIONS_ROOT,type PresentationAuthority,type PresentationContext,type PresentationPage} from '../services/inventoryPresentations/client';
 import {isInventoryPresentationEligible} from '../services/inventoryPresentations/eligibility';
-import {readPreparedSalePresentation, readSalePresentation, readVerifiedSalePresentation} from '../services/inventoryPresentations/runtime';
+import {readPreparedSalePresentation, readSalePresentationBarcode, readSalePresentation, readVerifiedSalePresentation} from '../services/inventoryPresentations/runtime';
 import {InventoryPresentationStore} from '../services/inventoryPresentations/store';
 import {inventoryPresentationRevision} from '../services/inventoryPresentations/contract';
 const scope={tenantId:id(1),companyId:id(2),storeId:id(3),terminalId:id(4),deviceId:id(50),warehouseId:id(5),localId:id(51)};
@@ -40,6 +40,34 @@ test('exact producer pages publish once through native shared port; blank filter
   const cache=JSON.stringify(f.db.prepare('SELECT * FROM inventory_presentation_contexts').all());assert.ok(!cache.includes('private-token'));assert.ok(!cache.includes('private-device-token'));
  }finally{f.db.close();}
 });
+test('a format barcode resolves outside visible products and follows the current catalog session', async () => {
+ const f=await fixture();
+ try {
+  const code='2000000000127';
+  const barcodeMaster=(itemId:string,allowSale=true)=>{
+   const {masterRevision:_,...body}=f.data.master(itemId);
+   body.formats=body.formats.map(format=>format.id==='pack'?{...format,barcode:code,allowSale}:format);
+   return {...body,masterRevision:presentationRevision(body)};
+  };
+  f.setPages([f.data.page([barcodeMaster(id(7))])]);
+  await f.client.prepare();
+  const runtime={client:f.client,store:f.store};
+  const match=await readSalePresentationBarcode(runtime,code);
+  assert.equal(match?.master.itemId,id(7));
+  assert.equal(match?.format.id,'pack');
+  assert.equal(match?.format.factor,12);
+  assert.equal(await readSalePresentationBarcode(runtime,'9999999999999'),null);
+
+  f.setPages([f.data.page([barcodeMaster(id(7),false),barcodeMaster(id(8))])]);
+  await f.client.prepare();
+  assert.equal((await readSalePresentationBarcode(runtime,code))?.master.itemId,id(8));
+
+  f.setPages([f.data.page([barcodeMaster(id(7)),barcodeMaster(id(8))])]);
+  await f.client.prepare();
+  await assert.rejects(readSalePresentationBarcode(runtime,code),/INVENTORY_PRESENTATION_BARCODE_AMBIGUOUS/);
+ }finally{f.db.close();}
+});
+
 test('selecting preloaded Agua opens Unidad and Pack synchronously after reentry', async () => {
  const f = await fixture();
  try {
