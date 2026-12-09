@@ -10,7 +10,7 @@ import {nativeFixture,id} from './articleFormatsNativeFixture';
 import {buildInventoryPresentationMaster,presentationRevision} from './fixtures/inventoryPresentations/erp/server/services/inventoryPresentations.js';
 import {createInventoryPresentationClient,capturePresentationAuth,PRESENTATIONS_ROOT,type PresentationAuthority,type PresentationContext,type PresentationPage} from '../services/inventoryPresentations/client';
 import {isInventoryPresentationEligible} from '../services/inventoryPresentations/eligibility';
-import {readPreparedSalePresentation, readSalePresentation, readVerifiedSalePresentation} from '../services/inventoryPresentations/runtime';
+import {readPreparedSalePresentation, readSalePresentationBarcode, readSalePresentation, readVerifiedSalePresentation} from '../services/inventoryPresentations/runtime';
 import {InventoryPresentationStore} from '../services/inventoryPresentations/store';
 import {inventoryPresentationRevision} from '../services/inventoryPresentations/contract';
 const scope={tenantId:id(1),companyId:id(2),storeId:id(3),terminalId:id(4),deviceId:id(50),warehouseId:id(5),localId:id(51)};
@@ -40,7 +40,35 @@ test('exact producer pages publish once through native shared port; blank filter
   const cache=JSON.stringify(f.db.prepare('SELECT * FROM inventory_presentation_contexts').all());assert.ok(!cache.includes('private-token'));assert.ok(!cache.includes('private-device-token'));
  }finally{f.db.close();}
 });
-test('selecting preloaded Agua opens Unidad and Pack synchronously after reentry', async () => {
+test('a format barcode resolves outside visible products and follows the current catalog session', async () => {
+ const f=await fixture();
+ try {
+  const code='2000000000127';
+  const barcodeMaster=(itemId:string,allowSale=true)=>{
+   const {masterRevision:_,...body}=f.data.master(itemId);
+   body.formats=body.formats.map(format=>format.id==='pack'?{...format,barcode:code,allowSale}:format);
+   return {...body,masterRevision:presentationRevision(body)};
+  };
+  f.setPages([f.data.page([barcodeMaster(id(7))])]);
+  await f.client.prepare();
+  const runtime={client:f.client,store:f.store};
+  const match=await readSalePresentationBarcode(runtime,code);
+  assert.equal(match?.master.itemId,id(7));
+  assert.equal(match?.format.id,'pack');
+  assert.equal(match?.format.factor,12);
+  assert.equal(await readSalePresentationBarcode(runtime,'9999999999999'),null);
+
+  f.setPages([f.data.page([barcodeMaster(id(7),false),barcodeMaster(id(8))])]);
+  await f.client.prepare();
+  assert.equal((await readSalePresentationBarcode(runtime,code))?.master.itemId,id(8));
+
+  f.setPages([f.data.page([barcodeMaster(id(7)),barcodeMaster(id(8))])]);
+  await f.client.prepare();
+  await assert.rejects(readSalePresentationBarcode(runtime,code),/INVENTORY_PRESENTATION_BARCODE_AMBIGUOUS/);
+ }finally{f.db.close();}
+});
+
+test('an explicit selection opens Unidad and Pack without adding Agua to Tickets', async () => {
  const f = await fixture();
  try {
   const source = readFileSync(new URL('../components/POSInterface.tsx', import.meta.url), 'utf8');
@@ -68,6 +96,7 @@ test('selecting preloaded Agua opens Unidad and Pack synchronously after reentry
    let unitsAdded = 0;
    const bindings = {
     v3Operational, suppressProductInputUntilMs:0, rejectFormatQuickReturn:()=>false,
+    knownSearchPresentations:{current:{scope:'test',itemIds:new Set()}}, presentationSearchScope:'test',
     isMobileViewport:false, isWeightedProduct:()=>false, productHasRestaurantConfiguration:()=>false,
     isReturnMode:false, ensureSalesWithOpenZPermission:()=>true, articleFormatsEnabled:false,
     presentationPreparationRef:{current:{runtime:{client,store:f.store},ready,previewAllowed:true}},
@@ -85,8 +114,7 @@ test('selecting preloaded Agua opens Unidad and Pack synchronously after reentry
     assert.equal(f.fault.queries-beforePreview, 1);
    }
    const queriesBefore = f.fault.queries;
-   let preparedTouches = 0;
-   const pending = select(agua, preview, visit === 1 ? () => { preparedTouches++; } : undefined);
+   const pending = select(agua, preview, () => true);
    if (visit === 0) {
     await Promise.resolve();
     assert.equal(selected, undefined);
@@ -96,13 +124,17 @@ test('selecting preloaded Agua opens Unidad and Pack synchronously after reentry
    } else {
     assert.deepEqual(selected?.inventoryPresentationMaster.formats.map(format => format.name), ['Unidad', 'Pack']);
     assert.equal(f.fault.queries, queriesBefore);
-    assert.equal(preparedTouches,1);
-    await pending;
-    await select({...agua,id:id(8)},preview,()=>{ preparedTouches++; });
-    assert.equal(preparedTouches,1);
-    assert.equal(unitsAdded,0);
+    assert.equal(await pending,true);
+    let current = true;
+    selected = undefined;
+    const stale = select(agua, null, () => current);
+    current = false;
     finishLoading();
     await ready;
+    await stale;
+    assert.equal(selected, undefined);
+    assert.equal(unitsAdded,0);
+    assert.equal(await select(agua, null, () => true),true);
    }
    assert.deepEqual(selected?.inventoryPresentationMaster.formats.map(format => format.name), ['Unidad', 'Pack']);
    assert.equal(unitsAdded, 0);
