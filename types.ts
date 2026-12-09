@@ -1930,6 +1930,9 @@ export interface Transaction {
     isTaxExempt?: boolean;
   };
 
+  currencyCode?: string;            // Moneda de emisión del documento
+  exchangeRate?: number;            // Tasa de emisión de la moneda del documento
+
   // Accounting
   taxAmount?: number;               // Total tax amount
   netAmount?: number;               // Net amount (before tax)

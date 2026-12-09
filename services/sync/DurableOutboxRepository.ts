@@ -346,6 +346,38 @@ export class DurableOutboxRepository {
         await this.refreshMetrics();
     }
 
+    async findErpAppliedSales(
+        transactionIds: string[],
+        source: { tenantId: string | null; terminalId: string | null; companyId: string | null; storeId: string | null }
+    ): Promise<string[]> {
+        if (!transactionIds.length || !this.isSupported() || !source.tenantId || !source.terminalId ||
+            !source.companyId || !source.storeId) return [];
+        const result = await this.requireSql()(
+            `SELECT DISTINCT aggregate_id FROM sync_outbox_v2
+             WHERE event_type IN ('SALE_POSTED', 'SALES_CREDIT_NOTE_POSTED') AND status = 'APPLIED_ERP'
+               AND erp_applied_at IS NOT NULL AND json_valid(payload_json)
+               AND aggregate_id IN (SELECT value FROM json_each(?))
+               AND (
+                 (json_extract(payload_json, '$.tenant_id') = ? AND json_extract(payload_json, '$.terminal_id') = ?
+                   AND json_extract(payload_json, '$.company_id') = ? AND json_extract(payload_json, '$.store_id') = ?)
+                 OR (
+                   COALESCE(json_extract(payload_json, '$.tenant_id'), ?) = ?
+                   AND COALESCE(json_extract(payload_json, '$.terminal_id'), ?) = ?
+                   AND COALESCE(json_extract(payload_json, '$.company_id'), ?) = ?
+                   AND COALESCE(json_extract(payload_json, '$.store_id'), ?) = ?
+                   AND CASE WHEN json_valid(json_extract(payload_json, '$.transaction.v3Binding'))
+                     THEN json_extract(json_extract(payload_json, '$.transaction.v3Binding'), '$[0]') = ?
+                       AND json_extract(json_extract(payload_json, '$.transaction.v3Binding'), '$[1]') = ?
+                     ELSE 0 END
+                 )
+               )`,
+            [JSON.stringify(transactionIds), source.tenantId, source.terminalId, source.companyId, source.storeId,
+                source.tenantId, source.tenantId, source.terminalId, source.terminalId, source.companyId, source.companyId,
+                source.storeId, source.storeId, source.tenantId, source.terminalId]
+        );
+        return rowsFromResult(result).map(row => String(row.aggregate_id));
+    }
+
     async hasPendingReturnEvents():Promise<boolean>{
         if(!this.isSupported())return false;
         const result=await this.requireSql()("SELECT 1 present FROM sync_outbox_v2 WHERE json_extract(payload_json,'$.fiscalReturnContract.profile')='ORDINARY_RETURN_DOP_V1' AND status IN('PENDING','SENDING','RETRY_WAIT','SYNCED_MASTER') LIMIT 1");

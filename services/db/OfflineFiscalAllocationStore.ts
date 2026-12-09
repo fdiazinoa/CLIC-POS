@@ -22,11 +22,19 @@ import {validateFiscalBufferReservation} from '../../utils/fiscalBufferAuthority
 import {planNativeFiscalReceipt} from './NativeFiscalReservation';
 
 type SQL={query(sql:string,params?:any[]):Promise<{values?:any[]}>;run(sql:string,params?:any[],transaction?:boolean):Promise<any>};
+const ERP_FISCAL_FUTURE_WINDOW_MS = 5 * 60_000;
+const ALLOCATION_CLOCK_SAMPLE_TOLERANCE_MS = 60_000;
+
 export const OFFLINE_FISCAL_ALLOCATION_SCHEMA=`
 CREATE TABLE IF NOT EXISTS pos_offline_fiscal_allocations_v2(authorization_id TEXT PRIMARY KEY,scope_key TEXT NOT NULL,authority_json TEXT NOT NULL,binding_hash TEXT NOT NULL,server_offset_ms INTEGER NOT NULL,max_local_ms INTEGER NOT NULL,revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN(0,1)));
 CREATE INDEX IF NOT EXISTS pos_offline_fiscal_allocation_active_v2 ON pos_offline_fiscal_allocations_v2(authorization_id) WHERE revoked=0;
 CREATE INDEX IF NOT EXISTS pos_offline_fiscal_allocation_scope_v2 ON pos_offline_fiscal_allocations_v2(scope_key,revoked);
 CREATE TRIGGER IF NOT EXISTS pos_allocation_immutable_v2 BEFORE UPDATE ON pos_offline_fiscal_allocations_v2 WHEN OLD.authorization_id IS NOT NEW.authorization_id OR OLD.scope_key IS NOT NEW.scope_key OR OLD.authority_json IS NOT NEW.authority_json OR OLD.binding_hash IS NOT NEW.binding_hash OR OLD.server_offset_ms IS NOT NEW.server_offset_ms OR NEW.max_local_ms<OLD.max_local_ms OR OLD.revoked=1 AND NEW.revoked<>1 BEGIN SELECT RAISE(ABORT,'OFFLINE_FISCAL_ALLOCATION_IMMUTABLE');END;
+CREATE TABLE IF NOT EXISTS pos_offline_fiscal_clock_refresh_v2(
+ authorization_id TEXT PRIMARY KEY REFERENCES pos_offline_fiscal_allocations_v2(authorization_id),
+ local_sample_ms INTEGER NOT NULL,
+ server_offset_ms INTEGER NOT NULL CHECK(server_offset_ms BETWEEN -60000 AND 60000)
+);
 CREATE TRIGGER IF NOT EXISTS pos_allocation_durable_v2 BEFORE DELETE ON pos_offline_fiscal_allocations_v2 BEGIN SELECT RAISE(ABORT,'OFFLINE_FISCAL_ALLOCATION_DURABLE');END;
 CREATE TABLE IF NOT EXISTS pos_fiscal_authority_withdrawals_v2(id INTEGER PRIMARY KEY,collection_name TEXT NOT NULL,doc_id TEXT NOT NULL,data TEXT NOT NULL,recorded_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS pos_fiscal_authority_withdrawal_document_v2 ON pos_fiscal_authority_withdrawals_v2(collection_name,doc_id,id DESC);
@@ -130,27 +138,45 @@ async function assertDirectAllocationCharge(sql:SQL,cart:any,local:OfflineFiscal
 export async function saveAllocation(sql:SQL,value:OfflineFiscalAllocation,local:OfflineFiscalLocalAuthority,serverTime:string):Promise<void>{
  await validateOfflineFiscalAllocation(value,local);const now=Date.now(),server=Date.parse(serverTime);
  if(!Number.isFinite(server)||server<Date.parse(value.issuedAt))allocationFail('OFFLINE_FISCAL_CLOCK_INVALID');
- const previous=await row(sql,'SELECT * FROM pos_offline_fiscal_allocations_v2 WHERE authorization_id=?',[value.authorizationId]);
+ const previous=await row(sql,`SELECT a.*, COALESCE(c.server_offset_ms,a.server_offset_ms) AS effective_offset_ms
+   FROM pos_offline_fiscal_allocations_v2 a
+   LEFT JOIN pos_offline_fiscal_clock_refresh_v2 c USING (authorization_id)
+   WHERE a.authorization_id=?`,[value.authorizationId]);
  if(previous){if(previous.authority_json!==JSON.stringify(value)||previous.revoked)allocationFail('OFFLINE_FISCAL_AUTHORITY_CHANGED');
   // A grant downloaded by an older build carries a hash that mixed the rotating token; the same
   // fiscal identity keeps it valid, and the immutable row is never rewritten.
-  if(previous.binding_hash!==local.bindingHash&&!offlineFiscalRecordIdentityMatches(local,value))allocationFail('OFFLINE_FISCAL_AUTHORITY_CHANGED');return;}
+  if(previous.binding_hash!==local.bindingHash&&!offlineFiscalRecordIdentityMatches(local,value))allocationFail('OFFLINE_FISCAL_AUTHORITY_CHANGED');
+  const incomingOffset=server-now;
+  if(now>=previous.max_local_ms && Math.abs(incomingOffset)<=ALLOCATION_CLOCK_SAMPLE_TOLERANCE_MS &&
+     previous.effective_offset_ms>ERP_FISCAL_FUTURE_WINDOW_MS &&
+     previous.effective_offset_ms-incomingOffset>ERP_FISCAL_FUTURE_WINDOW_MS){
+   // Keep the time in existing payment evidence and the original grant intact.
+   await sql.run(`INSERT INTO pos_offline_fiscal_clock_refresh_v2(authorization_id,local_sample_ms,server_offset_ms)
+     VALUES(?,?,?) ON CONFLICT(authorization_id) DO UPDATE SET
+     local_sample_ms=excluded.local_sample_ms, server_offset_ms=excluded.server_offset_ms
+     WHERE excluded.local_sample_ms>=local_sample_ms`,[value.authorizationId,now,incomingOffset],false);
+  }
+  return;
+ }
  await sql.run("UPDATE pos_offline_fiscal_allocations_v2 SET revoked=1 WHERE scope_key=? AND authorization_id<>? AND (binding_hash<>? OR json_extract(authority_json,'$.bindingFingerprint')<>? OR EXISTS(SELECT 1 FROM json_each(authority_json,'$.allocations') old WHERE NOT EXISTS(SELECT 1 FROM json_each(?) incoming WHERE json_extract(old.value,'$.allocationId') IS json_extract(incoming.value,'$.allocationId') AND json_extract(old.value,'$.fiscalRangeId') IS json_extract(incoming.value,'$.fiscalRangeId') AND json_extract(old.value,'$.ncfType') IS json_extract(incoming.value,'$.ncfType') AND json_extract(old.value,'$.prefix') IS json_extract(incoming.value,'$.prefix') AND json_extract(old.value,'$.padding') IS json_extract(incoming.value,'$.padding') AND json_extract(old.value,'$.start') IS json_extract(incoming.value,'$.start') AND json_extract(old.value,'$.end') IS json_extract(incoming.value,'$.end') AND json_extract(old.value,'$.rangeStart') IS json_extract(incoming.value,'$.rangeStart') AND json_extract(old.value,'$.rangeEnd') IS json_extract(incoming.value,'$.rangeEnd') AND json_extract(old.value,'$.expiryDate') IS json_extract(incoming.value,'$.expiryDate'))))",[fiscalWorkflowScopeKey(local.scope),value.authorizationId,local.bindingHash,value.bindingFingerprint,JSON.stringify(value.allocations)],false);
  await sql.run('INSERT INTO pos_offline_fiscal_allocations_v2(authorization_id,scope_key,authority_json,binding_hash,server_offset_ms,max_local_ms)VALUES(?,?,?,?,?,?)',[value.authorizationId,fiscalWorkflowScopeKey(local.scope),JSON.stringify(value),local.bindingHash,server-now,now],false);
 }
 /** Pure read by default: `advanceClock` is only set by the checkout/commit paths. A grant whose fiscal
  * identity differs from the current one is quarantined in memory instead of being revoked here. */
 export async function readAllocation(sql:SQL,local:OfflineFiscalLocalAuthority,id?:string,recovery=false,advanceClock=false):Promise<{authority:OfflineFiscalAllocation;now:number;legacyBinding:boolean}|null>{
- const rows=(await sql.query('SELECT * FROM pos_offline_fiscal_allocations_v2 WHERE scope_key=? ORDER BY rowid DESC',[fiscalWorkflowScopeKey(local.scope)])).values||[];
+ const rows=(await sql.query(`SELECT a.*, c.local_sample_ms, COALESCE(c.server_offset_ms,a.server_offset_ms) AS effective_offset_ms
+  FROM pos_offline_fiscal_allocations_v2 a
+  LEFT JOIN pos_offline_fiscal_clock_refresh_v2 c USING (authorization_id)
+  WHERE a.scope_key=? ORDER BY a.rowid DESC`,[fiscalWorkflowScopeKey(local.scope)])).values||[];
  let quarantined=false;
  for(const saved of rows){if(id&&saved.authorization_id!==id)continue;if(saved.revoked)allocationFail('OFFLINE_FISCAL_AUTHORITY_REVOKED');
   let value:OfflineFiscalAllocation;try{value=JSON.parse(saved.authority_json) as OfflineFiscalAllocation;}catch{quarantined=true;traceQuarantine('UNREADABLE_ROW');continue;}
   const legacyBinding=saved.binding_hash!==local.bindingHash;
   if(legacyBinding&&!offlineFiscalRecordIdentityMatches(local,value)){quarantined=true;traceQuarantine('AUTHORITY_CHANGED');continue;}
   try{await validateOfflineFiscalAllocation(value,local);}catch(error){if(legacyBinding){quarantined=true;traceQuarantine('OFFLINE_FISCAL_ALLOCATION_INVALID');continue;}throw error;}
-  const now=Date.now();if(now<saved.max_local_ms&&!recovery)allocationFail('OFFLINE_FISCAL_CLOCK_ROLLBACK');
+  const now=Date.now();if(now<Math.max(saved.max_local_ms,saved.local_sample_ms ?? 0)&&!recovery)allocationFail('OFFLINE_FISCAL_CLOCK_ROLLBACK');
   if(advanceClock&&now>=saved.max_local_ms)await sql.run('UPDATE pos_offline_fiscal_allocations_v2 SET max_local_ms=? WHERE authorization_id=?',[now,value.authorizationId],false);
-  return {authority:value,now:now+saved.server_offset_ms,legacyBinding};
+  return {authority:value,now:now+saved.effective_offset_ms,legacyBinding};
  }
  if(quarantined)allocationFail('OFFLINE_FISCAL_AUTHORITY_CHANGED');
  return null;
