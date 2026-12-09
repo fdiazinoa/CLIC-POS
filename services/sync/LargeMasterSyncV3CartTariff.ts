@@ -4,6 +4,7 @@ import {
 } from '../inventoryPresentations/contract';
 import { resolveVariantSalesPrice } from '../../utils/variantSalesPrice';
 import type { V3OperationalProduct } from './LargeMasterSyncV3OperationalCatalog';
+import { convertV3TariffPrice } from './LargeMasterSyncV3TariffFx';
 
 export async function repriceV3Cart(
   lines: readonly CartItem[],
@@ -30,6 +31,7 @@ export async function repriceV3Cart(
       : row.sku === line.variantSku) : undefined;
     if ((line.variantId || line.variantSku) && !variant) throw new Error('SYNC_V3_VARIANT_SOURCE_CHANGED');
     const descriptor = line.inventoryPresentation;
+    let tariffConversion = item.product.tariffConversion;
     let price = resolveVariantSalesPrice(variant, item.product.price);
     if (descriptor) {
       const master = masters[descriptor.masterRevision];
@@ -37,12 +39,15 @@ export async function repriceV3Cart(
       if (!format || !master.basePrices.some(row => row.tariffId === tariffId)) {
         throw new Error('SYNC_V3_TARIFF_PRICE_REQUIRED');
       }
-      price = presentationUnitPrice(format, tariffId, master);
+      const sourceCommercialPrice = presentationUnitPrice(format, tariffId, master);
+      price = tariffConversion ? convertV3TariffPrice(sourceCommercialPrice, tariffConversion) : sourceCommercialPrice;
+      if (tariffConversion) tariffConversion = { ...tariffConversion, sourceCommercialPrice };
     }
     next.push({
       ...line,
       price,
       originalPrice: price,
+      ...(line.tariffConversion || tariffConversion ? { tariffConversion, tariffs: item.product.tariffs } : {}),
       taxable: item.product.taxable,
       appliedTaxIds: item.product.appliedTaxIds,
       netAmount: undefined,
