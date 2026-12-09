@@ -40,7 +40,7 @@ test('exact producer pages publish once through native shared port; blank filter
   const cache=JSON.stringify(f.db.prepare('SELECT * FROM inventory_presentation_contexts').all());assert.ok(!cache.includes('private-token'));assert.ok(!cache.includes('private-device-token'));
  }finally{f.db.close();}
 });
-test('selecting preloaded Agua opens Unidad and Pack synchronously after reentry', async () => {
+test('an explicit selection opens Unidad and Pack without adding Agua to Tickets', async () => {
  const f = await fixture();
  try {
   const source = readFileSync(new URL('../components/POSInterface.tsx', import.meta.url), 'utf8');
@@ -68,6 +68,7 @@ test('selecting preloaded Agua opens Unidad and Pack synchronously after reentry
    let unitsAdded = 0;
    const bindings = {
     v3Operational, suppressProductInputUntilMs:0, rejectFormatQuickReturn:()=>false,
+    knownSearchPresentations:{current:{scope:'test',itemIds:new Set()}}, presentationSearchScope:'test',
     isMobileViewport:false, isWeightedProduct:()=>false, productHasRestaurantConfiguration:()=>false,
     isReturnMode:false, ensureSalesWithOpenZPermission:()=>true, articleFormatsEnabled:false,
     presentationPreparationRef:{current:{runtime:{client,store:f.store},ready,previewAllowed:true}},
@@ -85,8 +86,7 @@ test('selecting preloaded Agua opens Unidad and Pack synchronously after reentry
     assert.equal(f.fault.queries-beforePreview, 1);
    }
    const queriesBefore = f.fault.queries;
-   let preparedTouches = 0;
-   const pending = select(agua, preview, visit === 1 ? () => { preparedTouches++; } : undefined);
+   const pending = select(agua, preview, () => true);
    if (visit === 0) {
     await Promise.resolve();
     assert.equal(selected, undefined);
@@ -96,13 +96,17 @@ test('selecting preloaded Agua opens Unidad and Pack synchronously after reentry
    } else {
     assert.deepEqual(selected?.inventoryPresentationMaster.formats.map(format => format.name), ['Unidad', 'Pack']);
     assert.equal(f.fault.queries, queriesBefore);
-    assert.equal(preparedTouches,1);
-    await pending;
-    await select({...agua,id:id(8)},preview,()=>{ preparedTouches++; });
-    assert.equal(preparedTouches,1);
-    assert.equal(unitsAdded,0);
+    assert.equal(await pending,true);
+    let current = true;
+    selected = undefined;
+    const stale = select(agua, null, () => current);
+    current = false;
     finishLoading();
     await ready;
+    await stale;
+    assert.equal(selected, undefined);
+    assert.equal(unitsAdded,0);
+    assert.equal(await select(agua, null, () => true),true);
    }
    assert.deepEqual(selected?.inventoryPresentationMaster.formats.map(format => format.name), ['Unidad', 'Pack']);
    assert.equal(unitsAdded, 0);
