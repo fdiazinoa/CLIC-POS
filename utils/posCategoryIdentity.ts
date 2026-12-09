@@ -1,9 +1,10 @@
 import type { ClassificationItem } from '../types';
+import type { V3OperationalCategory } from '../services/sync/LargeMasterSyncV3Categories';
 export const categoryIdentityKey = (value: unknown): string => typeof value === 'string' ? value.trim().toLowerCase() : '';
 /** Resolve label-only setup metadata against this bound session, never by a foreign display label. */
 export function reconcileBoundV3PosCategories(
   categories: readonly Partial<ClassificationItem>[],
-  boundCategories: readonly { key: string; label: string }[] = [],
+  boundCategories: readonly V3OperationalCategory[] = [],
 ): readonly Partial<ClassificationItem>[] {
   const keysByLabel = new Map<string, Set<string>>();
   const labelsByKey = new Map<string, Set<string>>();
@@ -22,10 +23,12 @@ export function reconcileBoundV3PosCategories(
     const key = categoryIdentityKey(category.key);
     const label = categoryIdentityKey(category.label);
     if (!key || !label) continue;
-    if (!keysByLabel.has(label)) keysByLabel.set(label, new Set());
     if (!labelsByKey.has(key)) labelsByKey.set(key, new Set());
-    keysByLabel.get(label)!.add(key);
     labelsByKey.get(key)!.add(label);
+    // A proven label fallback is not a second POS category ID.
+    if (category.hasExplicitId === false) continue;
+    if (!keysByLabel.has(label)) keysByLabel.set(label, new Set());
+    keysByLabel.get(label)!.add(key);
   }
   return categories.map((category, index) => {
     const id = categoryIdentityKey(category.id);
