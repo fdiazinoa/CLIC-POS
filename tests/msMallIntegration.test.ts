@@ -77,18 +77,18 @@ test('MsMall requires ERP confirmation for closing, date range and scheduled sal
   } as ZReport;
   const sale = {
     id: 'transaction-1', displayId: 'T-123', documentType: 'TICKET',
-    date: '2026-12-09T02:30:10Z', total: 118, taxAmount: 18, netAmount: 100,
+    date: '2026-12-09T02:30:10.684Z', total: 118, taxAmount: 18, netAmount: 100,
     currencyCode: 'USD', exchangeRate: 61.25, ncf: 'E320000000001',
     payments: [{ amount: 118, currencyCode: 'DOP' }],
     customerName: 'Excluded from export',
   } as Transaction;
   await dbAdapter.saveDocument('transactions', { ...sale, terminalId: 'CAJA 1' });
   await dbAdapter.saveDocument('transactions', {
-    ...sale, id: 'refund-1', terminalId: 'CAJA 1', documentType: 'REFUND',
+    ...sale, id: 'refund-1', displayId: 'NC-1', terminalId: 'CAJA 1', documentType: 'REFUND',
     ncfType: 'E34', ncf: 'E340000000001',
   });
   await dbAdapter.saveDocument('transactions', {
-    ...sale, id: 'refund-2', terminalId: 'CAJA 1', ncfType: 'B04',
+    ...sale, id: 'refund-2', displayId: 'NC-2', terminalId: 'CAJA 1', ncfType: 'B04',
     ncf: 'B0400000001', total: -118, taxAmount: -18, netAmount: -100,
   });
 
@@ -108,8 +108,8 @@ test('MsMall requires ERP confirmation for closing, date range and scheduled sal
   const sent = requests.at(-1)!.data;
   assert.match(sent.meta.batch_id, /:close-1$/);
   assert.deepEqual(sent.rows, [{
-    documento_numero: 'transaction-1', documento_tipo: 'ticket',
-    fecha_venta: '2026-12-08', hora_venta: '22:30:10',
+    documento_numero: 'T-123', documento_tipo: 'ticket',
+    fecha_venta: '2026-12-08', hora_venta: '22:30:10.68',
     total_bruto: 118, total_impuesto: 18, total_neto: 100,
     ticket_numero: 'T-123', comprobante: 'E320000000001', moneda: 'USD', tasa_cambio: 61.25,
   }]);
@@ -120,7 +120,7 @@ test('MsMall requires ERP confirmation for closing, date range and scheduled sal
   await service.rememberAppliedMsMallSales(['refund-1', 'refund-2']);
   await service.flushMsMallQueue({ force: true });
   const refundRows = requests.at(-1)!.data.rows;
-  assert.deepEqual(refundRows.map((row: any) => row.documento_numero), ['refund-1', 'refund-2']);
+  assert.deepEqual(refundRows.map((row: any) => row.documento_numero), ['NC-1', 'NC-2']);
   for (const [index, row] of refundRows.entries()) {
     assert.equal(row.documento_tipo, 'nota_credito');
     assert.equal(row.comprobante, index === 0 ? 'E340000000001' : 'B0400000001');
@@ -142,9 +142,9 @@ test('MsMall requires ERP confirmation for closing, date range and scheduled sal
       return [{ columns: ['aggregate_id'], values: [['history-1'], ['history-refund']] }];
     },
   } as any);
-  await dbAdapter.saveDocument('transactionHistory', { ...sale, id: 'history-1', terminalId: 'CAJA 1' });
+  await dbAdapter.saveDocument('transactionHistory', { ...sale, id: 'history-1', displayId: 'T-HISTORY', terminalId: 'CAJA 1' });
   await dbAdapter.saveDocument('transactionHistory', {
-    ...sale, id: 'history-refund', documentType: 'REFUND', terminalId: 'CAJA 1',
+    ...sale, id: 'history-refund', displayId: 'NC-HISTORY', documentType: 'REFUND', terminalId: 'CAJA 1',
   });
   await dbAdapter.saveDocument('transactionHistory', {
     ...sale, id: 'missing-amounts', terminalId: 'CAJA 1', taxAmount: undefined, netAmount: undefined,
@@ -159,7 +159,7 @@ test('MsMall requires ERP confirmation for closing, date range and scheduled sal
     companyId: 'company-qa', storeId: 'store-qa',
   }) });
   assert.deepEqual(requests.at(-1)!.data.rows.map((row: any) => [row.documento_numero, row.documento_tipo]), [
-    ['history-1', 'ticket'], ['history-refund', 'nota_credito'],
+    ['T-HISTORY', 'ticket'], ['NC-HISTORY', 'nota_credito'],
   ]);
 
   await assert.rejects(service.queueMsMallDateRange('CAJA 1', '2026-12-08', '2026-12-08', 'T-123'), /más de un documento/);
@@ -173,7 +173,7 @@ test('MsMall requires ERP confirmation for closing, date range and scheduled sal
   assert.equal(requests.length, beforeManual);
   await service.rememberAppliedMsMallSales(['manual-only']);
   await service.flushMsMallQueue({ force: true });
-  assert.deepEqual(requests.at(-1)!.data.rows.map((row: any) => row.documento_numero), ['manual-only']);
+  assert.deepEqual(requests.at(-1)!.data.rows.map((row: any) => row.documento_numero), ['T-ONLY']);
   assert.deepEqual(await service.queueMsMallDateRange('CAJA 1', '2026-12-10', '2026-12-10', 'T-ONLY'), { queued: 0, blocked: 0 });
 
   for (const frequency of ['30', '60', '90'] as const) {
@@ -181,10 +181,10 @@ test('MsMall requires ERP confirmation for closing, date range and scheduled sal
     await service.saveMsMallSettings({ ...settings, frequency }, '');
     const { intervalFrom } = JSON.parse(storedCredentials!);
     const invoiceId = `interval-${frequency}`;
-    const invoice = { ...sale, id: invoiceId, terminalId: 'CAJA 1', date: new Date(intervalFrom + 1000).toISOString() };
+    const invoice = { ...sale, id: invoiceId, displayId: `T-I-${frequency}`, terminalId: 'CAJA 1', date: new Date(intervalFrom + 1000).toISOString() };
     await dbAdapter.saveDocument('transactions', invoice);
     const intervalRefundId = `interval-refund-${frequency}`;
-    await dbAdapter.saveDocument('transactions', { ...invoice, id: intervalRefundId, documentType: 'REFUND' });
+    await dbAdapter.saveDocument('transactions', { ...invoice, id: intervalRefundId, displayId: `NC-I-${frequency}`, documentType: 'REFUND' });
     await service.rememberAppliedMsMallSales([invoiceId]);
     const due = intervalFrom + Number(frequency) * 60_000;
     const before = requests.length;
@@ -196,16 +196,30 @@ test('MsMall requires ERP confirmation for closing, date range and scheduled sal
     assert.equal(requests.length, before);
     await service.flushMsMallQueue({ terminalId: 'CAJA 1', now: due });
     assert.ok(requests.length > before);
-    assert.deepEqual(requests.at(-1)!.data.rows.map((row: any) => row.documento_numero), [invoiceId]);
+    assert.deepEqual(requests.at(-1)!.data.rows.map((row: any) => row.documento_numero), [invoice.displayId]);
     const after = requests.length;
     await service.flushMsMallQueue({ terminalId: 'CAJA 1', now: due + 1000 });
     assert.equal(requests.length, after);
     await service.rememberAppliedMsMallSales([intervalRefundId]);
     await service.flushMsMallQueue({ terminalId: 'CAJA 1', now: due + 1000 });
     assert.deepEqual(requests.at(-1)!.data.rows.map((row: any) => [row.documento_numero, row.documento_tipo]), [
-      [intervalRefundId, 'nota_credito'],
+      [`NC-I-${frequency}`, 'nota_credito'],
     ]);
   }
+
+  const { bindingId } = JSON.parse(storedCredentials!);
+  await dbAdapter.saveDocument('msMallCloseQueue', {
+    id: 'legacy-shipment', bindingId, rows: [{ ...sent.rows[0], documento_numero: 'legacy-uuid', hora_venta: '22:30:10' }],
+  });
+  await service.rememberAppliedMsMallSales(['legacy-uuid']);
+  await service.flushMsMallQueue({ force: true });
+  assert.equal(requests.at(-1)!.data.rows[0].documento_numero, 'legacy-uuid');
+
+  const { msMallSaleRows } = await import('../services/msmall/saleRows');
+  assert.throws(() => msMallSaleRows([{ ...sale, displayId: '' }], 'USD', 'America/Santo_Domingo', []), /número de factura o ticket/);
+  const [midnight] = msMallSaleRows([{ ...sale, date: '2026-12-09T03:59:59.999Z' }], 'USD', 'America/Santo_Domingo', []);
+  assert.equal(midnight.fecha_venta, '2026-12-09');
+  assert.equal(midnight.hora_venta, '00:00:00.00');
 
   binding.set('clic_erp_sync_store_id', 'other-store');
   await assert.rejects(service.queueMsMallDateRange('CAJA 1', '2026-12-08', '2026-12-08'), /otra vinculación/);

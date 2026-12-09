@@ -38,6 +38,7 @@ interface CloseJob {
   id: string;
   bindingId: string;
   rows: ReturnType<typeof msMallSaleRows>;
+  useTicketNumber?: true;
   blocked?: string;
   lastError?: string;
   nextAttempt?: number;
@@ -276,7 +277,7 @@ async function queueMsMallCloses(connection: Connection, terminalId: string) {
           known.add(id);
         });
       for (const row of rows) known.add(row.documento_numero);
-      staged.push({ id: closeBatchId(connection, report), bindingId: connection.bindingId, rows,
+      staged.push({ id: closeBatchId(connection, report), bindingId: connection.bindingId, rows, useTicketNumber: true,
         settled: !rows.length });
     }
     if (staged.length) await dbAdapter.bulkUpsert(QUEUE, staged);
@@ -309,7 +310,7 @@ async function queueSales(connection: Connection, terminalId: string, matches: (
         id: crypto.randomUUID(), bindingId: connection.bindingId, rows: [], blocked: reason, blockedDocumentId: id,
       }));
     const blocked = jobs.length;
-    if (rows.length) jobs.push({ id: crypto.randomUUID(), bindingId: connection.bindingId, rows });
+    if (rows.length) jobs.push({ id: crypto.randomUUID(), bindingId: connection.bindingId, rows, useTicketNumber: true });
     await dbAdapter.bulkUpsert(QUEUE, jobs);
     return { queued: rows.length, blocked };
   });
@@ -427,7 +428,11 @@ export function flushMsMallQueue({
             const latest = await readConnection();
             if (!latest?.enabled || latest.credentialVersion !== current.credentialVersion || !isCurrentSource(latest) || !primaryIdle()) break;
             const chunk = ready.slice(offset, offset + CHUNK_SIZE);
-            await sendRows(current, token, chunk, {
+            // Previously queued lots may already have reached MsMall using the original remote key.
+            const exportRows = job.useTicketNumber
+              ? chunk.map(row => ({ ...row, documento_numero: row.ticket_numero }))
+              : chunk;
+            await sendRows(current, token, exportRows, {
               batch_id: job.id,
               chunk_index: offset / CHUNK_SIZE + 1,
               chunk_total: chunkTotal,

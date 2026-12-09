@@ -7,6 +7,7 @@ export const msMallOptionalFields = {
 } as const;
 
 export type MsMallOptionalField = keyof typeof msMallOptionalFields;
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 type DocumentKind = Pick<Transaction, 'documentType' | 'ncfType'>;
 
@@ -30,7 +31,14 @@ export function msMallSaleRows(
   });
   return transactions.filter(isMsMallSale).flatMap(tx => {
     try {
-      const parts = Object.fromEntries(formatter.formatToParts(new Date(tx.date)).map(part => [part.type, part.value]));
+      const ticketNumber = tx.displayId?.trim();
+      if (!ticketNumber || ticketNumber === tx.id || uuid.test(ticketNumber)) {
+        throw new Error('El documento no tiene un número de factura o ticket para enviar.');
+      }
+      const issuedAt = new Date(tx.date);
+      const rounded = new Date(Math.round(issuedAt.getTime() / 10) * 10);
+      const parts = Object.fromEntries(formatter.formatToParts(rounded).map(part => [part.type, part.value]));
+      const hundredths = String(rounded.getUTCMilliseconds() / 10).padStart(2, '0');
       const currency = tx.currencyCode || tx.currency || baseCurrency;
       const rate = tx.exchangeRate ?? (currency && (currency === baseCurrency || tx.currency === 'DOP') ? 1 : undefined);
       const tax = tx.taxAmount ?? (tx.netAmount === undefined ? undefined : tx.total - tx.netAmount);
@@ -51,11 +59,11 @@ export function msMallSaleRows(
         documento_numero: tx.id,
         documento_tipo: refund ? 'nota_credito' : 'ticket',
         fecha_venta: `${parts.year}-${parts.month}-${parts.day}`,
-        hora_venta: `${parts.hour}:${parts.minute}:${parts.second}`,
+        hora_venta: `${parts.hour}:${parts.minute}:${parts.second}.${hundredths}`,
         total_bruto: exportAmount(tx.total),
         total_impuesto: exportAmount(tax),
         total_neto: exportAmount(net),
-        ticket_numero: tx.displayId || tx.id,
+        ticket_numero: ticketNumber,
         ...(fields.includes('comprobante') && (tx.electronicNcf || tx.ncf) ? { comprobante: tx.electronicNcf || tx.ncf } : {}),
         ...(fields.includes('moneda') ? { moneda: currency } : {}),
         ...(fields.includes('tasa_cambio') ? { tasa_cambio: rate } : {}),
