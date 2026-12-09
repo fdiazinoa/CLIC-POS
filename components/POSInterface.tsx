@@ -874,6 +874,14 @@ const buildCartDigest = (items: CartItem[] = []): string =>
       )
       .join('||');
 
+function RetailSearchDropdown({ picker, children }: {
+   picker: ReturnType<typeof createInventoryPresentationPicker>;
+   children: React.ReactNode;
+}) {
+   const selected = useSyncExternalStore(picker.subscribe, picker.getSnapshot, picker.getSnapshot);
+   return selected ? null : children;
+}
+
 const extractFirstNumberToken = (value?: unknown): string => {
    const match = String(value || '').match(/\d+/);
    return match ? match[0] : '';
@@ -1349,11 +1357,13 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    const [presentationPicker] = useState(createInventoryPresentationPicker);
    const setPresentationSelection = presentationPicker.set;
    const retailSelectionEpoch = useRef(0);
+   const retailPresentationSearch = useRef<(() => boolean) | null>(null);
    const [confirmingPresentation, setConfirmingPresentation] = useState(false);
    const [presentationConfirmationMessage, setPresentationConfirmationMessage] = useState('');
    const presentationConfirmation = useRef<object | null>(null);
    const clearPresentationSelection = useCallback(() => {
       if (!presentationPicker.getSnapshot() && !presentationConfirmation.current) return;
+      retailPresentationSearch.current = null;
       presentationConfirmation.current = null;
       setConfirmingPresentation(false);
       setPresentationConfirmationMessage('');
@@ -1470,7 +1480,6 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    const [productPrices, setProductPrices] = useState<ProductPrice[]>(externalProductPrices);
    const visiblePresentationProducts=catalogSearchProducts??baseProducts;
    const presentationVisibleKey=visiblePresentationProducts.map(product=>product.id).join('|');
-   useEffect(()=>{let disposed=false;const runtime=presentationRuntimeRef.current;if(!runtime)return;void(async()=>{const active=await runtime.client.cached();if(!active)return;const rows:Record<string,InventoryPresentationMaster>={};for(let index=0;index<visiblePresentationProducts.length;index+=200)Object.assign(rows,await runtime.store.masters(active.bindingKey,visiblePresentationProducts.slice(index,index+200).map(p=>p.id)));if(!disposed)setPresentationMasters(rows);})().catch(error=>{if(!disposed)setPresentationError(String(error));});return()=>{disposed=true;};},[presentationReadyGeneration,presentationVisibleKey]);
    const catalogProducts = useMemo(()=>(catalogSearchProducts ?? products).map(product=>isInventoryPresentationEligible(product)&&presentationMasters[product.id]?.formats.some(f=>f.active&&f.allowSale&&!f.isBase)?{...product,inventoryPresentationMaster:presentationMasters[product.id]}:product),[catalogSearchProducts,products,presentationMasters]);
 
    useEffect(() => {
@@ -2415,36 +2424,62 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
 
    const [searchTerm, setSearchTerm] = useState('');
    const [catalogSearchQuery, setCatalogSearchQuery] = useState('');
+   const liveCatalogSearchQuery = usesSupermarketLayout ? searchTerm : catalogSearchQuery;
+   const nativeCatalogSearchQuery = usesSupermarketLayout ? liveCatalogSearchQuery.trim() : liveCatalogSearchQuery;
+   const presentationSearchPending = usesSupermarketLayout && searchTerm !== catalogSearchQuery;
+   const clearRetailFormatSearch = (isCurrentSearch?: (() => boolean) | null) => {
+      if (isCurrentSearch?.()) setSearchTerm('');
+   };
    useEffect(() => {
       freezeCount('EFFECT_SEARCH_DEBOUNCE');
       const trace = searchFilterTraceRef.current;
       const timer = window.setTimeout(() => {
-         markInteractionStage(trace, 'FILTER_START');
-         if (trace) expectInteractionRender(trace, 'POS_INTERACTION_VIEW');
+         if (!usesSupermarketLayout) {
+            markInteractionStage(trace, 'FILTER_START');
+            if (trace) expectInteractionRender(trace, 'POS_INTERACTION_VIEW');
+         }
          setCatalogSearchQuery(searchTerm);
       }, 175);
       return () => window.clearTimeout(timer);
-   }, [searchTerm]);
+   }, [searchTerm, usesSupermarketLayout]);
 
    const handleCatalogSearchInput = useCallback((value: string) => {
       retailSelectionEpoch.current++;
       const trace = beginPosInteraction('PRODUCT_SEARCH_INPUT', { inputLength: value.length });
       searchFilterTraceRef.current = trace;
       expectInteractionRender(trace, 'POS_INTERACTION_VIEW');
+      if (usesSupermarketLayout) markInteractionStage(trace, 'FILTER_START');
       setSearchTerm(value);
       markInteractionStateUpdate(trace, 1);
       markInteractionStage(trace, 'HANDLER_END');
-   }, []);
+   }, [usesSupermarketLayout]);
    const [categoryFilter, setCategoryFilter] = useState('ALL');
    useEffect(() => {
       if (!v3Operational) return;
       let current = true;
-      void v3Operational.search(catalogSearchQuery, categoryFilter === 'ALL' ? null : categoryFilter,
+      void v3Operational.search(nativeCatalogSearchQuery, categoryFilter === 'ALL' ? null : categoryFilter,
          categoryFilter === 'ALL' ? undefined : categoryLookup.identity.selectionFilter(categoryFilter, effectiveAllowedCategorySet.size === 0
             ? (v3Operational.categories || []).map(category => category.key) : []))
          .catch(error => { if (current) setErrorToast(describeV3Error(error)); });
       return () => { current = false; };
-   }, [v3Operational, catalogSearchQuery, categoryFilter, categoryLookup.aliasToCanonical]);
+   }, [v3Operational, nativeCatalogSearchQuery, categoryFilter, categoryLookup.aliasToCanonical]);
+   useEffect(() => {
+      if (presentationSearchPending) return;
+      const runtime = presentationRuntimeRef.current;
+      if (!runtime) return;
+      let disposed = false;
+      void (async () => {
+         const active = await runtime.client.cached();
+         if (disposed || !active) return;
+         const rows: Record<string, InventoryPresentationMaster> = {};
+         for (let index = 0; index < visiblePresentationProducts.length && !disposed; index += 200) {
+            Object.assign(rows, await runtime.store.masters(active.bindingKey,
+               visiblePresentationProducts.slice(index, index + 200).map(product => product.id)));
+         }
+         if (!disposed) setPresentationMasters(rows);
+      })().catch(error => { if (!disposed) setPresentationError(String(error)); });
+      return () => { disposed = true; };
+   }, [presentationReadyGeneration, presentationVisibleKey, presentationSearchPending]);
    const [mobileView, setMobileView] = useState<'PRODUCTS' | 'TICKET'>('PRODUCTS');
    const returnToTicketView = useCallback(() => {
       setRightSidebarTab('CART');
@@ -2762,7 +2797,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    ]);
 
    const [editingItem, setEditingItem] = useState<CartItem | null>(null);
-   const [formatSelection, setFormatSelection] = useState<{product: Product; variantId: string | null; basePrice: number; modifiers: string[]} | null>(null);
+   const [formatSelection, setFormatSelection] = useState<{product: Product; variantId: string | null; basePrice: number; modifiers: string[]; isCurrentSearch?: () => boolean} | null>(null);
    const articleFormatsEnabled = Object.keys(dispatchView.formats).length>0 || Boolean(formatRuntime)&&fiscalWorkflowV2Client.enabled() || formatsEnabled(config, { capabilities: activeTerminalConfig?.articleFormatCapabilities });
    useEffect(()=>{
       let disposed=false,generation=0;
@@ -4143,7 +4178,9 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
             setPresentationConfirmationMessage('Las presentaciones o sus precios cambiaron. Vuelve a elegir una opción.');
             return;
          }
-         await addSelectedPresentation(product, formatId);
+         const isCurrentSearch = retailPresentationSearch.current;
+         const added = await addSelectedPresentation(product, formatId);
+         if (added) clearRetailFormatSearch(isCurrentSearch);
       } catch (error) {
          if (isCurrent()) setPresentationConfirmationMessage(describePresentationError(error));
       } finally {
@@ -4190,11 +4227,6 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    }, [warehouses, activeTerminal?.id, config, onUpdateConfig]);
 
    const handleProductClick = useCallback(async (product: Product, preview: SalePresentationPreview | null = null, isCurrentSelection?: () => boolean) => {
-      const remembered = knownSearchPresentations.current;
-      const expectsPresentation = !isReturnMode && isInventoryPresentationEligible(product)
-         && (Boolean(product.inventoryPresentationMaster) || (remembered.scope === presentationSearchScope
-            && remembered.itemIds.has(product.id)));
-
       if (rejectFormatQuickReturn(product)) return;
       if (Date.now() < suppressProductInputUntilMs || v3Operational?.canAddCatalogItem?.() === false) return;
       // MOBILE INTERCEPTION
@@ -4226,6 +4258,13 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       else if (hasVariants) setSelectedProductForVariants(product);
       else if (hasRestaurantConfig) setProductForModifiers(product);
       else {
+         const expectsPresentation = () => {
+            const remembered = knownSearchPresentations.current;
+            return !isReturnMode && isInventoryPresentationEligible(product)
+               && (Boolean(product.inventoryPresentationMaster) || (remembered.scope === presentationSearchScope
+                  && remembered.itemIds.has(product.id)));
+         };
+         const expectedBeforeRead = expectsPresentation();
          const preparation = presentationPreparationRef.current;
          if (preparation && v3Operational && !isReturnMode && isInventoryPresentationEligible(product)) {
             const mounted = uiLifetime.current.capture();
@@ -4238,6 +4277,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                if (!isCurrent()) return;
                if (master) {
                   clearPresentationSelection();
+                  if (isCurrentSelection) retailPresentationSearch.current = isCurrentSelection;
                   setPresentationSelection({ ...product, inventoryPresentationMaster: master });
                   return true;
                }
@@ -4249,15 +4289,17 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                return;
             }
          }
-         if (expectsPresentation && v3Operational) {
+         if (v3Operational && (expectedBeforeRead || expectsPresentation())) {
             setErrorToast('Las presentaciones están actualizándose. Vuelve a seleccionar el artículo.');
             return;
          }
          if (product.inventoryPresentationMaster && !isReturnMode && !preparation) {
+            clearPresentationSelection();
+            if (isCurrentSelection) retailPresentationSearch.current = isCurrentSelection;
             setPresentationSelection(product);
             return true;
          } else if (articleFormatsEnabled && product.article_formats?.formats.length && !isReturnMode) {
-            setFormatSelection({product,variantId:null,basePrice:getProductPrice(product),modifiers:[]});
+            setFormatSelection({product,variantId:null,basePrice:getProductPrice(product),modifiers:[],isCurrentSearch:isCurrentSelection});
             return true;
          } else {
             void addToCart(product, isReturnMode ? -1 : 1);
@@ -5203,14 +5245,14 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       tableLatencyQaMark('FILTER_START', { products: sortedSalesCatalogProductEntries.length });
       // The retail ticket has no catalog grid. Keep only a bounded set of
       // suggestions so a 4,000-item catalog does not render on every keystroke.
-      if (isRetailMode && !isCompactHandheld && !catalogSearchQuery.trim()) {
+      if (isRetailMode && !isCompactHandheld && !liveCatalogSearchQuery.trim()) {
          tableLatencyQaMark('FILTER_END', { products: 0 });
          return [];
       }
       const normalizedCategoryFilter = categoryFilter === 'ALL'
          ? 'ALL'
          : canonicalizeCategory(categoryFilter);
-      const normalizedSearch = normalizeSearchToken(catalogSearchQuery);
+      const normalizedSearch = normalizeSearchToken(liveCatalogSearchQuery);
 
       const filtered = sortedSalesCatalogProductEntries.filter((entry) => {
          const matchSearch = !normalizedSearch
@@ -5238,18 +5280,19 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       }
       tableLatencyQaMark('FILTER_END', { products: result.length });
       return result;
-   }, [sortedSalesCatalogProductEntries, categoryFilter, catalogSearchQuery, canonicalizeCategory, effectiveAllowedCategorySet, categoryLookup.presentationByCanonical, isRetailMode, isCompactHandheld]);
+   }, [sortedSalesCatalogProductEntries, categoryFilter, liveCatalogSearchQuery, canonicalizeCategory, effectiveAllowedCategorySet, categoryLookup.presentationByCanonical, isRetailMode, isCompactHandheld]);
 
    const retailPreviewKey = isRetailMode && !isMobile && v3Operational && searchTerm.trim()
       ? filteredProducts.filter(isInventoryPresentationEligible).map(product => product.id).join('|')
       : '';
    const [retailPreview, setRetailPreview] = useState<{
       key: string;
+      scope: string;
       preparation: typeof presentationPreparationRef.current;
       snapshot: SalePresentationPreview | null;
    } | null>(null);
    useEffect(() => {
-      if (!retailPreviewKey) return;
+      if (!retailPreviewKey || presentationSearchPending) return;
       const preparation = presentationPreparationRef.current;
       let current = true;
       const publish = (snapshot: SalePresentationPreview | null) => {
@@ -5267,7 +5310,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                }
             }
             knownSearchPresentations.current = { scope: presentationSearchScope, itemIds };
-            setRetailPreview({ key: retailPreviewKey, preparation, snapshot });
+            setRetailPreview({ key: retailPreviewKey, scope: presentationSearchScope, preparation, snapshot });
          }
       };
       if (preparation?.previewAllowed) {
@@ -5276,9 +5319,11 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
          publish(null);
       }
       return () => { current = false; };
-   }, [retailPreviewKey, v3Operational, presentationSearchScope, presentationRetry]);
-   const retailPreviewReady = !retailPreviewKey
-      || (retailPreview?.key === retailPreviewKey && retailPreview.preparation === presentationPreparationRef.current);
+   }, [retailPreviewKey, presentationSearchPending, v3Operational, presentationSearchScope, presentationRetry]);
+   const matchingRetailPreview = retailPreviewKey && retailPreview?.key === retailPreviewKey
+      && retailPreview.scope === presentationSearchScope
+      && retailPreview.preparation === presentationPreparationRef.current
+      ? retailPreview.snapshot : null;
    // Keep the complete result set searchable. Only the ProductCard DOM follows
    // the current scroll viewport; leaving Venta mounted preserves its state.
    const catalogWindowKey = `${categoryFilter}\u0000${catalogSearchQuery}`;
@@ -10182,11 +10227,11 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                         </button>
 
                         {/* SEARCH RESULTS DROPDOWN */}
-                        {searchTerm && retailPreviewReady && filteredProducts.length > 0 && (
+                        {searchTerm && !formatSelection && filteredProducts.length > 0 && (
+                           <RetailSearchDropdown picker={presentationPicker}>
                            <div className="absolute top-full left-0 right-0 mt-2 bg-white rounded-xl shadow-2xl border border-gray-100 max-h-[60vh] overflow-y-auto z-50">
                               {filteredProducts.slice(0, 60).map((product, idx) => {
                                  const whBlocked = isProductWarehouseBlockedForSale(product);
-                                 const preview = retailPreviewReady ? retailPreview?.snapshot ?? null : null;
                                  return (
                                     <button
                                        type="button"
@@ -10197,10 +10242,13 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                                              : undefined
                                        }
                                        onClick={() => {
+                                          if (presentationPicker.getSnapshot() || missingScanLock.current) return;
                                           const selection = ++retailSelectionEpoch.current;
-                                          const isCurrent = () => selection === retailSelectionEpoch.current;
-                                          void handleProductClick(product, preview, isCurrent).then(pickingPresentation => {
-                                             if (isCurrent() && !pickingPresentation) setSearchTerm('');
+                                          const mounted = uiLifetime.current.capture();
+                                          const isCurrent = () => mounted() && addContext.current === v3Operational
+                                             && selection === retailSelectionEpoch.current;
+                                          void handleProductClick(product, matchingRetailPreview, isCurrent).then(pickingPresentation => {
+                                             if (!pickingPresentation) clearRetailFormatSearch(isCurrent);
                                           }).catch(error => {
                                              if (isCurrent()) setErrorToast(describeV3Error(error));
                                           });
@@ -10243,6 +10291,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                                  );
                               })}
                            </div>
+                           </RetailSearchDropdown>
                         )}
                      </div>
                   )}
@@ -11225,12 +11274,22 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                   {...salePresentationProps(product, product.inventoryPresentationMaster)}
                   confirming={confirmingPresentation}
                   confirmationMessage={presentationConfirmationMessage}
-                  onClose={clearPresentationSelection}
+                  onClose={() => {
+                     clearRetailFormatSearch(retailPresentationSearch.current);
+                     clearPresentationSelection();
+                  }}
                   onSelect={format => { void confirmSalePresentation(product, format.id); }}
                />
             </>}
          </InventoryPresentationDialogHost>
-         {formatSelection?.product.article_formats && <ArticleFormatSelector itemName={formatSelection.product.name} dto={formatSelection.product.article_formats} variantId={formatSelection.variantId} tariffId={activeTariffId} baseTariffPrice={formatSelection.basePrice} stockBase={getScopedProductStock(formatSelection.product) - (committedByProduct[formatSelection.product.id] || 0) - formatStockDemand(cart,formatSelection.product.id)} currencySymbol={baseCurrency.symbol} onClose={() => setFormatSelection(null)} onSelect={(format,price) => { void addSelectedFormat(formatSelection.product,format,price,1,formatSelection.modifiers); }} />}
+         {formatSelection?.product.article_formats && <ArticleFormatSelector itemName={formatSelection.product.name} dto={formatSelection.product.article_formats} variantId={formatSelection.variantId} tariffId={activeTariffId} baseTariffPrice={formatSelection.basePrice} stockBase={getScopedProductStock(formatSelection.product) - (committedByProduct[formatSelection.product.id] || 0) - formatStockDemand(cart,formatSelection.product.id)} currencySymbol={baseCurrency.symbol} onClose={() => {
+            clearRetailFormatSearch(formatSelection.isCurrentSearch);
+            setFormatSelection(null);
+         }} onSelect={(format,price) => {
+            void addSelectedFormat(formatSelection.product,format,price,1,formatSelection.modifiers).then(added => {
+               if (added && formatSelection.isCurrentSearch) clearRetailFormatSearch(formatSelection.isCurrentSearch);
+            });
+         }} />}
          {selectedProductForVariants && <ProductVariantSelector product={selectedProductForVariants} productSalesPrice={getProductPrice(selectedProductForVariants)} currencySymbol={baseCurrency.symbol} onClose={() => setSelectedProductForVariants(null)} onConfirm={handleVariantConfirm} />}
          {productForScale && saleScaleContext && <ScaleModal key={JSON.stringify(saleScaleContext)}
             scales={saleScaleContext.scales} defaultScaleId={saleScaleContext.defaultScaleId}
