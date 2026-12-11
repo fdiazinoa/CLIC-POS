@@ -164,11 +164,13 @@ export const offlinePrintQueueService = {
 
         await db.saveDocument(queueCollection as any, workingItem as any);
 
+        let zplSent = false;
         try {
           let printed = false;
 
           if (workingItem.zplBase64) {
             await PrintRouterService.routeAndPrintZpl(config, workingItem.printerId || '', workingItem.zplBase64);
+            zplSent = true;
             printed = true;
           } else if (workingItem.escPosBase64) {
             printed = await PrintRouterService.routeAndPrintEscPos({
@@ -201,15 +203,26 @@ export const offlinePrintQueueService = {
           }
 
           await db.deleteDocument(queueCollection as any, workingItem.id);
-          notifyProcessed(workingItem);
+          if (zplSent) {
+            try {
+              notifyProcessed(workingItem);
+            } catch (notificationError) {
+              // A completed USB send and queue removal must not become a new queued job.
+              console.warn('No se pudo notificar el envío de la etiqueta Zebra.', notificationError);
+            }
+          } else {
+            notifyProcessed(workingItem);
+          }
           processed += 1;
         } catch (error: any) {
+          const zplUncertain = error instanceof PrintOutputError && error.code === 'ZPL_USB_WRITE_UNCERTAIN';
           const failedItem: OfflinePrintQueueItem = {
             ...workingItem,
-            status: workingItem.zplBase64 && error instanceof PrintOutputError && error.code === 'ZPL_USB_WRITE_UNCERTAIN'
-              ? 'UNCONFIRMED' : 'ERROR',
+            status: workingItem.zplBase64 && (zplSent || zplUncertain) ? 'UNCONFIRMED' : 'ERROR',
             updatedAt: new Date().toISOString(),
-            lastError: String(error?.message || error || 'Error de impresión')
+            lastError: zplSent
+              ? 'El trabajo se envió a la Zebra, pero el POS no pudo cerrar la cola. Comprueba la salida antes de reimprimir.'
+              : String(error?.message || error || 'Error de impresión')
           };
 
           await db.saveDocument(queueCollection as any, failedItem as any);

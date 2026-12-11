@@ -140,6 +140,37 @@ test('ZPL queue retries only proven pre-send failures and never replays an inter
   assert.equal(raw.mock.callCount(), 1);
 });
 
+test('ZPL queue never reprints after a completed send when cleanup or notification fails', async t => {
+  const queue = new Map<string, OfflinePrintQueueItem>();
+  const windowBefore = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const events = new EventTarget();
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: Object.assign(events, { setTimeout }) });
+  t.after(() => {
+    if (windowBefore) Object.defineProperty(globalThis, 'window', windowBefore);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+
+  t.mock.method(db, 'get', async () => [...queue.values()]);
+  t.mock.method(db, 'saveDocument', async (_collection: string, item: OfflinePrintQueueItem) => { queue.set(item.id, item); });
+  const remove = t.mock.method(db, 'deleteDocument', async (_collection: string, _id: string) => { throw Error('commit failed'); });
+  const raw = t.mock.method(nativePrintBridge, 'printZpl', async () => {});
+  const job = await offlinePrintQueueService.enqueueJob({ role: 'LABEL', printerId: zebra.id, zplBase64: 'AAAA' });
+  assert.equal((await offlinePrintQueueService.processPendingQueue(config)).failed, 1);
+  assert.equal(queue.get(job.id)?.status, 'UNCONFIRMED');
+  assert.match(queue.get(job.id)?.lastError || '', /envió a la Zebra/);
+  await offlinePrintQueueService.processPendingQueue(config);
+  assert.equal(raw.mock.callCount(), 1);
+
+  remove.mock.mockImplementation(async (_collection: string, id: string) => { queue.delete(id); });
+  const next = await offlinePrintQueueService.enqueueJob({ role: 'LABEL', printerId: zebra.id, zplBase64: 'AAAA' });
+  t.mock.method(events, 'dispatchEvent', () => { throw Error('notification failed'); });
+  t.mock.method(console, 'warn', () => {});
+  assert.equal((await offlinePrintQueueService.processPendingQueue(config)).processed, 1);
+  assert.equal(queue.has(next.id), false);
+  await offlinePrintQueueService.processPendingQueue(config);
+  assert.equal(raw.mock.callCount(), 2);
+});
+
 test('Android exposes a dedicated asynchronous ZPL path and never reaches its USB fallback lookup', () => {
   const source = readFileSync('native-stubs/android/ClicPOSNativePrinterBridge.kt', 'utf8');
   const method = source.slice(source.indexOf('    fun printZpl('), source.indexOf('    fun printHtml('));
