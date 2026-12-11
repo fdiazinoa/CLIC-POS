@@ -30,6 +30,7 @@ interface LabelPrintModalProps {
   defaultProductId?: string;
   defaultTemplateCategory?: LabelTemplateCategory;
   defaultQuantityMode?: QuantityMode;
+  omitMissingSalePrice?: boolean;
 }
 
 const getTemplates = (config: BusinessConfig): LabelTemplate[] => {
@@ -54,7 +55,8 @@ const LabelPrintModal: React.FC<LabelPrintModalProps> = ({
   labelCatalogTerminalId,
   defaultProductId,
   defaultTemplateCategory = 'ARTICLE',
-  defaultQuantityMode = 'RECEIVED'
+  defaultQuantityMode = 'RECEIVED',
+  omitMissingSalePrice,
 }) => {
   const [templateId, setTemplateId] = useState('');
   const [quantityMode, setQuantityMode] = useState<QuantityMode>(defaultQuantityMode);
@@ -232,6 +234,7 @@ const LabelPrintModal: React.FC<LabelPrintModalProps> = ({
         config,
         template: selectedTemplate,
         records: displayRecords,
+        omitMissingSalePrice,
         assertPriceAuthority: requiresLabelPrice ? currentPricePreview?.preview?.assertCurrent : undefined,
         terminalId,
         referenceId: sourceTitle || `LBL-${Date.now()}`
