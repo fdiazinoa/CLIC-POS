@@ -20,6 +20,7 @@ import { parseScaleBarcodeDetailed } from '../utils/barcodeParser';
 import { nativePrintBridge } from '../services/printer/NativePrintBridge';
 import { eligiblePrinters, isKnownUsbScanner, receiptPrinterPreference, withPrinterPreferences } from '../services/printer/PrinterPreferences';
 import { buildEscPosHardwareTestPayload } from '../services/printer/EscPosFormatter';
+import { buildZebraZd411HardwareTestPayload, isZebraZd411UsbLabel } from '../services/printer/ZebraZd411';
 import { biometricService } from '../services/BiometricAuthService';
 import {
    launchCustomerDisplay,
@@ -974,6 +975,24 @@ const HardwareSettings: React.FC<HardwareSettingsProps> = ({ config: globalConfi
       setTestingPrinterId(printerKey);
 
       try {
+         if (isZebraZd411UsbLabel(printer)) {
+            let feedback: { success: boolean; message: string };
+            try {
+               await nativePrintBridge.printZpl({
+                  printerId: printer.id,
+                  printerAddress: printer.address,
+                  connection: 'USB',
+                  role: 'LABEL',
+                  dataBase64: buildZebraZd411HardwareTestPayload(),
+               });
+               feedback = { success: true, message: 'Etiqueta de prueba enviada a la Zebra por USB. Comprueba si salió impresa.' };
+            } catch (error) {
+               feedback = { success: false, message: error instanceof Error ? error.message : 'No se pudo enviar la prueba Zebra.' };
+            }
+            setPrinterTestFeedback(prev => ({ ...prev, [printerKey]: feedback }));
+            return feedback;
+         }
+
          const printPayload = {
             printerId: printer.id,
             printerName: printer.name,
