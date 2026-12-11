@@ -13,12 +13,16 @@ const failureMessages: Record<string, string> = {
   PERMISSION_DENIED: 'Falta el permiso de Bluetooth. Autorízalo en los ajustes de Android.',
   CONNECT_FAILED: 'No se pudo conectar con la impresora. Comprueba que esté encendida y conectada.',
   NETWORK_PRINT_ERROR: 'No se pudo completar el envío a la impresora de red. Revisa su IP y conexión.',
+  ZPL_REGENERATE_LABEL: 'Este trabajo anterior no está en formato Zebra. Genera la etiqueta de nuevo para la ZD411.',
+  ZPL_BRIDGE_UNAVAILABLE: 'El POS requiere el puente Android compatible con Zebra ZPL.',
+  ZPL_USB_UNAVAILABLE: 'La Zebra ZD411 vinculada no está disponible. Revisa el USB o vuelve a vincularla en Hardware.',
+  ZPL_USB_WRITE_UNCERTAIN: 'No se pudo confirmar el envío USB. Comprueba si salió una etiqueta antes de volver a imprimir.',
   USB_PRINT_ERROR: 'No se pudo completar el envío USB. Revisa el cable y los permisos de la impresora.',
   UNSUPPORTED_CONNECTION: 'La conexión configurada no es compatible. Revisa Ajustes > Hardware.',
 };
 
 export class PrintOutputError extends Error {
-  constructor(code?: string) {
+  constructor(readonly code?: string) {
     super(failureMessages[code || ''] || 'No se pudo completar el envío. Revisa la impresora configurada, su conexión y el papel.');
     this.name = 'PrintOutputError';
   }
