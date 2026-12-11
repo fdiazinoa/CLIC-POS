@@ -99,6 +99,7 @@ test('executable readonly component resets cursor/search/context, ignores late c
     assert.equal(modal.props.terminalId, 'local');
     assert.equal(modal.props.labelCatalogTerminalId, 'local');
     assert.equal(modal.props.defaultQuantityMode, 'FIXED');
+    assert.equal(modal.props.omitMissingSalePrice, true);
     assert.deepEqual(modal.props.items, [
       { productId: 'item-a', catalogItemId: 'item-a', productName: 'Agua', sku: '012345', price: 0, quantityReceived: 1 },
     ]);

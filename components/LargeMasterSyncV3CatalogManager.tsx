@@ -470,7 +470,8 @@ export default function LargeMasterSyncV3CatalogManager(props: {
     {labelRequest?.contextKey === contextKey && <React.Suspense fallback={null}>
       <LabelPrintModal isOpen onClose={() => setLabelRequest(null)} config={labelConfig}
         items={labelRequest.items} sourceTitle="Maestro de Artículos"
-        terminalId={props.terminalId} labelCatalogTerminalId={props.terminalId} defaultQuantityMode="FIXED" />
+        terminalId={props.terminalId} labelCatalogTerminalId={props.terminalId} defaultQuantityMode="FIXED"
+        omitMissingSalePrice />
     </React.Suspense>}
   </section>;
 }
