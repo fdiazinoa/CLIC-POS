@@ -1,3 +1,5 @@
+import { saveNewCollection } from './sync/OpenDayCollections';
+import { dbAdapter } from './db';
 import { db } from '../utils/db';
 import {
     Activity,
@@ -525,7 +527,7 @@ class AgendaService {
             syncStatus: 'PENDING'
         };
 
-        await db.saveDocument('collections' as any, collection);
+        await saveNewCollection(dbAdapter, collection);
         const currentBalance = Number(activity.current_balance || 0) + amount;
         const requiredDeposit = Number(activity.required_deposit || 0);
         await this.updateActivity(activity.id, {
