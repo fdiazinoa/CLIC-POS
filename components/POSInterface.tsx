@@ -2393,6 +2393,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    const [showTariffSelector, setShowTariffSelector] = useState(false);
    const [productForModifiers, setProductForModifiers] = useState<Product | null>(null);
    const [isReturnMode, setIsReturnMode] = useState(false);
+   const [clockAlert,setClockAlert] = useState(false);
    const [errorToast, setErrorToast] = useState<string | null>(null);
    useEffect(() => {
       if (!errorToast) return;
@@ -7678,7 +7679,37 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    useEffect(()=>{if(cart.length===0)fiscalCheckoutOperationRef.current=null;},[cart.length]);
    useEffect(()=>{
       const prepare=()=>{if(v3Operational&&fiscalCompliance.mode==='ECF')void fiscalWorkflowV2Client.prepareOfflineAuthority().catch(()=>undefined);if(v3Operational&&fiscalCompliance.mode==='ECF'&&fiscalWorkflowV2Client.enabled())void fiscalWorkflowV2Client.prefetch().catch(()=>undefined);};
-      const unsubscribe=subscribeFiscalWorkflowCapability(prepare);prepare();return unsubscribe;
+      if (!v3Operational || fiscalCompliance.mode !== 'ECF') return;
+      let lastRefresh = performance.now();
+      let lastWall = Date.now();
+      let lastTick = performance.now();
+      const refresh = () => {
+         if (!navigator.onLine) return;
+         lastRefresh = performance.now();
+         void fiscalWorkflowV2Client.prepareOfflineAuthority().catch(() => undefined);
+      };
+      const checkJump = () => {
+         const wall = Date.now(), tick = performance.now();
+         if (Math.abs(wall - lastWall - (tick - lastTick)) > 60000) refresh();
+         lastWall = wall;
+         lastTick = tick;
+      };
+      const clockStatus = (event: Event) => {
+         const status = (event as CustomEvent).detail;
+         setClockAlert(status !== 'ok');
+         if (status !== 'ok' && performance.now() - lastRefresh > 30000) refresh();
+      };
+      window.addEventListener('posFiscalClock',clockStatus);
+      document.addEventListener('visibilitychange',checkJump);
+      const timer = window.setInterval(checkJump,30000);
+      const unsubscribe=subscribeFiscalWorkflowCapability(prepare);
+      prepare();
+      return () => {
+         unsubscribe();
+         window.clearInterval(timer);
+         window.removeEventListener('posFiscalClock',clockStatus);
+         document.removeEventListener('visibilitychange',checkJump);
+      };
    },[v3Operational,terminalId,fiscalCompliance.mode]);
    const fiscalRetirementUIRef=useRef({cart,terminalConfig:activeTerminalConfig,terminalId,currentFiscalCheckoutCartIdentity,onUpdateCart});
    fiscalRetirementUIRef.current={cart,terminalConfig:activeTerminalConfig,terminalId,currentFiscalCheckoutCartIdentity,onUpdateCart};
@@ -9319,6 +9350,16 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
 
          {dispatchAuthorityError&&<div role="status" className="fixed top-16 right-4 z-50 bg-amber-50 border rounded-xl p-3 max-w-sm"><p>La autoridad de despacho está pendiente. Los cobros nuevos permanecen cerrados hasta completar la preparación.</p><button type="button" onClick={()=>setDispatchAuthorityRetry(value=>value+1)}>Reintentar sincronización</button><details><summary>Detalle</summary><code>{dispatchAuthorityError}</code></details></div>}
          {renderPresentationWarning(hasFormattedPresentationLine)}
+         {clockAlert && v3Operational && fiscalCompliance.mode === 'ECF' && (
+            <div role="alert" className="fixed left-1/2 top-4 z-[10000] w-[92%] max-w-xl -translate-x-1/2 rounded-xl border border-amber-400 bg-amber-50 p-4 text-sm text-amber-950 shadow-lg">
+               <strong>No se pudo confirmar la fecha fiscal</strong>
+               <p>Conecta la caja al ERP para actualizar la fecha fiscal antes de cobrar.</p>
+               <button type="button" className="mt-2 rounded-lg bg-amber-900 px-3 py-2 text-white"
+                  onClick={() => void fiscalWorkflowV2Client.prepareOfflineAuthority().catch(() => undefined)}>
+                  Reintentar sincronización
+               </button>
+            </div>
+         )}
          {errorToast && (
             <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-[100] animate-in slide-in-from-bottom-5 fade-in duration-300">
                <div className="bg-red-600 text-white px-6 py-4 rounded-2xl shadow-2xl flex items-center gap-3 font-bold border-2 border-red-400">
