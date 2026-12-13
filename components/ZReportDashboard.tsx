@@ -9,6 +9,9 @@ import { Transaction, BusinessConfig, CashMovement, User, RoleDefinition, Collec
 import { sendZReportEmail } from '../utils/email';
 import { db } from '../utils/db';
 import ZReportHistory from './ZReportHistory';
+import { openDayEnabled } from '../services/recovery/OpenDayFlag';
+import { resolveSyncTarget } from '../services/sync/SyncProfile';
+import { collectionCashByCurrency, expectedDrawerCash, selectZCollections } from '../utils/zReportCollections';
 import { calculateZReportStats } from '../utils/analytics';
 import { buildServiceTypeReport, getOrderServiceTypeLabel } from '../utils/orderServiceType';
 import {
@@ -237,9 +240,10 @@ const ZReportDashboard: React.FC<ZReportDashboardProps> = ({ transactions, cashM
    const filteredCashMovements = cashMovements.filter(m =>
       matchesCurrentTerminal(m.terminalId) || (!m.terminalId && isDefaultTerminal)
    );
-   const filteredCollections = collections.filter(c =>
+   const includeReceivables = openDayEnabled() && resolveSyncTarget().kind === 'ERP_ACTIVE';
+   const filteredCollections = selectZCollections(collections.filter(c =>
       matchesCurrentTerminal(c.terminalId) || (!c.terminalId && isDefaultTerminal)
-   );
+   ), includeReceivables, replacementReport?.id);
    const consideredDocumentIds = filteredTransactions
       .map(transaction => transaction.displayId || transaction.source_display_id || transaction.id)
       .filter(Boolean);
@@ -257,6 +261,7 @@ const ZReportDashboard: React.FC<ZReportDashboardProps> = ({ transactions, cashM
    }));
 
    const handleStartClosing = () => {
+      if (!cashReceipts) return;
       const hasCashToCount = currenciesRequiringCashCount.length > 0;
       const hasAllCashCounted = currenciesRequiringCashCount.every(currencyCode => hasDeclaredCashForCurrency(currencyCode));
 
@@ -427,22 +432,12 @@ const ZReportDashboard: React.FC<ZReportDashboardProps> = ({ transactions, cashM
       cashOutByCurrency[baseCurrencyCode] = (cashOutByCurrency[baseCurrencyCode] || 0) + changeBase;
    });
 
-   // Calculate expected cash per currency
-   const expectedCashByCurrency: Record<string, number> = {};
-   const allCurrenciesInUse = new Set([
-      ...Object.keys(cashSalesByCurrency),
-      ...Object.keys(cashInByCurrency),
-      ...Object.keys(cashOutByCurrency)
-   ]);
+   // Cash received on account affects the drawer, never the sales or movement summary.
+   const cashReceipts = collectionCashByCurrency(includeReceivables ? filteredCollections : [], baseCurrencyCode);
+   const expectedCashByCurrency = expectedDrawerCash(cashSalesByCurrency, cashInByCurrency, cashOutByCurrency, cashReceipts || {});
+   const allCurrenciesInUse = Object.keys(expectedCashByCurrency);
 
-   allCurrenciesInUse.forEach(currency => {
-      const sales = cashSalesByCurrency[currency] || 0;
-      const cashIn = cashInByCurrency[currency] || 0;
-      const cashOut = cashOutByCurrency[currency] || 0;
-      expectedCashByCurrency[currency] = sales + cashIn - cashOut;
-   });
-
-   const currenciesRequiringCashCount = Array.from(allCurrenciesInUse).filter(currency => {
+   const currenciesRequiringCashCount = allCurrenciesInUse.filter(currency => {
       const expected = expectedCashByCurrency[currency] || 0;
       return Math.abs(expected) > 0.0001 || (requireCashFundOnZ && fixedCashFundAmount > 0 && currency === baseCurrencyCode);
    });
@@ -893,6 +888,11 @@ const ZReportDashboard: React.FC<ZReportDashboardProps> = ({ transactions, cashM
                                     </div>
                                     <strong className="text-xl text-blue-700" aria-live="polite">{symbol}{declaredCash.toFixed(2)}</strong>
                                  </div>
+                                 {!isBlindClose && !!cashReceipts?.[currencyCode] && (
+                                    <span className="block text-left text-[11px] text-gray-500">
+                                       Cobros CxC en efectivo: {symbol}{cashReceipts[currencyCode].toFixed(2)}
+                                    </span>
+                                 )}
                                  {!isBlindClose && (
                                     <div className="mt-2 flex items-center justify-between border-t border-blue-100 pt-2 text-[11px]">
                                        <span className="text-gray-500">Esperado: {symbol}{(expectedCashByCurrency[currencyCode] || 0).toFixed(2)}</span>
@@ -994,10 +994,13 @@ const ZReportDashboard: React.FC<ZReportDashboardProps> = ({ transactions, cashM
 
          {/* Footer Action */}
          <div className="shrink-0 p-6 bg-white border-t border-gray-200 shadow-[0_-10px_40px_rgba(0,0,0,0.05)] flex flex-col items-center">
+            {!cashReceipts && <p role="alert" className="text-sm text-red-600">
+               Revisa el monto y la tasa de los cobros en efectivo antes de cerrar la caja.
+            </p>}
             <SlideButton
                label="Desliza para Cerrar Caja"
                disabled={
-                  (currenciesRequiringCashCount.length > 0 && !currenciesRequiringCashCount.every(currencyCode => hasDeclaredCashForCurrency(currencyCode)))
+                  !cashReceipts || (currenciesRequiringCashCount.length > 0 && !currenciesRequiringCashCount.every(currencyCode => hasDeclaredCashForCurrency(currencyCode)))
                   || paymentMethodsToDeclare.some(line => !String(declaredPaymentMethods[getPaymentDeclarationKey(line)] || '').trim())
                }
                colorClass={config.themeColor === 'orange' ? 'bg-orange-500' : 'bg-blue-500'}
