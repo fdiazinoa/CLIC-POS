@@ -50,6 +50,10 @@ import { createV3Progress, type V3Progress } from './services/sync/LargeMasterSy
 import LargeMasterSyncV3SetupProgress from './components/LargeMasterSyncV3SetupProgress';
 import { forwardedSetupCredentialSource, isolateCandidateSetupConfig,
   resolveSetupRegisterCredentials } from './services/sync/LargeMasterSyncV3SetupCredentials';
+import { OpenDayGate } from './components/OpenDayGate';
+import { openDayEnabled, openDayScope } from './services/recovery/OpenDayFlag';
+import { isCashCollectionDocument } from './utils/zReportCollections';
+import { belongsToOpenDay } from './services/recovery/CommercialOpenDay';
 import AutomaticRecoveryDialog from './components/AutomaticRecoveryDialog';
 import type { RecoveryCloseInput } from './services/recovery/RecoveryCloseController';
 import { originalProvenance } from './services/recovery/RecoveryRuntime';
@@ -2316,6 +2320,7 @@ const AppContent: React.FC = () => {
   const currentUserRef = useRef<User | null>(null);
   const requestCloseTableMapRef = useRef<() => void>(() => {});
   const [scanTargetTicketId, setScanTargetTicketId] = useState<string | null>(null); // NEW: Auto-select ticket from scan
+  const [verifiedOpenDay, setVerifiedOpenDay] = useState<string | null>(null);
   const [restoringHistory, setRestoringHistory] = useState(false);
   const [v3SetupProgress, setV3SetupProgress] = useState<V3Progress | null>(null);
   const v3ProgressCleanupRef = useRef<(() => void) | null>(null);
@@ -4740,7 +4745,10 @@ const AppContent: React.FC = () => {
   const [clientMasterDiagnostic, setClientMasterDiagnostic] = useState({ phase: 'BOOT_LOADING', code: '' });
   const clientOperationalResolverRef = useRef<ReturnType<typeof createOperationalMasterResolver> | null>(null);
   const clientLocalIpsRef = useRef<string[] | null>(null);
-  const [collections, setCollections] = useState<Collection[]>([]);
+  const [storedCollections, setCollections] = useState<Collection[]>([]);
+  const commercialCollections = openDayEnabled() && isErpManagedPosUserRuntime();
+  const collections = useMemo(() => commercialCollections ? storedCollections.filter(isCashCollectionDocument)
+    : storedCollections, [storedCollections, commercialCollections]);
   const [activeRoomId, setActiveRoomId] = useState<string>('');
   const [activeRoomId2, setActiveRoomId2] = useState<string>(''); // For backward compatibility if needed
   const [supplierProductPrices, setSupplierProductPrices] = useState<any[]>([]);
@@ -9928,6 +9936,7 @@ const AppContent: React.FC = () => {
         companyId: setupResult?.companyId || null,
         storeId: setupResult?.storeId || null,
       });
+      if (isErpDirectBinding) setVerifiedOpenDay(null);
       if (isSlave) clearClientBindingRecovery();
       localStorage.removeItem(TERMINAL_SETUP_PENDING_KEY);
       localStorage.setItem(TERMINAL_BINDING_STATUS_KEY, 'BOUND');
@@ -12873,8 +12882,11 @@ const AppContent: React.FC = () => {
 
     // Route the whole recovered jornada before the legacy closure's effects/finally block.
     const recoveryAliases = originalProvenance().terminalIds;
+    const commercialScope = openDayEnabled() ? openDayScope().key : '';
+    const needsOriginalRecovery = (row: unknown) =>
+      isRecoveredOperation(row) && !belongsToOpenDay(row, commercialScope);
     const hasRecovered = [...transactions, ...cashMovements, ...collections].some(operation =>
-      !(operation as any).zReportId && isRecoveredOperation(operation) &&
+      !(operation as any).zReportId && needsOriginalRecovery(operation) &&
       (operation.terminalId === terminalId || recoveryAliases.includes(operation.terminalId || ''))
     );
     if (hasRecovered) {
@@ -12974,11 +12986,19 @@ const AppContent: React.FC = () => {
         }
       }
 
-      if ([...terminalTransactions, ...terminalCashMovements, ...terminalCollections].some(isRecoveredOperation)) {
+      if ([...terminalTransactions, ...terminalCashMovements, ...terminalCollections].some(needsOriginalRecovery)) {
         alert('La jornada contiene movimientos recuperados cuya cobertura todavía no ha sido confirmada por ERP. No se puede autorizar un cierre exacto.');
         return;
       }
 
+      if (commercialScope && resolveSyncTarget().kind === 'ERP_ACTIVE') {
+        try {
+          await backgroundSyncManager.retainClosingCollections(terminalCollections);
+        } catch {
+          alert('No se pudieron conservar los cobros pendientes. No se generó el cierre Z. Reintenta antes de continuar.');
+          return;
+        }
+      }
       if (!replacementReportId) {
         reservedCloseTransactionIds = terminalTransactions.map(transaction => transaction.id);
         reserveClosingTransactionIds(reservedCloseTransactionIds);
@@ -13094,6 +13114,7 @@ const AppContent: React.FC = () => {
 
       const newZReport: ZReport & Record<string, any> = {
         ...nativeZContent,
+        ...(commercialScope && resolveSyncTarget().kind === 'ERP_ACTIVE' && !replacementReportId ? { openDayVersion: 1 } : {}),
         recoveryMemberIds: {
           transactions: terminalTransactions.map(t => t.id),
           cashMovements: terminalCashMovements.map(m => m.id),
@@ -16208,6 +16229,24 @@ const AppContent: React.FC = () => {
         <p className="text-gray-500 mt-2">Sincronizando usuarios y permisos</p>
       </div>
     );
+  }
+
+  if (openDayEnabled() && isErpManagedPosUserRuntime() && !restoringHistory
+    && !['ACTIVATION', 'TERMINAL_MODE_SELECTOR', 'SETUP', 'TERMINAL_PAIRING'].includes(currentView)
+    && getCurrentTerminal() && getCurrentDeviceRole() === DeviceRole.STANDARD_POS
+    && resolveSyncTarget().kind !== 'POS_MASTER') {
+    const scopeKey = openDayScope().key;
+    if (verifiedOpenDay !== scopeKey) {
+      return <OpenDayGate key={scopeKey} scopeKey={scopeKey} onReady={day => {
+        if (day) {
+          setTransactions(day.transactions);
+          setCashMovements(day.cashMovements);
+          setCollections(day.collections);
+          writeCriticalCollectionsMirror(parkedTickets, day.cashMovements);
+        }
+        setVerifiedOpenDay(scopeKey);
+      }} />;
+    }
   }
 
   const allowsViewportScroll = currentView === 'SETTINGS' || currentView === 'TERMINAL_PAIRING' || currentView === 'LOGIN';
