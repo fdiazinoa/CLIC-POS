@@ -135,7 +135,10 @@ test('ERP migration and actual service → SQLite → mixed Z → zero pending d
         await insert('SALES_CREDIT_NOTE_POSTED', { transaction: day.transactions[1] }, refund.date);
         for (const movement of day.cashMovements) await insert('CASH_MOVEMENT_POSTED', { movement }, movement.timestamp);
         await insert('POS_COLLECTION_POSTED', { collection: day.collections[0] }, day.collections[0].date);
-        await insert('PAYMENT_POSTED',{summary:{transaction_id: sale.id},payments:[{source_transaction_id:sale.id}]},sale.date);
+        for (const tx of [sale,refund]) {
+            await insert('PAYMENT_POSTED',{summary:{transaction_id:tx.id},
+                payments:tx.payments.map((payment:any)=>({...payment,source_transaction_id:tx.id}))},tx.date);
+        }
         await pg.exec("update erp_sync_inbox set status='FAILED' where event_type in ('SALE_POSTED','PAYMENT_POSTED')");
         const recovered = await restoreOpenDay(db, { scope, fetch });
         assert.ok(recovered);
