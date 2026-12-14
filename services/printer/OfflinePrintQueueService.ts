@@ -1,13 +1,14 @@
 import { BusinessConfig } from '../../types';
 import { db } from '../../utils/db';
 import { PrinterRole, PrintRouterService } from './PrintRouterService';
+import { PrintOutputError } from './PrintFeedback';
 import { isPosSaleActive } from '../../utils/posSaleActivity';
 
 export interface OfflinePrintQueueItem {
   id: string;
   createdAt: string;
   updatedAt: string;
-  status: 'PENDING' | 'SYNCING' | 'ERROR';
+  status: 'PENDING' | 'SYNCING' | 'ERROR' | 'UNCONFIRMED';
   attempts: number;
   lastError?: string;
   role: PrinterRole;
@@ -18,6 +19,7 @@ export interface OfflinePrintQueueItem {
   copies?: number;
   html?: string;
   escPosBase64?: string;
+  zplBase64?: string;
   source?: string;
 }
 
@@ -30,6 +32,7 @@ interface EnqueuePrintJobPayload {
   copies?: number;
   html?: string;
   escPosBase64?: string;
+  zplBase64?: string;
   source?: string;
 }
 
@@ -88,7 +91,10 @@ const notifyProcessed = (item: OfflinePrintQueueItem) => {
 
 export const offlinePrintQueueService = {
   async enqueueJob(payload: EnqueuePrintJobPayload): Promise<OfflinePrintQueueItem> {
-    if (!payload.html && !payload.escPosBase64) {
+    if (payload.zplBase64 && (payload.role !== 'LABEL' || !payload.printerId || payload.html || payload.escPosBase64)) {
+      throw new Error('El trabajo Zebra requiere una impresora de etiquetas y un único formato.');
+    }
+    if (!payload.html && !payload.escPosBase64 && !payload.zplBase64) {
       throw new Error('No hay contenido de impresion para encolar.');
     }
 
@@ -106,6 +112,7 @@ export const offlinePrintQueueService = {
       copies: payload.copies,
       html: payload.html,
       escPosBase64: payload.escPosBase64,
+      zplBase64: payload.zplBase64,
       source: payload.source
     };
 
@@ -116,7 +123,7 @@ export const offlinePrintQueueService = {
 
   async getPendingCount(): Promise<number> {
     const queue = await getQueue();
-    return queue.filter(item => item.status === 'PENDING' || item.status === 'ERROR' || item.status === 'SYNCING').length;
+    return queue.filter(item => item.status === 'PENDING' || item.status === 'ERROR' || item.status === 'SYNCING' || item.status === 'UNCONFIRMED').length;
   },
 
   async processPendingQueue(config: BusinessConfig): Promise<{ processed: number; failed: number; pending: number }> {
@@ -136,6 +143,16 @@ export const offlinePrintQueueService = {
       for (const item of queue) {
         if (isPosSaleActive()) break;
         if (!(item.status === 'PENDING' || item.status === 'ERROR' || item.status === 'SYNCING')) continue;
+        if (item.zplBase64 && item.status === 'SYNCING') {
+          // A previous process could have sent this job before exiting.
+          const unconfirmedItem: OfflinePrintQueueItem = {
+            ...item, status: 'UNCONFIRMED', updatedAt: new Date().toISOString(),
+            lastError: new PrintOutputError('ZPL_USB_WRITE_UNCERTAIN').message,
+          };
+          await db.saveDocument(queueCollection as any, unconfirmedItem as any);
+          failed += 1;
+          continue;
+        }
 
         const workingItem: OfflinePrintQueueItem = {
           ...item,
@@ -147,10 +164,15 @@ export const offlinePrintQueueService = {
 
         await db.saveDocument(queueCollection as any, workingItem as any);
 
+        let zplSent = false;
         try {
           let printed = false;
 
-          if (workingItem.escPosBase64) {
+          if (workingItem.zplBase64) {
+            await PrintRouterService.routeAndPrintZpl(config, workingItem.printerId || '', workingItem.zplBase64);
+            zplSent = true;
+            printed = true;
+          } else if (workingItem.escPosBase64) {
             printed = await PrintRouterService.routeAndPrintEscPos({
               config,
               role: workingItem.role,
@@ -163,7 +185,7 @@ export const offlinePrintQueueService = {
             });
           }
 
-          if (!printed && workingItem.html) {
+          if (!printed && !workingItem.zplBase64 && workingItem.html) {
             printed = await PrintRouterService.routeAndPrintHtml({
               config,
               role: workingItem.role,
@@ -181,14 +203,26 @@ export const offlinePrintQueueService = {
           }
 
           await db.deleteDocument(queueCollection as any, workingItem.id);
-          notifyProcessed(workingItem);
+          if (zplSent) {
+            try {
+              notifyProcessed(workingItem);
+            } catch (notificationError) {
+              // A completed USB send and queue removal must not become a new queued job.
+              console.warn('No se pudo notificar el envío de la etiqueta Zebra.', notificationError);
+            }
+          } else {
+            notifyProcessed(workingItem);
+          }
           processed += 1;
         } catch (error: any) {
+          const zplUncertain = error instanceof PrintOutputError && error.code === 'ZPL_USB_WRITE_UNCERTAIN';
           const failedItem: OfflinePrintQueueItem = {
             ...workingItem,
-            status: 'ERROR',
+            status: workingItem.zplBase64 && (zplSent || zplUncertain) ? 'UNCONFIRMED' : 'ERROR',
             updatedAt: new Date().toISOString(),
-            lastError: String(error?.message || error || 'Error de impresión')
+            lastError: zplSent
+              ? 'El trabajo se envió a la Zebra, pero el POS no pudo cerrar la cola. Comprueba la salida antes de reimprimir.'
+              : String(error?.message || error || 'Error de impresión')
           };
 
           await db.saveDocument(queueCollection as any, failedItem as any);

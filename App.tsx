@@ -2611,6 +2611,7 @@ const AppContent: React.FC = () => {
 
       let asyncRequestSequence = 0;
       const asyncMethods = new Set([
+        'printZpl',
         'printEscPos',
         'printEscpos',
         'printRaw',
@@ -2681,6 +2682,8 @@ const AppContent: React.FC = () => {
         ...(runtimeWindow.ClicPOSNativePrinter || {}),
         platform: 'android',
         validateDgiiRnc: (payload: unknown) => call('validateDgiiRnc', payload),
+        ...(typeof runtimeWindow.AndroidPrinter.printZpl === 'function'
+          ? { printZpl: (payload: unknown) => call('printZpl', payload) } : {}),
         printEscPos: (payload: unknown) => call('printEscPos', payload),
         printEscpos: (payload: unknown) => call('printEscpos', payload),
         printRaw: (payload: unknown) => call('printRaw', payload),

@@ -171,7 +171,11 @@ test('explicit server revocation is durable while a network failure preserves do
 });
 test('positive device-clock skew uses authenticated server offset for SQL permit selection, not local wall-clock expiry',async()=>{
  const f=await fixture(1,false),realNow=Date.now;try{
-  const local=realNow();Date.now=()=>local+8*86400000;
+  const local=Date.parse(f.lease.validUntil)-30000;
+  Date.now=()=>local+8*86400000;
+  await assert.rejects(f.store.saveOfflineLeasePage!(f.lease,f.permits,f.authority,new Date(local).toISOString()),/CLOCK_INVALID/);
+  assert.equal(f.sql.prepare('SELECT count(*) AS n FROM pos_offline_fiscal_leases_v1').get()!.n,0);
+  Date.now=()=>local+45000;
   await f.store.saveOfflineLeasePage!(f.lease,f.permits,f.authority,new Date(local).toISOString());
   const checkout=await f.client().reserveOfflineCheckout('cart','skewed');assert.equal(checkout.permit?.permitId,f.permits[0].permitId);
   assert.ok(Date.parse(checkout.offlineSaleDate!)<Date.parse(f.lease.validUntil));

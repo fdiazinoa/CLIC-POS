@@ -1,3 +1,4 @@
+import { fiscalNow } from './FiscalClock';
 import type { Transaction } from '../../types';
 import { createUuid } from '../../utils/uuid';
 import { assertReturnPreparation, assertReturnAdmission, buildReturnSource, returnContract, returnFiscalTime, returnJSON, sameReturn, returnNeed, type ReturnAttempt } from '../fiscal/FiscalReturnV1';
@@ -16,7 +17,7 @@ type SQL = {
 };
 
 function readReturnWithFiscalClock(sql: SQL, column: 'id' | 'transaction_id', value: string) {
-    return sql.query(`SELECT attempt.data, allocation.server_offset_ms AS fiscal_offset_ms
+    return sql.query(`SELECT attempt.data, allocation.authorization_id, allocation.server_offset_ms AS fiscal_offset_ms
       FROM pos_fiscal_return_attempts_v1 attempt
       LEFT JOIN pos_offline_fiscal_allocations_v2 allocation
         ON allocation.authorization_id = json_extract(attempt.data,'$.checkout.allocation.authorizationId') AND allocation.revoked = 0
@@ -161,7 +162,7 @@ export class NativeFiscalReturnStore {
             const a = attempt && JSON.parse(attempt.data) as ReturnAttempt;
             returnNeed(a?.phase === 'SEALED' && a.preparation && a.admission, 'FISCAL_RETURN_PREPARATION_REQUIRED');
             returnNeed(Number.isSafeInteger(attempt.fiscal_offset_ms), 'FISCAL_RETURN_AUTHORITY_REQUIRED');
-            const fiscalTime = returnFiscalTime(a!.preparation!, Date.now() + attempt.fiscal_offset_ms);
+            const fiscalTime = returnFiscalTime(a!.preparation!, await fiscalNow(this.connection(),'allocation:'+attempt.authorization_id,attempt.fiscal_offset_ms));
             assertReturnAdmission(a!.admission.capability, a!.scope, a!.preparation, fiscalTime);
             const row = (await this.connection().query('SELECT checkout_json FROM pos_fiscal_checkouts_v2 WHERE checkout_id=?', [a!.checkout!.checkoutId])).values?.[0];
             const checkout = row && JSON.parse(row.checkout_json);
@@ -208,7 +209,7 @@ export async function consumeNativeFiscalReturn(sql: SQL, input: FinancialCommit
     await assertReturnPreparation(a.preparation!, a);
     const deviceNow = Date.now(), fiscalOffset = rows[0].fiscal_offset_ms;
     returnNeed(Number.isSafeInteger(fiscalOffset), 'FISCAL_RETURN_AUTHORITY_REQUIRED');
-    assertReturnAdmission(a.admission.capability, a.scope, a.preparation, returnFiscalTime(a.preparation!, deviceNow + fiscalOffset));
+    assertReturnAdmission(a.admission.capability, a.scope, a.preparation, returnFiscalTime(a.preparation!, await fiscalNow(sql,'allocation:'+rows[0].authorization_id,fiscalOffset)));
     const admissionAge = deviceNow - Date.parse(a.admission.checkedAt);
     returnNeed(admissionAge >= 0 && admissionAge < 15000, 'FISCAL_RETURN_ADMISSION_EXPIRED');
     const local = Date.parse(a.localCommittedAt!), p = a.preparation!;

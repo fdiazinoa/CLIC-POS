@@ -1,3 +1,4 @@
+import { fiscalNow, signal as clockSignal } from './FiscalClock';
 import { measureSettingsReturnQa } from '../../settingsReturnQaTrace';
 import {verifyReturnStatus} from '../fiscal/FiscalReturnStatus';
 import {assertOfflineFiscalPaymentReceipts} from './OfflineFiscalPaymentAuthority';
@@ -131,7 +132,7 @@ export class NativeFiscalWorkflowV2Store implements FiscalWorkflowStore {
   await sql.run("INSERT INTO pos_offline_fiscal_abandoned_v1(checkout_id,transaction_id,permit_id,scope_key,operation_id,original_identity,created_at,reason)VALUES(?,?,?,?,?,?,?,'PREPARED_WITHOUT_EFFECTS')",[expected.checkoutId,expected.transactionId,expected.permit.permitId,expected.scopeKey,expected.operationId,row.checkout_json,new Date().toISOString()],false);
   await sql.run('DELETE FROM pos_fiscal_checkout_current_v2 WHERE scope_key=? AND checkout_id=?',[expected.scopeKey,expected.checkoutId],false);
  });}
- async saveAllocation(value:import('../fiscal/OfflineFiscalAllocation').OfflineFiscalAllocation,authority:import('../fiscal/OfflineFiscalLease').OfflineFiscalLocalAuthority,serverTime:string){await this.transaction(sql=>saveAllocation(sql,value,authority,serverTime));}
+ async saveAllocation(value:import('../fiscal/OfflineFiscalAllocation').OfflineFiscalAllocation,authority:import('../fiscal/OfflineFiscalLease').OfflineFiscalLocalAuthority,serverTime:string){await this.transaction(sql=>saveAllocation(sql,value,authority,serverTime));clockSignal('ok');}
  async offlineAllocation(authority:import('../fiscal/OfflineFiscalLease').OfflineFiscalLocalAuthority,id?:string,recovery=false){return this.transaction(sql=>readAllocation(sql,authority,id,recovery));}
  async reserveAllocationCheckout(authority:import('../fiscal/OfflineFiscalLease').OfflineFiscalLocalAuthority,cartIdentity:string,operationId:string,context?:import('../fiscal/OfflineFiscalLease').TableFiscalSaleContext){return this.transaction(sql=>prepareAllocationCheckout(sql,authority,cartIdentity,operationId,context));}
  async allocationAvailability(authority:import('../fiscal/OfflineFiscalLease').OfflineFiscalLocalAuthority,type?:string){
@@ -140,7 +141,7 @@ export class NativeFiscalWorkflowV2Store implements FiscalWorkflowStore {
  async allocationCommitPreconditions(checkout:FiscalWorkflowCheckoutV2){return this.transaction(sql=>allocationCommitPreconditions(sql,checkout));}
  /** Draft read: validates the grant without touching the clock (diagnostics/readiness/COBRAR use it). */
  async allocationDraft(checkout:FiscalWorkflowCheckoutV2){return this.transaction(async sql=>{const proof=await assertAllocationCheckout(sql,checkout,checkout.phase==='EFFECT_POSSIBLE',false);return {ncf:checkout.allocation!.ncf,fiscalIssuance:checkout.allocationIssuance!,fiscalEnvironment:proof.authority.environment,fiscalTimeMs:proof.now};});}
- async saveOfflineLeasePage(lease:import('../fiscal/OfflineFiscalLease').OfflineFiscalLease,permits:FiscalWorkflowPermitV2[],authority:import('../fiscal/OfflineFiscalLease').OfflineFiscalLocalAuthority,serverTime:string):Promise<void>{await this.transaction(sql=>saveOfflineLeasePage(sql,lease,permits,authority,serverTime));}
+ async saveOfflineLeasePage(lease:import('../fiscal/OfflineFiscalLease').OfflineFiscalLease,permits:FiscalWorkflowPermitV2[],authority:import('../fiscal/OfflineFiscalLease').OfflineFiscalLocalAuthority,serverTime:string):Promise<void>{await this.transaction(sql=>saveOfflineLeasePage(sql,lease,permits,authority,serverTime));clockSignal('ok');}
  /** Pure read: never advances the lease clock. Checkout/commit paths advance it explicitly. */
  async offlineLease(authority:import('../fiscal/OfflineFiscalLease').OfflineFiscalLocalAuthority,allowExpired=false,leaseId?:string){return this.lock(()=>readOfflineLease(this.connection(),authority,leaseId,allowExpired));}
  /** True when a stored checkout hash matches the current identity hash, or when the local reserve was
@@ -166,7 +167,7 @@ export class NativeFiscalWorkflowV2Store implements FiscalWorkflowStore {
   if(!identity.length)return rows.length?'AUTHORITY_CHANGED':'MISSING_AUTHORIZATION';
   const current=identity.find(entry=>!entry.row.revoked);
   if(!current)return 'AUTHORITY_REVOKED';
-  return Date.now()+current.row.server_offset_ms>=Date.parse(current.lease.validUntil)?'EXPIRED_V1':'MISSING_AUTHORIZATION';
+  return (await fiscalNow(this.connection(),'lease:'+current.lease.leaseId,current.row.server_offset_ms))>=Date.parse(current.lease.validUntil)?'EXPIRED_V1':'MISSING_AUTHORIZATION';
  });}
  async offlineLeasePermitCount(leaseId:string,availableOnly=false){return this.lock(async()=>Number((await this.connection().query("SELECT count(*) n FROM pos_fiscal_permits_v2 WHERE json_extract(permit_json,'$.leaseId')=? AND (?=0 OR state='AVAILABLE')",[leaseId,availableOnly?1:0])).values?.[0]?.n||0));}
  async revokeAllocations(scopeKey:string){await this.transaction(async sql=>{await sql.run("UPDATE pos_offline_fiscal_allocations_v2 SET revoked=1 WHERE scope_key=? OR ?='*'",[scopeKey,scopeKey],false);});}
