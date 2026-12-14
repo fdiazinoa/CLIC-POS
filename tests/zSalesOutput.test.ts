@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { BusinessConfig, RoleDefinition, Transaction, User, ZReport } from '../types';
 import { Z_SALES_REPORTS } from '../utils/zSalesReports';
-import { allowedZSales, withoutZSales, zSalesOutput, zSalesRole } from '../utils/zSalesOutput';
+import { allowedZSales, canRepeatZ, withoutZSales, zSalesOutput, zSalesRole } from '../utils/zSalesOutput';
 import { generateZReportReceipt } from '../services/printer/templates/ZReportReceipt';
 import { buildEscPosZReportPayload } from '../services/printer/EscPosFormatter';
 import { buildZReportEmailContractReport } from '../services/email/zReportEmailService';
@@ -73,4 +73,36 @@ test('both receipt formats use current projection, legacy options cannot bypass 
   assert.match(html, /Cuidado &lt;Piel&gt;/);
   assert.match(esc, /Cuidado/);
   for (const output of [html, esc]) assert.doesNotMatch(output, /LEGACY|Jabon|Vendedor/);
+});
+
+
+test('a refreshed user assignment governs every projection and reprint, even with a stale login', () => {
+  const login = { id: 'u1', role: role.id, isActive: true } as User;
+  const full: RoleDefinition = { ...role, permissions: [...role.permissions, 'POS_REPEAT_Z_REPORT'] };
+  assert.equal(canRepeatZ({ ...role, permissions: ['POS_CLOSE_Z'] }), false);
+  assert.equal(canRepeatZ(zSalesRole(login, [full], [login])), true);
+  assert.equal(canRepeatZ(zSalesRole(login, [role], [login])), false);
+  for (const users of [[], [{ ...login, isActive: false }], [{ ...login, roleId: 'reassigned' }], [login, login]]) {
+    const liveRole = zSalesRole(login, [full, { ...full, id: 'reassigned' }], users);
+    assert.equal(canRepeatZ(liveRole), false);
+    const refreshed = { ...viewer, role: liveRole };
+    assert.deepEqual(zSalesOutput(refreshed, 'preview', [ticket]), []);
+    assert.deepEqual(zSalesOutput(refreshed, 'view', [ticket], report), []);
+    assert.deepEqual(zSalesOutput(refreshed, 'print', [ticket]), []);
+    assert.deepEqual(zSalesOutput(refreshed, 'print', [ticket], report), []);
+  }
+});
+
+test('unresolved and other active terminals cannot borrow T1 policy even if T1 is first', () => {
+  const multi = { ...config, terminals: [...config.terminals, {
+    id: 'T2', config: { erpTerminalId: 'ERP2', workflow: { session: {} } },
+  }] } as BusinessConfig;
+  for (const terminalId of [undefined, 'T2', 'ERP2']) {
+    const scoped = { ...viewer, config: multi, terminalId };
+    assert.deepEqual(zSalesOutput(scoped, 'preview', [ticket]), []);
+    assert.deepEqual(zSalesOutput(scoped, 'view', [ticket], report), []);
+    assert.deepEqual(zSalesOutput(scoped, 'print', [ticket]), []);
+    assert.deepEqual(zSalesOutput(scoped, 'print', [ticket], report), []);
+  }
+  assert.ok(zSalesOutput(viewer, 'print', [{ ...ticket, terminalId: undefined }], report).every(s => s.rows === null));
 });
