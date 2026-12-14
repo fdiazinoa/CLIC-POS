@@ -196,6 +196,9 @@ test('a rejected sale and payment restore once without replay and require ERP co
         const {db} = f.open();
         f.enabled(false);
         const data = response();
+        // After a reset the original V3 inventory generation no longer exists locally.
+        const stamp = JSON.stringify(['old-binding','old-sync',1,2,3]);
+        Object.assign(data.transactions[0], {v3InventoryBaseline:stamp,v3Binding:'old-binding',v3CommitFingerprint:'original'});
         data.pendingApplication = [{group:'transactions',id:data.transactions[0].id,status:'FAILED'}];
         const source = {scope,fetch:async()=>data};
         const restored = await restoreOpenDay(db,source);
@@ -203,6 +206,9 @@ test('a rejected sale and payment restore once without replay and require ERP co
         const row = restored.transactions[0];
         assert.ok(isRecoveredOperation(row));
         assert.equal(row.syncStatus,'BLOCKED_FUNCTIONAL');
+        const stored = await db.getDocument<any>('transactions',row.id);
+        assert.equal(stored?.v3InventoryBaseline,stamp);
+        assert.deepEqual(await db.getCollection('inventoryLedger'),[]);
         assert.equal((row as any)._forceSyncReplay,false);
         assert.equal(row.date,data.transactions[0].date);
         assert.deepEqual(row.payments,data.transactions[0].payments);
