@@ -9,7 +9,8 @@ import { validateV3PinnedLineSource } from '../services/sync/LargeMasterSyncV3Li
 import { buildLargeMasterSyncV3CheckoutFiscalInput } from '../services/sync/LargeMasterSyncV3CheckoutAuthority';
 import { calculateLineFiscalValuesForTransaction } from '../utils/fiscalBreakdown';
 import { resolveProductImageSrc } from '../utils/entityImage';
-import type { CartItem, BusinessConfig } from '../types';
+import { buildV3InventoryLedger } from '../services/sync/LargeMasterSyncV3FinancialCommit';
+import type { CartItem, BusinessConfig, Transaction } from '../types';
 import type { LargeMasterSyncV3Runtime } from '../services/sync/LargeMasterSyncV3Runtime';
 
 const article = {
@@ -22,11 +23,12 @@ const fixture = (options: {
   tariffId?: string;
   priceTariffId?: string;
   inventoryVersion?: number;
+  syncVersion?: number;
   advanceInventoryAfterBalance?: boolean;
   article?: Record<string, unknown>;
   variants?: Record<string, unknown>[];
 } = {}) => {
-  const version = { syncId: 'S1', syncVersion: 10, contractVersion: 2 };
+  const version = { syncId: options.syncVersion ? 'S2' : 'S1', syncVersion: options.syncVersion ?? 10, contractVersion: 2 };
   const calls: string[] = [];
   let balanceRead = false;
   const runtime = {
@@ -93,6 +95,36 @@ test('adapts a pinned V3 article, tariff, tax, variant and separate warehouse ba
   const barcode = await catalog.findBarcode('7460001');
   assert.equal(barcode?.variant?.id, 'V1');
   assert.equal(barcode?.item.authority.syncId, 'S1');
+});
+
+test('a direct V3 sale retains the cost of its catalog when a newer cost arrives', async () => {
+  const { ready } = fixture({ article: { ...article, cost: 15 } });
+  const catalog = await LargeMasterSyncV3OperationalCatalog.open(ready, 'T1', 'W');
+  const [item] = await catalog.search('Agua');
+  assert.equal(item.product.cost, 15);
+  assert.equal(item.product.price, 125.5);
+  assert.equal((await catalog.findBarcode('7460001'))?.item.product.cost, 15);
+  const line = { ...item.product, cartId: 'line-1', quantity: 2,
+    v3SaleAuthority: { ...item.authority, binding: 'bound', warehouseId: 'W' } } as CartItem;
+
+  const next = fixture({ article: { ...article, cost: 20 }, syncVersion: 11 });
+  const newer = await LargeMasterSyncV3OperationalCatalog.open(next.ready, 'T1', 'W');
+  assert.equal((await newer.search('Agua'))[0].product.cost, 20);
+  const transaction = { id: 'sale', date: '2026-12-14', items: [line], terminalId: 'T' } as Transaction;
+  const entries = await buildV3InventoryLedger(transaction, 'W', 'bound');
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].qtyOut, 2);
+  assert.equal(entries[0].unitCost, 15);
+});
+
+test('V3 accepts a zero cost and omits missing or invalid costs', async () => {
+  for (const fields of [{ cost: 0 }, {}, { cost: null }, { cost: '15' }, { cost: NaN }, { cost: Infinity }, { cost: -1 }]) {
+    const { ready } = fixture({ article: { ...article, ...fields } });
+    const catalog = await LargeMasterSyncV3OperationalCatalog.open(ready, 'T1', 'W');
+    const [item] = await catalog.search('Agua');
+    if (fields.cost === 0) assert.equal(item.product.cost, 0);
+    else assert.equal(Object.hasOwn(item.product, 'cost'), false);
+  }
 });
 
 test('fails closed on stale inventory and a missing effective-tariff price', async () => {
