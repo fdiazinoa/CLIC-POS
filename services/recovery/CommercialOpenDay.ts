@@ -1,6 +1,7 @@
 import type { DatabaseAdapter, DurableDocumentMutation } from '../db/DatabaseAdapter';
 import type { CashMovement, Collection, Transaction } from '../../types';
 import { isCashCollectionDocument } from '../../utils/zReportCollections';
+import { recoveryCanonicalJson } from './RecoveryJson';
 import { RECOVERY_STATE } from './OriginalCapture';
 
 const groups = ['transactions', 'cashMovements', 'collections'] as const;
@@ -26,6 +27,14 @@ export function openDayMemberForTerminal(scope: Scope | null, terminalId: string
 function validateRow(group: Group, row: any) {
     if (!text(row?.id) || row.zReportId || row.z_report_id || row._posRecovery ||
         !Number.isFinite(Date.parse(group === 'cashMovements' ? row.timestamp : row.date))) return false;
+    if (row._posDateResolution !== undefined) {
+        const correction = row._posDateResolution;
+        if (group !== 'transactions' || !text(correction?.resolutionId) ||
+            !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(correction.resolutionId) ||
+            !text(correction.originalDate) || !Number.isFinite(Date.parse(correction.originalDate)) ||
+            !text(correction.correctedDate) || correction.correctedDate !== row.date ||
+            Date.parse(correction.correctedDate) >= Date.parse(correction.originalDate)) return false;
+    }
     if (group === 'transactions') {
         return Number.isFinite(row.total) && Array.isArray(row.items) && Array.isArray(row.payments)
             && row.payments.every((p: any) => Number.isFinite(p?.amount) && text(p.method));
@@ -89,6 +98,7 @@ function decode(data: any, scope: Scope): RestoredDay {
             ids.add(row.id);
             const key = JSON.stringify([group,row.id]);
             const erpStatus = pending.get(key);
+            if (erpStatus && row._posDateResolution) throw Error('OPEN_DAY_INCOMPLETE');
             pending.delete(key);
             // The authenticated inbox owns the canonical terminal. Its old local alias can change on relink.
             day[group].push({
@@ -167,18 +177,76 @@ async function restore(db: DatabaseAdapter, source: Source): Promise<RestoredDay
     return day;
 }
 
-// Read-only. A failed sale or its payment must not disappear behind an applied Z.
-export async function checkRecoveredClose(day: RestoredDay, source: Source) {
-    const affected = groups.flatMap(group => day[group].filter(row => needsErpCheck(row,group === 'transactions')).map(row => ({group,row})));
-    if (!affected.length) return;
+// A remote document cannot authorize a rewrite. Only the batch built after validation
+// below may update a retained V3 row, under a compare-and-swap in the native writer.
+const approvals = new WeakMap<DurableDocumentMutation[], () => void>();
+export function openDayApprovalGuard(writes: DurableDocumentMutation[]) {
+    return approvals.get(writes);
+}
+
+function unchangedFacts(row: any) {
+    const copy = {...row};
+    for (const key of ['date','_posRecovery','_posDateResolution','syncStatus','_forceSyncReplay']) delete copy[key];
+    return recoveryCanonicalJson(copy);
+}
+
+export function pendingDay(day: RestoredDay) {
+    return groups.flatMap(group => day[group]
+        .filter(row => !row.zReportId && needsErpCheck(row, group === 'transactions'))
+        .map(row => ({group, row})));
+}
+
+export async function checkRecoveredClose(db: DatabaseAdapter, day: RestoredDay, source: Source): Promise<RestoredDay> {
+    const affected = pendingDay(day);
+    const updated: RestoredDay = {transactions:[],cashMovements:[],collections:[]};
+    if (!affected.length) return updated;
     const scope = source.scope();
+    const guard = () => {
+        if (source.scope().key !== scope.key) throw Error('OPEN_DAY_SCOPE');
+    };
     const data = await source.fetch();
-    if (source.scope().key !== scope.key || !Array.isArray(data?.pendingApplication)) throw Error('OPEN_DAY_INCOMPLETE');
+    guard();
+    if (!Array.isArray(data?.pendingApplication)) throw Error('OPEN_DAY_INCOMPLETE');
     const current = decode(data,scope);
+    const writes: DurableDocumentMutation[] = [];
     for (const {group,row} of affected) {
-        const live = current[group].find(item => item.id === row.id);
+        const live: any = current[group].find(item => item.id === row.id);
         if (!live || !belongsToOpenDay(row,scope.key) || (row as any)._posRecovery.snapshotId !== data.baselineId)
             throw Error('OPEN_DAY_INCOMPLETE');
-        if ((live as any)._posRecovery.erpStatus) throw Error('OPEN_DAY_PENDING_APPLICATION');
+        if (live._posRecovery.erpStatus) continue;
+        const stored = await db.getDocument<any>(group,row.id);
+        if (!stored || stored.zReportId || stored.z_report_id || !belongsToOpenDay(stored,scope.key) ||
+            stored._posRecovery.snapshotId !== data.baselineId || unchangedFacts(stored) !== unchangedFacts(live))
+            throw Error('OPEN_DAY_LOCAL_CONFLICT');
+        const correction = live._posDateResolution;
+        if (!needsErpCheck(stored, group === 'transactions')) {
+            // A simultaneous manual/automatic check may have committed first.
+            if (stored.syncStatus !== 'COMPLETED' || stored.date !== live.date ||
+                recoveryCanonicalJson(stored._posDateResolution ?? null) !== recoveryCanonicalJson(correction ?? null))
+                throw Error('OPEN_DAY_LOCAL_CONFLICT');
+            updated[group].push(stored);
+            continue;
+        }
+        if (stored._posDateResolution || stored.date !== (correction ? correction.originalDate : live.date))
+            throw Error('OPEN_DAY_INCOMPLETE');
+        const document = {...stored, syncStatus:'COMPLETED', _forceSyncReplay:false,
+            _posRecovery:{...stored._posRecovery},
+            ...(correction ? {date: correction.correctedDate, _posDateResolution:correction} : {})};
+        delete document._posRecovery.erpStatus;
+        writes.push({collectionName:group, expectedDocument:JSON.stringify(stored), document});
+        updated[group].push(document);
     }
+    guard();
+    if (writes.length) {
+        if (!db.saveDocumentsAtomically) throw Error('OPEN_DAY_STORAGE');
+        approvals.set(writes,guard);
+        try {
+            await db.saveDocumentsAtomically(writes);
+        } finally {
+            approvals.delete(writes);
+        }
+        guard();
+    }
+    if (!groups.some(group => updated[group].length)) throw Error('OPEN_DAY_PENDING_APPLICATION');
+    return updated;
 }

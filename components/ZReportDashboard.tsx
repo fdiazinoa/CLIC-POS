@@ -9,8 +9,7 @@ import { Transaction, BusinessConfig, CashMovement, User, RoleDefinition, Collec
 import { sendZReportEmail } from '../utils/email';
 import { db } from '../utils/db';
 import ZReportHistory from './ZReportHistory';
-import { checkRecoveredClose, openDayErrorMessage, needsErpCheck, openDayMemberForTerminal } from '../services/recovery/CommercialOpenDay';
-import { apiSyncAdapter } from '../services/sync/ApiSyncAdapter';
+import { openDayErrorMessage, needsErpCheck, openDayMemberForTerminal } from '../services/recovery/CommercialOpenDay';
 import { openDayEnabled, openDayScope } from '../services/recovery/OpenDayFlag';
 import { resolveSyncTarget } from '../services/sync/SyncProfile';
 import { collectionCashByCurrency, expectedDrawerCash, selectZCollections } from '../utils/zReportCollections';
@@ -32,6 +31,7 @@ interface ZReportDashboardProps {
    currentUser: User | null;
    roles: RoleDefinition[];
    onClose: () => void;
+   onReconcileDay: () => Promise<void>;
    onConfirmClose: (cashCounted: number, notes: string, reportData?: any) => Promise<void> | void;
    terminalId?: string;
    collections: Collection[];
@@ -100,7 +100,7 @@ type AndroidZKeypadTarget =
    | { kind: 'DENOMINATION'; currencyCode: string; denominationKey: string; title: string }
    | { kind: 'PAYMENT_METHOD'; methodKey: string; title: string };
 
-const ZReportDashboard: React.FC<ZReportDashboardProps> = ({ transactions, cashMovements, config, userName, currentUser, roles, onClose, onConfirmClose, terminalId, collections }) => {
+const ZReportDashboard: React.FC<ZReportDashboardProps> = ({ transactions, cashMovements, config, userName, currentUser, roles, onClose, onConfirmClose, onReconcileDay, terminalId, collections }) => {
    const isAndroid = Capacitor.getPlatform() === 'android';
    const [cashCountedByCurrency, setCashCountedByCurrency] = useState<Record<string, string>>({});
    const [denominationCounts, setDenominationCounts] = useState<Record<string, Record<string, string>>>({});
@@ -256,17 +256,17 @@ const ZReportDashboard: React.FC<ZReportDashboardProps> = ({ transactions, cashM
    const [review, setReview] = useState({key:'',error:''});
    const reviewKey = awaitingERP.length ? JSON.stringify([openDayScope().key,checkNumber,awaitingERP.map(row => row.id)]) : '';
    const checking = !!reviewKey && review.key !== reviewKey;
-   const hold = checking || (!!reviewKey && !!review.error);
+   // Only the durable update reflected in the parent can release this close.
+   const hold = !!reviewKey;
    useEffect(() => {
       if (!reviewKey) return;
       let active = true;
-      const day = {transactions:filteredTransactions,cashMovements:filteredCashMovements,collections:filteredCollections};
-      checkRecoveredClose(day,{scope:openDayScope,fetch:()=>apiSyncAdapter.fetchOpenDay()})
-         .then(() => { if (active) setReview({key:reviewKey,error:''}); })
+      onReconcileDay()
+         .then(() => { if (active) setReview({key:reviewKey,error:'La jornada todavía contiene operaciones sin confirmar. Vuelve a comprobar.'}); })
          .catch(error => {
             if (!active) return;
             setReview({key:reviewKey,error:error?.message === 'OPEN_DAY_PENDING_APPLICATION'
-               ? 'El ERP todavía no ha aplicado la operación o su pago. Puedes continuar vendiendo. No repitas el cobro.'
+               ? 'Solicita a un supervisor o administrador revisar el ticket en Auditoría POS del ERP. La caja comprobará la resolución automáticamente. No repitas el cobro.'
                : openDayErrorMessage(error)});
          });
       return () => { active = false; };

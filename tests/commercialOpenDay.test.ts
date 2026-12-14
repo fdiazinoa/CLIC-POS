@@ -145,11 +145,11 @@ test('ERP migration and actual service → SQLite → mixed Z → zero pending d
         assert.equal(recovered.transactions.length,2);
         assert.equal(recovered.cashMovements.length,2);
         assert.equal(recovered.collections.length,1);
-        await assert.rejects(checkRecoveredClose(recovered,{scope,fetch}),/PENDING_APPLICATION/);
+        await assert.rejects(checkRecoveredClose(db,recovered,{scope,fetch}),/PENDING_APPLICATION/);
         await pg.exec("update erp_sync_inbox set status='APPLIED' where event_type='SALE_POSTED'");
-        await assert.rejects(checkRecoveredClose(recovered,{scope,fetch}),/PENDING_APPLICATION/);
+        await assert.rejects(checkRecoveredClose(db,recovered,{scope,fetch}),/PENDING_APPLICATION/);
         await pg.exec("update erp_sync_inbox set status='APPLIED' where event_type='PAYMENT_POSTED'");
-        await checkRecoveredClose(recovered,{scope,fetch});
+        await checkRecoveredClose(db,recovered,{scope,fetch});
         const ids = (rows: {id: string}[]) => rows.map(row => row.id);
         await insert('SALE_POSTED', { transaction: next }, next.date);
         await insert('CASH_CLOSE_POSTED', { report: { ...report(recovered), id: 'Z2', closedAt: '2026-09-08T00:00:00Z',
@@ -193,7 +193,7 @@ test('a concurrent write leaves the attempt blocked through restart and retry', 
 test('a rejected sale and payment restore once without replay and require ERP confirmation before Z',async()=>{
     const f = fixture();
     try {
-        const {db} = f.open();
+        let {db} = f.open();
         f.enabled(false);
         const data = response();
         // After a reset the original V3 inventory generation no longer exists locally.
@@ -212,15 +212,16 @@ test('a rejected sale and payment restore once without replay and require ERP co
         assert.equal((row as any)._forceSyncReplay,false);
         assert.equal(row.date,data.transactions[0].date);
         assert.deepEqual(row.payments,data.transactions[0].payments);
-        assert.equal(await restoreOpenDay(f.restart().db,source),null);
-        await assert.rejects(checkRecoveredClose(restored,source),/PENDING_APPLICATION/);
-        await assert.rejects(checkRecoveredClose(restored,{scope,fetch:async()=>({...response(),pendingApplication:undefined})}),/INCOMPLETE/);
+        db = f.restart().db;
+        assert.equal(await restoreOpenDay(db,source),null);
+        await assert.rejects(checkRecoveredClose(db,restored,source),/PENDING_APPLICATION/);
+        await assert.rejects(checkRecoveredClose(db,restored,{scope,fetch:async()=>({...response(),pendingApplication:undefined})}),/INCOMPLETE/);
         const missing = response();
         missing.transactions.shift();
         missing.count--;
-        await assert.rejects(checkRecoveredClose(restored,{scope,fetch:async()=>({...missing,pendingApplication:[]})}),/INCOMPLETE/);
+        await assert.rejects(checkRecoveredClose(db,restored,{scope,fetch:async()=>({...missing,pendingApplication:[]})}),/INCOMPLETE/);
         data.pendingApplication=[];
-        await checkRecoveredClose(restored,source);
+        await checkRecoveredClose(db,restored,source);
     } finally { f.close(); }
 });
 
@@ -250,9 +251,9 @@ test('a recovered sale in processing cannot hide a later rejected payment under 
         const restored=await restoreOpenDay(db,source);
         assert.ok(restored);
         data.pendingApplication[0].status='DEAD_LETTER';
-        await assert.rejects(checkRecoveredClose(restored,source),/PENDING_APPLICATION/);
+        await assert.rejects(checkRecoveredClose(db,restored,source),/PENDING_APPLICATION/);
         data.pendingApplication=[];
-        await checkRecoveredClose(restored,source);
+        await checkRecoveredClose(db,restored,source);
     } finally { f.close(); }
 });
 
@@ -274,4 +275,193 @@ test('Z matches recovered rows by ERP UUID when the POS kept a different local c
         assert.deepEqual(selectPendingSessionTransactions(rows,[terminalId],new Set(),member),[tx]);
         assert.deepEqual(selectPendingSessionTransactions(rows,[terminalId],new Set([tx.id]),member),[]);
     } finally { f.close(); }
+});
+
+function rejectedSale() {
+    const data = response();
+    const tx = data.transactions[0];
+    Object.assign(tx, {v3InventoryBaseline:'["prior",1,2,3,4]',v3CommitFingerprint:'retained'});
+    data.pendingApplication = [{group:'transactions',id:tx.id,status:'FAILED'}];
+    const apply = () => {
+        const correctedDate = new Date(Date.parse(tx.date) - 86400000).toISOString();
+        tx._posDateResolution = {originalDate:tx.date,correctedDate,resolutionId:uuid(18)};
+        tx.date = correctedDate;
+        data.pendingApplication = [];
+    };
+    return {data,tx,apply,source:{scope,fetch:async()=>data}};
+}
+
+test('approved date reconciles once with retained V3 facts, survives reboot and never enters the outbox',async()=>{
+    const f=fixture();
+    try {
+        const {db}=f.open();
+        const {source,tx,apply}=rejectedSale();
+        const day=await restoreOpenDay(db,source);
+        assert.ok(day);
+        const row=day.transactions[0];
+        apply();
+        const first=await checkRecoveredClose(db,day,source);
+        const second=await checkRecoveredClose(db,day,source);
+        assert.deepEqual(first,second);
+        const restarted=f.restart().db;
+        const saved=await restarted.getDocument<any>('transactions',row.id);
+        assert.equal(saved.date,tx.date);
+        assert.equal(saved._posDateResolution.originalDate,row.date);
+        assert.equal(saved.syncStatus,'COMPLETED');
+        assert.equal(saved._posRecovery.erpStatus,undefined);
+        assert.equal(saved._forceSyncReplay,false);
+        assert.equal(saved.v3CommitFingerprint,'retained');
+        assert.ok(isRecoveredOperation(saved));
+        assert.deepEqual(saved.payments,row.payments);
+        assert.deepEqual(await restarted.getCollection('inventoryLedger'),[]);
+        await checkRecoveredClose(restarted,first,{scope,fetch:async()=>assert.fail('unexpected fetch')});
+    } finally { f.close(); }
+});
+
+test('missing approval, altered amount, wrong source, pending payment and wrong scope retain the original',async()=>{
+    const f=fixture();
+    try {
+        const {db}=f.open();
+        const {source,tx,apply,data}=rejectedSale();
+        const day=await restoreOpenDay(db,source);
+        assert.ok(day);
+        apply();
+        for (const change of [
+            (r:any)=>delete r._posDateResolution,
+            (r:any)=>r.total++,
+            (r:any)=>r._posDateResolution.originalDate=r.date,
+            (r:any)=>r._posDateResolution.resolutionId='',
+            (r:any)=>r._posDateResolution.correctedDate='invalid',
+        ]) {
+            const edited=structuredClone(data);
+            change(edited.transactions[0]);
+            await assert.rejects(checkRecoveredClose(db,day,{scope,fetch:async()=>edited}));
+        }
+        await assert.rejects(checkRecoveredClose(db,day,{scope,fetch:async()=>({...data,
+            pendingApplication:[{group:'transactions',id:tx.id,status:'PROCESSING'}]})}),/INCOMPLETE/);
+        let key=scope().key;
+        await assert.rejects(checkRecoveredClose(db,day,{scope:()=>({...scope(),key}),fetch:async()=>{
+            key='another';
+            return data;
+        }}),/SCOPE/);
+        assert.deepEqual(await db.getDocument('transactions',tx.id),day.transactions[0]);
+    } finally { f.close(); }
+});
+
+test('concurrent local edits or storage failures never release a recovered Z',async()=>{
+    const f=fixture();
+    try {
+        const {db}=f.open();
+        const {source,tx,apply}=rejectedSale();
+        delete tx.v3InventoryBaseline;
+        const day=await restoreOpenDay(db,source);
+        assert.ok(day);
+        apply();
+        f.fail(true);
+        await assert.rejects(checkRecoveredClose(db,day,source),/disk failed/);
+        f.fail(false);
+        assert.deepEqual(await db.getDocument('transactions',tx.id),day.transactions[0]);
+        const racing = new Proxy(db,{get(target,key){
+            if (key==='saveDocumentsAtomically') return async (...args:Parameters<NonNullable<typeof db.saveDocumentsAtomically>>)=>{
+                await db.saveDocument('transactions',{...day.transactions[0],zReportId:'already-closed'});
+                return db.saveDocumentsAtomically!(...args);
+            };
+            return Reflect.get(target,key);
+        }});
+        await assert.rejects(checkRecoveredClose(racing,day,source),/CONFLICT/);
+        assert.equal((await db.getDocument<any>('transactions',tx.id)).zReportId,'already-closed');
+    } finally { f.close(); }
+});
+
+test('reconnect and ordinary sync recheck a pending document without an extra timer or replay',async()=>{
+    const {attachOpenDayReview}=await import('../services/recovery/OpenDayReview');
+    const f=fixture();
+    try {
+        const {db}=f.open();
+        const {source,tx,apply}=rejectedSale();
+        const day=await restoreOpenDay(db,source);
+        assert.ok(day);
+        let canRun=false;
+        let count=0;
+        const connection=new EventTarget();
+        const listeners=new Set<(state:{lastSyncTime:string|null})=>void>();
+        const tick=(lastSyncTime:string)=>listeners.forEach(fn=>fn({lastSyncTime}));
+        const sync={
+            getState:()=>({lastSyncTime:'before'}),
+            subscribe(fn:(state:{lastSyncTime:string|null})=>void){
+                listeners.add(fn);
+                return ()=>{ listeners.delete(fn); };
+            },
+        };
+        let done:Promise<unknown>=Promise.resolve();
+        const stop=attachOpenDayReview(sync,connection,()=>canRun,async()=>{
+            count++;
+            done=checkRecoveredClose(db,day,source);
+            await done;
+        });
+        tick('offline');
+        canRun=true;
+        tick('offline');
+        assert.equal(count,0);
+        connection.dispatchEvent(new Event('online'));
+        await assert.rejects(done,/PENDING_APPLICATION/);
+        apply();
+        tick('next');
+        tick('next');
+        await done;
+        assert.equal((await db.getDocument<any>('transactions',tx.id)).date,tx.date);
+        stop();
+        connection.dispatchEvent(new Event('online'));
+        tick('more');
+        assert.equal(count,2);
+    } finally { f.close(); }
+});
+
+test('ERP open-day projection keeps original until payment applies, then client commits the approved date', {skip:!erp}, async()=>{
+    const {readOpenDay}=await import(join(erp!, 'server/services/posOpenDay.js'));
+    const f=fixture();
+    const oldFlag=process.env.POS_DATE_RESOLUTION_READ_ENABLED;
+    const oldOpen=process.env.POS_OPEN_DAY_ENABLED;
+    try {
+        process.env.POS_DATE_RESOLUTION_READ_ENABLED='true';
+        process.env.POS_OPEN_DAY_ENABLED='true';
+        const {db}=f.open();
+        const {data,tx}=rejectedSale();
+        tx.id=uuid(9);
+        const originalDate=tx.date;
+        const correctedDate=new Date(Date.parse(tx.date)-86400000).toISOString();
+        data.transactions=[tx];
+        data.cashMovements=[];
+        data.collections=[];
+        data.count=1;
+        data.pendingApplication[0].id=tx.id;
+        const event={transaction_id:tx.id,original_date:originalDate,corrected_date:correctedDate,id:uuid(18)};
+        let records:typeof event[]=[];
+        const mock={
+            rpc:async()=>({data}),
+            from(table:string){assert.equal(table,'erp_pos_date_resolutions');return this;},
+            select(){return this;},
+            eq(){return this;},
+            in:async()=>({data:records}),
+        };
+        const source={scope,fetch:()=>readOpenDay(mock,{p_tenant_id:tenantId,p_company_id:companyId,
+            p_store_id:storeId,p_terminal_id:terminalId},{includePending:true})};
+        const day=await restoreOpenDay(db,source);
+        assert.ok(day);
+        tx.date=correctedDate;
+        records=[event];
+        const pending=await source.fetch();
+        assert.equal(pending.transactions[0].date,originalDate);
+        await assert.rejects(checkRecoveredClose(db,day,source),/PENDING_APPLICATION/);
+        data.pendingApplication=[];
+        const updated=await checkRecoveredClose(db,day,source);
+        assert.equal(updated.transactions[0].date,correctedDate);
+        assert.equal((await f.restart().db.getDocument<any>('transactions',tx.id))._posDateResolution.resolutionId,event.id);
+    } finally {
+        if (oldFlag===undefined) delete process.env.POS_DATE_RESOLUTION_READ_ENABLED;
+        else process.env.POS_DATE_RESOLUTION_READ_ENABLED=oldFlag;
+        if (oldOpen===undefined) delete process.env.POS_OPEN_DAY_ENABLED;
+        else process.env.POS_OPEN_DAY_ENABLED=oldOpen;
+        f.close();
+    }
 });
