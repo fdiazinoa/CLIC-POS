@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { dbAdapter } from '../services/db';
 import { apiSyncAdapter } from '../services/sync/ApiSyncAdapter';
-import { restoreOpenDay, type RestoredDay } from '../services/recovery/CommercialOpenDay';
+import { openDayErrorMessage, restoreOpenDay, type RestoredDay } from '../services/recovery/CommercialOpenDay';
 import { openDayScope } from '../services/recovery/OpenDayFlag';
 
 export function OpenDayGate({ scopeKey, onReady }: {
@@ -22,9 +22,7 @@ export function OpenDayGate({ scopeKey, onReady }: {
             })
             .catch(reason => {
                 if (!active) return;
-                setError(reason?.message === 'OPEN_DAY_NO_BASELINE'
-                    ? 'Esta caja todavía no tiene un cierre Z de referencia confirmado. Solicita a soporte que revise la jornada anterior.'
-                    : 'No se pudo comprobar la jornada con el ERP. Revisa la conexión y la vinculación de esta caja antes de continuar.');
+                setError(openDayErrorMessage(reason));
             });
         return () => { active = false; };
     }, [scopeKey, attempt]);
