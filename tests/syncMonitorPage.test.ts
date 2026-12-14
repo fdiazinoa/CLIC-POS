@@ -1,3 +1,4 @@
+import { DURABLE_OUTBOX_SCHEMA_SQL } from '../services/sync/DurableOutboxSchema';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import Database from 'better-sqlite3';
@@ -5,6 +6,7 @@ import { SYNC_MONITOR_PAGE_SQL, syncMonitorPageParams, decodeSyncMonitorPage, ty
 
 function fixture() {
     const db = new Database(':memory:');
+    db.exec(DURABLE_OUTBOX_SCHEMA_SQL);
     db.exec('CREATE TABLE documents(collection_name TEXT, doc_id TEXT, data TEXT, PRIMARY KEY(collection_name,doc_id))');
     const insert = db.prepare('INSERT INTO documents VALUES(?,?,?)');
     const add = (collection: string, document: any) => insert.run(collection, document.id, JSON.stringify(document));
@@ -76,5 +78,33 @@ test('catalog edits are searchable by their descriptive label instead of their U
         add('catalogEdits', { id: 'catalog-uuid', label: 'CAMISA A', createdAt: '2026-01-01', syncStatus: 'PENDING' });
         assert.equal(page({ search: 'CAMISA A' }).total, 1);
         assert.equal(page({ search: 'catalog-uuid' }).total, 0);
+    } finally { db.close(); }
+});
+
+test('only a complete matching ERP pair reconciles a pending sale without writing back', () => {
+    const { db, add, page } = fixture();
+    try {
+        const transaction = { id:'s', displayId:'T1', terminalId:'A', syncStatus:'PENDING', total:10, ncf:'E1', payments:[{amount:10}] };
+        add('transactions', transaction);
+        const summary = { transaction_id:'s', payment_count:1 };
+        const ack = db.prepare(`INSERT INTO sync_outbox_v2(event_id,event_type,aggregate_type,aggregate_id,schema_version,payload_json,status,created_at,updated_at,erp_applied_at)
+            VALUES(?,?,'TRANSACTION','s',1,?,'APPLIED_ERP','now','now','now')`);
+        const pending = () => page({status:'PENDING'}).total;
+        ack.run('1','SALE_POSTED',JSON.stringify({summary,transaction}));
+        assert.equal(pending(),1);
+        ack.run('2','PAYMENT_POSTED',JSON.stringify({summary}));
+        assert.equal(pending(),0);
+        assert.equal(page().collections.transactions[0].syncStatus,'APPLIED_ERP');
+        assert.equal(page({status:'ERROR'}).total,0);
+        assert.deepEqual(JSON.parse(db.prepare('SELECT data FROM documents').pluck().get() as string), transaction);
+        for (const change of ["status='RETRY_WAIT'", "erp_applied_at=NULL", "payload_json='{'",
+            "payload_json=json_set(payload_json,'$.transaction.terminalId','B')",
+            "payload_json=json_set(payload_json,'$.summary.transaction_id','other')"]) {
+            db.exec(`BEGIN; UPDATE sync_outbox_v2 SET ${change} WHERE event_id='1'`);
+            assert.equal(pending(),1);
+            db.exec('ROLLBACK');
+        }
+        ack.run('3','PAYMENT_POSTED',JSON.stringify({summary}));
+        assert.equal(pending(),1);
     } finally { db.close(); }
 });

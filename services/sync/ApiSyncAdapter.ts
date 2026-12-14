@@ -2610,6 +2610,12 @@ export class ApiSyncAdapter {
         requestHeaders: Record<string, string>;
         tokenResolution: ReturnType<typeof resolveSyncDeviceToken>;
     }): Error {
+        // A register or auth response can arrive after a successful reauthorization.
+        // Compare the header actually sent, never a fresh diagnostic snapshot.
+        const sent = input.requestHeaders['X-Device-Token'] || input.requestHeaders['x-device-token'];
+        if (!sent || sent !== getSyncDeviceToken()) {
+            return new Error('POS_SESSION_CHANGED: Reintenta con la sesión actual de la terminal.');
+        }
         this.erpAuthToken = null;
         this.clearCanonicalErpSyncToken();
         markSyncDeviceTokenInvalid('DEVICE_TOKEN_INVALID');
