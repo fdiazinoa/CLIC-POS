@@ -95,7 +95,9 @@ export const reauthorizeTerminal = async (
           };
         }
       }
-    } catch { /* The guard is best effort; never block reauthorization on an unsupported adapter. */ }
+    } catch {
+      return { ok: false, message: 'No se pudo comprobar la cola de ventas fiscales. Reintenta antes de renovar la credencial.' };
+    }
     try {
       const payload = await registerErpSyncTerminal({
         deviceId,
