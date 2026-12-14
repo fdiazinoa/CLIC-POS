@@ -16,6 +16,7 @@ for (const bootComplete of [false, true]) {
     const terminal = { id: 't1', config: { currentDeviceId: 'd1' } };
     const incoming = { terminals: [terminal], currencySymbol: 'RD$' };
     const context = {
+      publishedSalesConfigs: { current: new WeakMap() }, salesConfigPublicationRevision: { current: 0 }, renderedConfig: { current: {} },
       config: { terminals: [terminal] }, isDataLoaded: bootComplete, deviceId: 'd1',
       currentUser: null, currentView: 'LOGIN', console: { log() {}, error() {} },
       async waitForBackgroundSyncWindow() { return false; },

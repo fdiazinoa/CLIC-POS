@@ -145,6 +145,7 @@ function refreshFixture(response: unknown = snapshot(), kind = 'ERP_ACTIVE', fet
   let target = { kind, baseUrl: 'https://original.example.test', terminalId };
   const storage = new Map<string, string>();
   const deps = {
+    ...loyaltyFixture,
     receivePosSecurityV2: async () => undefined,
     publishV3SalesConfig: (_terminal: string, _previous: unknown, _current: unknown, save: () => Promise<void>) => save(),
     freezeCount() {}, freezePhase() {}, protectsLocalCatalogFromCloud: () => false,
@@ -177,6 +178,7 @@ function refreshFixture(response: unknown = snapshot(), kind = 'ERP_ACTIVE', fet
   const Constructor = runInNewContext(ts.transpile(`class Subject { ${refreshMethod} }\nSubject;`, { target: ts.ScriptTarget.ES2022 }), deps);
   const instance = new Constructor(); Object.assign(instance, {
     terminalConfigRefreshQueue: Promise.resolve(), isDisabled: false,
+    erpLoyaltyScope: () => null,
     getActiveTerminalContext: () => ({ ...identity, localTerminalId: active, erpBaseUrl: 'https://auth.example.test' }),
     readStoredCatalogCursor: () => null, readStoredTerminalCursorMap: () => ({}),
     getPendingTerminalSnapshot: () => null, clearPendingTerminalSnapshot: () => assert.fail('unexpected pending clear'),
@@ -307,6 +309,7 @@ test('V2 LAN pullConfig keeps its generic metadata/config behavior', async () =>
   const local = config(); const calls: string[] = []; const versions = new Map();
   const Constructor = runInNewContext(ts.transpile(`class Subject { ${pullMethod} }\nSubject;`, { target: ts.ScriptTarget.ES2022 }), {
     permissionService: { isMasterTerminal: () => false, getTerminalId: () => terminalId },
+    ...loyaltyFixture,
     syncPolicy: { resolve: () => ({ kind: 'POS_MASTER' }) }, db: { get: async () => local },
     apiSyncAdapter: { getMetadata: async () => { calls.push('metadata'); return { version: 7 }; },
       pullConfig: async () => { calls.push('global'); return local; } },
@@ -314,6 +317,7 @@ test('V2 LAN pullConfig keeps its generic metadata/config behavior', async () =>
     localStorage: { setItem: () => undefined }, console: { log() {}, error() {} },
   });
   const instance = new Constructor(); instance.syncVersions = versions;
+  instance.getActiveTerminalContext = () => ({}); instance.erpLoyaltyScope = () => null;
   instance.isDebugSync = () => false; instance.sanitizeConfig = (value: unknown) => value;
   instance.refreshTerminalResolvedConfig = async () => null;
   await instance.pullConfig(true);
@@ -335,6 +339,7 @@ test('ERP restore config failure leaves version unchanged and emits ERROR rather
     console: { log() {}, warn() {}, error() {} }, isPaymentMethodsMissingSyncError: () => false,
   });
   const instance = new Constructor(); instance.syncVersions = versions;
+  instance.getActiveTerminalContext = () => ({}); instance.erpLoyaltyScope = () => null;
   instance.pullConfig = async () => { throw new Error('HTTP 500'); };
   instance.pullCatalog = async () => 0;
   await instance.forcePullAll();
@@ -384,3 +389,8 @@ test('actual security HTTP requests explicitly couple users and roles without wi
  await f.instance.refreshTerminalResolvedConfig(carrier,{baseConfig:config(),masterScopes:['roles'],persist:false,dispatchEvent:false,supplementalMode:'skip'});
  assert.deepEqual(securityScopes,['roles']);assert.equal(f.endpoints.length,0);
 });
+
+const loyaltyFixture = {
+  withErpLoyaltyConfigWrite: (write: () => Promise<unknown>) => write(),
+  preserveErpLoyaltyFromLegacyConfig: (_current: unknown, next: unknown) => next,
+};

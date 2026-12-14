@@ -2488,6 +2488,8 @@ const AppContent: React.FC = () => {
 
   // --- SECURITY BOOTSTRAP STATE ---
   const [isSecurityLoaded, setIsSecurityLoaded] = useState(false);
+  const [rosterPending, setRosterPending] = useState(false);
+  const [retryingRoster, setRetryingRoster] = useState(false);
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [licenseError, setLicenseError] = useState<string | null>(null);
   const [terminalAuthorizationBlock, setTerminalAuthorizationBlock] = useState<TerminalAuthorizationBlock | null>(
@@ -8309,6 +8311,7 @@ const AppContent: React.FC = () => {
               }
 
               if (usableUsers.length === 0) {
+                if (isErpSetupMode) setRosterPending(true);
                 throw new Error(
                   isErpSetupMode
                     ? 'El ERP no devolvió usuarios POS autorizados para esta terminal.'
@@ -8422,6 +8425,7 @@ const AppContent: React.FC = () => {
                     const refreshedUsers = visiblePosUsersForRuntime(await db.get('users') as User[]);
                     setUsers(refreshedUsers);
                     if (refreshedUsers.length > 0) {
+                      setRosterPending(false);
                       setBootstrapError(null);
                       setIsSecurityLoaded(true);
                     }
@@ -9719,11 +9723,13 @@ const AppContent: React.FC = () => {
           });
           const refreshedPairingUsers = await syncManager.refreshErpPosUserRoster(updatedConfig);
           setUsers(visiblePosUsersForRuntime(refreshedPairingUsers));
+          setRosterPending(visiblePosUsersForRuntime(refreshedPairingUsers).length === 0);
           console.info('[SYNC_USERS] pairing_remote_roster_refreshed', {
             total: visiblePosUsersForRuntime(refreshedPairingUsers).length,
           });
         } catch (rosterError) {
-          console.warn('[SYNC_USERS] ERP roster refresh failed after pairing; preserving offline login roster.', rosterError);
+          setRosterPending(true);
+          console.warn('[SYNC_USERS] No se pudo validar la lista de usuarios tras la vinculación.', rosterError);
         }
       }
       if (isErpDirectBinding && navigator.onLine) {
@@ -13887,6 +13893,33 @@ const AppContent: React.FC = () => {
     return finalizedCreditNote;
   });
 
+  const renderRosterRecovery = () => (
+    <div className="flex h-full min-h-[100dvh] items-center justify-center bg-slate-50 p-6">
+      <div className="max-w-md rounded-3xl bg-white p-6 text-center shadow" role="status">
+        <h1 className="text-xl font-bold">Usuarios pendientes de verificación</h1>
+        <p className="my-4">No se pudo confirmar la lista de usuarios autorizados. Revisa la conexión y los usuarios asignados a esta caja en el ERP.</p>
+        <button type="button" disabled={retryingRoster} className="rounded-xl bg-blue-600 px-6 py-3 font-bold text-white disabled:opacity-60"
+          onClick={async () => {
+            setRetryingRoster(true);
+            try {
+              const authorized = visiblePosUsersForRuntime(await syncManager.refreshErpPosUserRoster(config));
+              if (!authorized.length) return;
+              setUsers(authorized);
+              setRosterPending(false);
+              setBootstrapError(null);
+              setIsSecurityLoaded(true);
+            } catch (error) {
+              console.warn('[SYNC_USERS] No se pudo actualizar la lista de usuarios.', error);
+            } finally {
+              setRetryingRoster(false);
+            }
+          }}>
+          {retryingRoster ? 'Verificando usuarios…' : 'Reintentar descarga de usuarios'}
+        </button>
+      </div>
+    </div>
+  );
+
   const renderView = (view: ViewState = currentView) => {
     switch (view) {
       case 'ACTIVATION':
@@ -14064,6 +14097,9 @@ const AppContent: React.FC = () => {
           });
           setCurrentView(getStoredTerminalSetupMode() ? 'TERMINAL_PAIRING' : 'TERMINAL_MODE_SELECTOR');
           return null;
+        }
+        if (isErpManagedPosUserRuntime() && (rosterPending || !visiblePosUsersForRuntime(users).length)) {
+          return renderRosterRecovery();
         }
         const loginProps = {
           config: getCurrentTerminal()!.config as any,
@@ -16240,6 +16276,7 @@ const AppContent: React.FC = () => {
 
   // --- SECURITY BLOCKER ---
   if (!isSecurityLoaded) {
+    if (rosterPending && isErpManagedPosUserRuntime()) return renderRosterRecovery();
     if (bootstrapError) {
       return (
         <div className="h-screen w-screen flex flex-col items-center justify-center bg-red-50 text-red-900 p-8">
