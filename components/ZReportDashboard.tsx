@@ -9,7 +9,7 @@ import { Transaction, BusinessConfig, CashMovement, User, RoleDefinition, Collec
 import { sendZReportEmail } from '../utils/email';
 import { db } from '../utils/db';
 import ZReportHistory from './ZReportHistory';
-import { checkRecoveredClose, openDayErrorMessage, rejectedAtRecovery } from '../services/recovery/CommercialOpenDay';
+import { checkRecoveredClose, openDayErrorMessage, needsErpCheck } from '../services/recovery/CommercialOpenDay';
 import { apiSyncAdapter } from '../services/sync/ApiSyncAdapter';
 import { openDayEnabled, openDayScope } from '../services/recovery/OpenDayFlag';
 import { resolveSyncTarget } from '../services/sync/SyncProfile';
@@ -246,10 +246,13 @@ const ZReportDashboard: React.FC<ZReportDashboardProps> = ({ transactions, cashM
    const filteredCollections = selectZCollections(collections.filter(c =>
       matchesCurrentTerminal(c.terminalId) || (!c.terminalId && isDefaultTerminal)
    ), includeReceivables, replacementReport?.id);
-   const rejected = [...filteredTransactions,...filteredCashMovements,...filteredCollections].filter(rejectedAtRecovery);
+   const awaitingERP = [
+      ...filteredTransactions.filter(row => needsErpCheck(row,true)),
+      ...[...filteredCashMovements,...filteredCollections].filter(row => needsErpCheck(row,false))
+   ];
    const [checkNumber, setCheckNumber] = useState(0);
    const [review, setReview] = useState({key:'',error:''});
-   const reviewKey = rejected.length ? JSON.stringify([openDayScope().key,checkNumber,rejected.map(row => row.id)]) : '';
+   const reviewKey = awaitingERP.length ? JSON.stringify([openDayScope().key,checkNumber,awaitingERP.map(row => row.id)]) : '';
    const checking = !!reviewKey && review.key !== reviewKey;
    const hold = checking || (!!reviewKey && !!review.error);
    useEffect(() => {
@@ -623,7 +626,7 @@ const ZReportDashboard: React.FC<ZReportDashboardProps> = ({ transactions, cashM
 
             {hold && <section role="status" className="rounded-2xl border border-amber-300 bg-amber-50 p-4 text-amber-950">
                <h2 className="font-bold">{checking ? 'Comprobando la jornada recuperada…' : 'Cierre Z pendiente de confirmación del ERP'}</h2>
-               <p className="text-sm">Documentos recuperados con rechazo previo · {rejected.map(row => ('displayId' in row && row.displayId) || row.id).join(', ')}</p>
+               <p className="text-sm">Recuperados con aplicación pendiente · {awaitingERP.map(row => ('displayId' in row && row.displayId) || row.id).join(', ')}</p>
                {!checking && <>
                   <p className="my-2 text-sm">{review.error}</p>
                   <button type="button" className="rounded-lg bg-amber-900 px-3 py-2 text-sm font-bold text-white" onClick={()=>setCheckNumber(n=>n+1)}>Volver a comprobar</button>
