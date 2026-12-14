@@ -65,6 +65,7 @@ import {
    validateRefundItems,
 } from '../utils/refundAvailability';
 import {
+   mergeHistoryById,
    resolveHistoryDiscountTotal,
    resolveHistoryTerminalName,
 } from '../utils/transactionHistoryPresentation';
@@ -1709,28 +1710,10 @@ const AuthorizedTicketHistory: React.FC<TicketHistoryProps & {historyAccess:Reac
             if(cancelled||!historyAccess.current.view)return;
             setReviewFlags(Array.isArray(storedReviewFlags) ? storedReviewFlags : []);
 
-            const toTimestamp = (value?: string) => {
-               const ts = value ? new Date(value).getTime() : NaN;
-               return Number.isFinite(ts) ? ts : 0;
-            };
-
-            const mergedMap = new Map<string, Transaction>();
-            const mergedRows = [
+            const mergedMap = mergeHistoryById([
                ...(Array.isArray(archivedTransactions) ? archivedTransactions : []),
                ...(Array.isArray(activeTransactions) ? activeTransactions : [])
-            ];
-
-            for (const tx of mergedRows) {
-               if (!tx?.id) continue;
-               const existing = mergedMap.get(tx.id);
-               if (!existing) {
-                  mergedMap.set(tx.id, tx);
-                  continue;
-               }
-               const existingTs = Math.max(toTimestamp((existing as any).updatedAt), toTimestamp(existing.date));
-               const nextTs = Math.max(toTimestamp((tx as any).updatedAt), toTimestamp(tx.date));
-               if (nextTs >= existingTs) mergedMap.set(tx.id, tx);
-            }
+            ]);
 
             // Fallback bridge for legacy gaps: surface wallet NC refs as refund records
             // when the refund transaction row is missing.
@@ -1949,39 +1932,13 @@ const AuthorizedTicketHistory: React.FC<TicketHistoryProps & {historyAccess:Reac
 
    // --- SMART SEARCH LOGIC ---
    const filteredTransactions = useMemo(() => {
-      // Merge current transactions (props) with history
-      // Deduplicate by ID: Prioritize props (active state) over history cache
-      const uniqueMap = new Map<string, Transaction>();
+      const uniqueMap = mergeHistoryById([...historyTransactions, ...transactions]);
       const businessMap = new Map<string, Transaction>();
 
       const toTimestamp = (value?: string) => {
          const ts = value ? new Date(value).getTime() : NaN;
          return Number.isFinite(ts) ? ts : 0;
       };
-
-      // Merge preferring newest row (updatedAt/date), so stale transactionHistory
-      // never overwrites a recent PARTIAL_REFUND from active transactions.
-      [...historyTransactions, ...transactions].forEach((tx) => {
-         if (!tx?.id) return;
-         const existing = uniqueMap.get(tx.id);
-         if (!existing) {
-            uniqueMap.set(tx.id, tx);
-            return;
-         }
-
-         const existingTs = Math.max(
-            toTimestamp((existing as any).updatedAt),
-            toTimestamp(existing.date)
-         );
-         const candidateTs = Math.max(
-            toTimestamp((tx as any).updatedAt),
-            toTimestamp(tx.date)
-         );
-
-         if (candidateTs >= existingTs) {
-            uniqueMap.set(tx.id, tx);
-         }
-      });
 
       for (const tx of uniqueMap.values()) {
          const businessKey = typeof tx.displayId === 'string' && tx.displayId.trim().length > 0
