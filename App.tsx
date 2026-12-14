@@ -50,10 +50,11 @@ import { createV3Progress, type V3Progress } from './services/sync/LargeMasterSy
 import LargeMasterSyncV3SetupProgress from './components/LargeMasterSyncV3SetupProgress';
 import { forwardedSetupCredentialSource, isolateCandidateSetupConfig,
   resolveSetupRegisterCredentials } from './services/sync/LargeMasterSyncV3SetupCredentials';
+import { attachOpenDayReview } from './services/recovery/OpenDayReview';
 import { OpenDayGate } from './components/OpenDayGate';
 import { openDayEnabled, openDayScope } from './services/recovery/OpenDayFlag';
 import { isCashCollectionDocument } from './utils/zReportCollections';
-import { belongsToOpenDay, openDayMemberForTerminal } from './services/recovery/CommercialOpenDay';
+import { belongsToOpenDay, openDayMemberForTerminal, pendingDay, checkRecoveredClose, needsErpCheck } from './services/recovery/CommercialOpenDay';
 import AutomaticRecoveryDialog from './components/AutomaticRecoveryDialog';
 import type { RecoveryCloseInput } from './services/recovery/RecoveryCloseController';
 import { originalProvenance } from './services/recovery/RecoveryRuntime';
@@ -4752,6 +4753,32 @@ const AppContent: React.FC = () => {
   const commercialCollections = openDayEnabled() && isErpManagedPosUserRuntime();
   const collections = useMemo(() => commercialCollections ? storedCollections.filter(isCashCollectionDocument)
     : storedCollections, [storedCollections, commercialCollections]);
+  const recoveredDay = useMemo(() => ({transactions, cashMovements, collections}), [transactions, cashMovements, collections]);
+  const pendingRecovery = useMemo(() => commercialCollections && !!verifiedOpenDay &&
+    pendingDay(recoveredDay).length > 0, [commercialCollections, verifiedOpenDay, recoveredDay]);
+  const activeReview = useRef<Promise<void> | null>(null);
+  const reconcileDay = useCallback(async () => {
+    if (!pendingRecovery || !verifiedOpenDay || verifiedOpenDay !== openDayScope().key) throw Error('OPEN_DAY_SCOPE');
+    if (activeReview.current) return activeReview.current;
+    const task = checkRecoveredClose(dbAdapter, recoveredDay, {scope: openDayScope, fetch: () => apiSyncAdapter.fetchOpenDay()})
+      .then(changes => {
+        if (openDayScope().key !== verifiedOpenDay) throw Error('OPEN_DAY_SCOPE');
+        const refresh = <T extends {id: string; zReportId?: string}>(rows: T[], updates: T[]) => rows.map(row =>
+          !row.zReportId && belongsToOpenDay(row, verifiedOpenDay) && needsErpCheck(row, true)
+            ? updates.find(update => update.id === row.id) ?? row : row);
+        if (changes.transactions.length) setTransactions(rows => refresh(rows, changes.transactions));
+        if (changes.cashMovements.length) setCashMovements(rows => refresh(rows, changes.cashMovements));
+        if (changes.collections.length) setCollections(rows => refresh(rows, changes.collections));
+      });
+    activeReview.current = task;
+    try { await task; } finally { activeReview.current = null; }
+  }, [pendingRecovery, recoveredDay, verifiedOpenDay]);
+
+  useEffect(() => {
+    if (!pendingRecovery) return;
+    return attachOpenDayReview(backgroundSyncManager, window,
+      () => navigator.onLine && !isPosSaleActive(), reconcileDay);
+  }, [pendingRecovery, reconcileDay]);
   const [activeRoomId, setActiveRoomId] = useState<string>('');
   const [activeRoomId2, setActiveRoomId2] = useState<string>(''); // For backward compatibility if needed
   const [supplierProductPrices, setSupplierProductPrices] = useState<any[]>([]);
@@ -12963,6 +12990,9 @@ const AppContent: React.FC = () => {
           .filter(c => (belongsToCurrentTerminal(c.terminalId, (c as any).source_terminal_id) || recoveredMember(c)))
         : collections.filter(c => (belongsToCurrentTerminal(c.terminalId, (c as any).source_terminal_id) || recoveredMember(c)) && !c.zReportId);
 
+      if (pendingDay({transactions:terminalTransactions, cashMovements:terminalCashMovements, collections:terminalCollections}).length)
+        throw Error('OPEN_DAY_PENDING_APPLICATION');
+
       // Final fail-safe: the modal may have opened while a delayed sync was
       // re-delivering a transaction. Never silently remove rows from a close
       // that the cashier already reviewed; block it, clean the UI projection,
@@ -15118,6 +15148,7 @@ const AppContent: React.FC = () => {
               userName={currentUser?.name || ''}
               currentUser={currentUser}
               roles={roles}
+              onReconcileDay={reconcileDay}
               onConfirmClose={handleZReport}
               terminalId={currentTerminalId}
               onClose={() => {
