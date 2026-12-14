@@ -46,7 +46,30 @@ WITH base AS (
  SELECT DISTINCT r.value AS ref FROM base t, json_each(t.refs) r
  WHERE t.collection_name='transactions' AND r.value <> ''
 ), visible AS (
- SELECT *, CASE WHEN collection_name='inventoryLedger'
+ SELECT *,
+ -- Only reconcile paid tickets with one unambiguous pair of durable ERP acknowledgements.
+ -- A missing payment, duplicate, partial acknowledgement or malformed payload stays pending.
+ CASE WHEN collection_name='transactions' AND state=1 AND json_extract(data,'$.syncStatus')='PENDING'
+ AND json_extract(data,'$.id')=doc_id AND json_array_length(data,'$.payments')>0
+ THEN EXISTS (
+   SELECT 1 FROM sync_outbox_v2 o
+   WHERE o.aggregate_type='TRANSACTION' AND o.aggregate_id=b.doc_id
+     AND o.event_type IN ('SALE_POSTED','PAYMENT_POSTED')
+   GROUP BY o.aggregate_id
+   HAVING count(*)=2 AND count(DISTINCT o.event_type)=2
+     AND min(CASE WHEN o.status='APPLIED_ERP' AND NULLIF(o.erp_applied_at,'') IS NOT NULL
+       AND o.schema_version=1 AND json_valid(o.payload_json) THEN
+       CASE WHEN json_extract(o.payload_json,'$.summary.transaction_id')=b.doc_id AND
+         CASE o.event_type WHEN 'PAYMENT_POSTED' THEN json_extract(o.payload_json,'$.summary.payment_count')>0
+         ELSE json_extract(o.payload_json,'$.transaction.id')=b.doc_id
+           AND json_extract(o.payload_json,'$.transaction.displayId')=b.display_id
+           AND json_extract(o.payload_json,'$.transaction.total')=json_extract(b.data,'$.total')
+           AND json_extract(o.payload_json,'$.transaction.ncf') IS json_extract(b.data,'$.ncf')
+           AND coalesce(json_extract(o.payload_json,'$.transaction.source_terminal_id'),json_extract(o.payload_json,'$.transaction.terminalId'))
+             =nullif(coalesce(json_extract(b.data,'$.source_terminal_id'),json_extract(b.data,'$.terminalId')),'')
+         END THEN 1 ELSE 0 END ELSE 0 END)=1
+ ) ELSE 0 END AS acknowledged,
+ CASE WHEN collection_name='inventoryLedger'
  THEN collection_name || ':' || lower(trim(display_id)) || '::' || lower(trim(terminal))
  ELSE collection_name || ':' || doc_id END AS group_key
  FROM base b WHERE collection_name <> 'inventoryLedger' OR (
@@ -56,7 +79,7 @@ WITH base AS (
  WHERE m.value <> ''
  ))
 ), groups AS (
- SELECT group_key, max(state) AS state, max(COALESCE(CASE WHEN typeof(date) IN ('integer','real') THEN julianday(date / 1000.0,'unixepoch') ELSE julianday(date) END,0)) AS sort_date,
+ SELECT group_key, max(CASE WHEN acknowledged THEN 0 ELSE state END) AS state, max(COALESCE(CASE WHEN typeof(date) IN ('integer','real') THEN julianday(date / 1000.0,'unixepoch') ELSE julianday(date) END,0)) AS sort_date,
  max(CASE WHEN instr(lower(display_id),lower(?))>0 OR instr(lower(COALESCE(json_extract(data,'$.ncf'),'')),lower(?))>0 THEN 1 ELSE 0 END) AS matches_search,
  max(CASE WHEN ?='ALL' OR terminal=? THEN 1 ELSE 0 END) AS matches_terminal
  FROM visible GROUP BY group_key
@@ -68,7 +91,7 @@ WITH base AS (
 )
 SELECT (SELECT count(*) FROM filtered) AS total,
  (SELECT count(*) FROM groups WHERE state=2) AS blocked,
- COALESCE((SELECT json_group_array(json_object('collection',v.collection_name,'data',json(v.data))) FROM visible v JOIN page p ON v.group_key=p.group_key),'[]') AS records
+ COALESCE((SELECT json_group_array(json_object('collection',v.collection_name,'data',json(CASE WHEN v.acknowledged THEN json_set(v.data,'$.syncStatus','APPLIED_ERP') ELSE v.data END))) FROM visible v JOIN page p ON v.group_key=p.group_key),'[]') AS records
 `;
 
 export const syncMonitorPageParams = (request: SyncMonitorPageRequest): any[] => {
