@@ -26,6 +26,7 @@ interface PrintLabelsOptions {
   terminalId?: string;
   referenceId?: string;
   assertPriceAuthority?: () => Promise<void>;
+  omitMissingSalePrice?: boolean;
 }
 
 export interface PrintLabelsResult {
@@ -183,11 +184,12 @@ const renderPrintableDocument = (
 
 const printLabelsFromTemplateInternal = async ({
   config,
-  template,
+  template: sourceTemplate,
   records,
   terminalId,
   referenceId,
-  assertPriceAuthority
+  assertPriceAuthority,
+  omitMissingSalePrice,
 }: PrintLabelsOptions): Promise<PrintLabelsResult> => {
   const preparedRecords = records.filter(record => Number.isFinite(record.copies) && record.copies > 0);
   if (preparedRecords.length === 0) {
@@ -198,6 +200,10 @@ const printLabelsFromTemplateInternal = async ({
     };
   }
 
+  const template = omitMissingSalePrice
+    ? { ...sourceTemplate, elements: sourceTemplate.elements.map(element =>
+      element.dataSource === 'PRODUCT_PRICE' ? { ...element, content: '' } : element) }
+    : sourceTemplate;
   const printRef = referenceId || `LBL-${Date.now()}`;
   const printableHtml = renderPrintableDocument(template, preparedRecords, config.currencySymbol || '$', false);
   const printLabelPrice = usesItemLabelPrice(template);
