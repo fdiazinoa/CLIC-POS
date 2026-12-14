@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { LARGE_MASTER_SYNC_V3_CANDIDATE_ENABLED } from '../services/sync/LargeMasterSyncV3Authority';
 import { largeMasterSyncV3DownloadOrigin } from '../services/sync/LargeMasterSyncV3DownloadOrigin';
@@ -2258,10 +2259,10 @@ export const TerminalSelector: React.FC<TerminalSelectorProps> = ({
         </div>
       )}
 
-      {bindingProgress.isOpen && (
-        <div className="fixed inset-0 z-[60] flex min-h-[100dvh] items-center justify-center overflow-hidden bg-slate-950/55 p-3 sm:p-4 backdrop-blur-sm">
-          <div className="max-h-[calc(100dvh-2rem)] w-full max-w-[34rem] overflow-y-auto rounded-[1.5rem] border border-white/70 bg-white shadow-[0_32px_96px_rgba(15,23,42,0.28)] sm:rounded-[2rem]">
-            <div className="px-5 py-5 sm:px-7 sm:py-7">
+      {bindingProgress.isOpen && createPortal(
+        <div role="dialog" aria-modal="true" aria-label="Vinculación de terminal" className="fixed inset-0 z-[9999] flex items-center justify-center overflow-hidden bg-slate-950/55 p-3 sm:p-4 backdrop-blur-sm">
+          <div className="flex max-h-full w-full max-w-[34rem] flex-col overflow-hidden [overflow-wrap:anywhere] rounded-[1.5rem] border border-white/70 bg-white shadow-[0_32px_96px_rgba(15,23,42,0.28)] sm:rounded-[2rem]">
+            <div className="min-h-0 overflow-y-auto overscroll-contain px-5 py-5 sm:px-7 sm:py-7">
               <div className="flex items-start gap-4">
                 <div className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-[1.25rem] shadow-inner ${
                   bindingProgress.error ? 'bg-red-50 text-red-600' : 'bg-blue-50 text-blue-600'
@@ -2361,12 +2362,12 @@ export const TerminalSelector: React.FC<TerminalSelectorProps> = ({
             </div>
 
             {bindingProgress.error && (
-              <div className="border-t border-slate-100 px-5 py-4 sm:px-7">
-                <div className="flex flex-col gap-3 sm:flex-row sm:justify-end">
+              <div className="shrink-0 border-t border-slate-100 px-5 py-4 sm:px-7">
+                <div className="flex flex-wrap justify-end gap-3">
                   <button
                     type="button"
                     onClick={closeBindingProgress}
-                    className="w-full rounded-2xl border border-slate-200 bg-white px-5 py-3 text-sm font-black text-slate-600 shadow-sm transition hover:border-slate-300 hover:bg-slate-50 sm:w-auto"
+                    className="rounded-2xl border border-slate-200 bg-white px-5 py-3 text-sm font-black text-slate-600 shadow-sm transition hover:border-slate-300 hover:bg-slate-50 sm:w-auto"
                   >
                     Cerrar
                   </button>
@@ -2375,7 +2376,7 @@ export const TerminalSelector: React.FC<TerminalSelectorProps> = ({
                       type="button"
                       onClick={() => void bindTerminal(bindingProgress.terminal!, false)}
                       disabled={isBinding}
-                      className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-blue-600 px-5 py-3 text-sm font-black text-white shadow-lg shadow-blue-600/20 transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto"
+                      className="inline-flex items-center justify-center gap-2 rounded-2xl bg-blue-600 px-5 py-3 text-sm font-black text-white shadow-lg shadow-blue-600/20 transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto"
                     >
                       {isBinding ? <RefreshCw size={16} className="animate-spin" /> : <RefreshCw size={16} />}
                       Reintentar
@@ -2385,7 +2386,8 @@ export const TerminalSelector: React.FC<TerminalSelectorProps> = ({
               </div>
             )}
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </div>
   );
