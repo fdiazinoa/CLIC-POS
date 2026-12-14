@@ -30,8 +30,8 @@ function validateRow(group: Group, row: any) {
 const pendingStatuses = new Set(['FAILED','DEAD_LETTER','RECEIVED','PROCESSING','APPLY_PENDING','STAGED']);
 function pendingByDocument(data: any) {
     const pending = new Map<string,string>();
-    if (data.pendingApplication === undefined) return pending;
-    if (!Array.isArray(data.pendingApplication)) throw Error('OPEN_DAY_INCOMPLETE');
+    if (data?.status === 'new' && data.pendingApplication === undefined) return pending;
+    if (!Array.isArray(data?.pendingApplication)) throw Error('OPEN_DAY_INCOMPLETE');
     for (const item of data.pendingApplication) {
         const key = JSON.stringify([item?.group,item?.id]);
         if (!groups.includes(item?.group) || !text(item.id) || !pendingStatuses.has(item.status) || pending.has(key))
@@ -41,9 +41,9 @@ function pendingByDocument(data: any) {
     return pending;
 }
 
-export function rejectedAtRecovery(row: any): boolean {
+export function needsErpCheck(row: any, transaction: boolean): boolean {
     const mark = row?._posRecovery;
-    return mark?.source === 'commercial-v1' && ['FAILED','DEAD_LETTER'].includes(mark.erpStatus);
+    return mark?.source === 'commercial-v1' && (transaction ? pendingStatuses.has(mark.erpStatus) : ['FAILED','DEAD_LETTER'].includes(mark.erpStatus));
 }
 
 export function openDayErrorMessage(error: unknown) {
@@ -149,7 +149,7 @@ async function restore(db: DatabaseAdapter, source: Source): Promise<RestoredDay
 
 // Read-only. A failed sale or its payment must not disappear behind an applied Z.
 export async function checkRecoveredClose(day: RestoredDay, source: Source) {
-    const affected = groups.flatMap(group => day[group].filter(rejectedAtRecovery).map(row => ({group,row})));
+    const affected = groups.flatMap(group => day[group].filter(row => needsErpCheck(row,group === 'transactions')).map(row => ({group,row})));
     if (!affected.length) return;
     const scope = source.scope();
     const data = await source.fetch();

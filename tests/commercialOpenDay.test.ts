@@ -16,7 +16,7 @@ const scope = () => ({ tenantId, terminalId, localId: 'T1', key: 'testScope' });
 const original = nativeRecoveryOperations('series');
 const [sale, refund, next] = original.transactions;
 const response = () => JSON.parse(JSON.stringify({
-    status: 'ready', scope: scope(), count: 5, baselineId: 'Z1',
+    status: 'ready', pendingApplication: [], scope: scope(), count: 5, baselineId: 'Z1',
     transactions: [buildErpSalePayload(sale), buildErpCreditNotePayload(refund)],
     cashMovements: original.cashMovements.map(buildErpCashMovementPayload),
     collections: [{ ...original.collections[0], terminalId }],
@@ -205,7 +205,7 @@ test('a rejected sale and payment restore once without replay and require ERP co
         assert.deepEqual(row.payments,data.transactions[0].payments);
         assert.equal(await restoreOpenDay(f.restart().db,source),null);
         await assert.rejects(checkRecoveredClose(restored,source),/PENDING_APPLICATION/);
-        await assert.rejects(checkRecoveredClose(restored,{scope,fetch:async()=>response()}),/INCOMPLETE/);
+        await assert.rejects(checkRecoveredClose(restored,{scope,fetch:async()=>({...response(),pendingApplication:undefined})}),/INCOMPLETE/);
         const missing = response();
         missing.transactions.shift();
         missing.count--;
@@ -227,5 +227,22 @@ test('unknown or orphan ERP pending states cannot create a partial day',async()=
         }
         for(const [code,detail] of [['Operational fetch failed: 403','denegó'],['OPEN_DAY_DISABLED','desactivada'],['OPEN_DAY_NO_BASELINE','referencia'],['OPEN_DAY_INCOMPLETE','documentos'],['Failed to fetch','internet']])
             assert.ok(openDayErrorMessage(new Error(code)).includes(detail));
+    } finally { f.close(); }
+});
+
+test('a recovered sale in processing cannot hide a later rejected payment under a Z',async()=>{
+    const f=fixture();
+    try {
+        const {db}=f.open();
+        const data=response();
+        await assert.rejects(restoreOpenDay(db,{scope,fetch:async()=>({...data,pendingApplication:undefined})}),/INCOMPLETE/);
+        data.pendingApplication=[{group:'transactions',id:data.transactions[0].id,status:'PROCESSING'}];
+        const source={scope,fetch:async()=>data};
+        const restored=await restoreOpenDay(db,source);
+        assert.ok(restored);
+        data.pendingApplication[0].status='DEAD_LETTER';
+        await assert.rejects(checkRecoveredClose(restored,source),/PENDING_APPLICATION/);
+        data.pendingApplication=[];
+        await checkRecoveredClose(restored,source);
     } finally { f.close(); }
 });
