@@ -1,3 +1,4 @@
+import { fiscalClockNotice } from './FiscalClockNotice';
 import { markSettingsReturnQa, measureSettingsReturnQa } from '../../settingsReturnQaTrace';
 import {validOrdinaryReturnReference,originalReferencePendingCode} from './FiscalReturnV1';
 import {verifyReturnStatus,returnStatusMessage} from './FiscalReturnStatus';
@@ -191,6 +192,7 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
    return preparationError?{reason:/DISABLED/.test(preparationError)?'PREPARATION_DISABLED':'PREPARATION_FAILED',code:preparationError}:{reason:'MISSING_AUTHORIZATION'};
   }catch(error){const code=error instanceof Error?error.message:'OFFLINE_FISCAL_PREPARATION_FAILED';return {reason:/OPERATION_REUSED/.test(code)?'PREPARATION_RETRY_REQUIRED':/CLOCK_ROLLBACK/.test(code)?'CLOCK_ROLLBACK':/RANGE_EXPIRED/.test(code)?'FISCAL_RANGE_EXPIRED':/RANGE_EXHAUSTED/.test(code)?'FISCAL_RANGE_EXHAUSTED':/REVOKED/.test(code)?'AUTHORITY_REVOKED':'AUTHORITY_CHANGED',code};}
  },
+ clockNotice(){return fiscalClockNotice(allocationPreparationError,leasePreparationError);},
  async prepareOfflineAuthority():Promise<void>{
   await this.prefetchOfflineAllocation().catch(()=>undefined);
   if(allocationPreparationError?.startsWith('OFFLINE_FISCAL_CLOCK_'))return;
@@ -560,7 +562,7 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
   return checkout;
  },
  enabled(){try{const auth=readAuth();auth.assertCurrent();return hasFiscalWorkflowCapability(auth.base,auth.headers);}catch{return false;}},
- invalidate(){generation++;cursor='';currentAuthority=null;lastLocalSigningProbe=null;},
+ invalidate(){generation++;allocationPreparationError=null;leasePreparationError=null;cursor='';currentAuthority=null;lastLocalSigningProbe=null;},
  discover():Promise<void>{
   let auth:ReturnType<typeof readAuth>;try{auth=readAuth();auth.assertCurrent();}catch(error){return Promise.reject(error);}
   probeLocalSigningPreference(auth);
