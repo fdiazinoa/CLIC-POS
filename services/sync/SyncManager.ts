@@ -44,6 +44,7 @@ import { realtimeNotificationService } from './RealtimeNotificationService';
 import { productImageCacheService } from './ProductImageCacheService';
 import { masterDataImageCacheService, type ImageBackedCollection } from './MasterDataImageCacheService';
 import {
+    selectPosUsersForRuntime,
     explicitlyRemovesPosUser,
     reconcilePosUsers,
     resolvePosUserId,
@@ -1376,9 +1377,17 @@ class SyncManager {
         }
 
         const localUsers = await db.get('users');
-        const needsFullRoster = !Array.isArray(localUsers) || localUsers.length === 0;
-
-        const config = await this.refreshTerminalResolvedConfig(undefined, {
+        const needsFullRoster = selectPosUsersForRuntime(localUsers, { erpManaged: true }).length === 0;
+        const binding = usesLargeMasterSyncV3Authority(syncPolicy.resolve().kind)
+            ? readLargeMasterSyncV3BoundIdentity() : null;
+        const assertRosterBinding = binding ? async () => {
+            if (JSON.stringify(readLargeMasterSyncV3BoundIdentity()) !== JSON.stringify(binding)) {
+                throw new LargeMasterSyncV3Error('SYNC_V3_BINDING_CHANGED');
+            }
+        } : undefined;
+        const download = () => this.refreshTerminalResolvedConfig(undefined, {
+            rosterBinding: binding && { tenantId: binding.tenantId, terminalId: binding.terminalId, deviceId: binding.deviceId },
+            assertRosterBinding,
             baseConfig,
             dispatchEvent: false,
             forceRemoteFetch: true,
@@ -1391,7 +1400,19 @@ class SyncManager {
             deferDuringSale: options?.deferDuringSale,
         });
 
+        let config: BusinessConfig | null;
+        try {
+            config = await download();
+        } catch (error) {
+            if (!binding || (error as Error)?.message !== 'SYNC_V3_SETUP_IDENTITY_MISMATCH') throw error;
+            // A different ERP worker may still be serving the previous device after pairing.
+            await new Promise(resolve => setTimeout(resolve, 750));
+            await assertRosterBinding?.();
+            config = await download();
+        }
+        if (binding && !config) throw new LargeMasterSyncV3Error('SYNC_V3_ERP_BINDING_REQUIRED');
         const refreshedUsers = await db.get('users');
+        await assertRosterBinding?.();
         return { config, users: Array.isArray(refreshedUsers) ? refreshedUsers as User[] : [] };
     }
 
@@ -3778,6 +3799,8 @@ class SyncManager {
             deferDuringSale?: boolean;
             validatedMasterBaseUrl?: string;
             requireOperationalTerminalConfig?: boolean;
+            rosterBinding?: Pick<ReturnType<typeof readLargeMasterSyncV3BoundIdentity>, 'tenantId' | 'terminalId' | 'deviceId'> | null;
+            assertRosterBinding?: () => Promise<void>;
         }
     ): Promise<BusinessConfig | null> {
         freezeCount('CONFIG_APPLY_COUNT');
@@ -3808,6 +3831,12 @@ class SyncManager {
         if (!context.terminalId) {
             return null;
         }
+        const rosterBinding = options?.rosterBinding;
+        if (rosterBinding && (rosterBinding.terminalId !== context.terminalId
+            || rosterBinding.tenantId !== context.tenantId || rosterBinding.deviceId !== context.posDeviceId)) {
+            throw new LargeMasterSyncV3Error('SYNC_V3_BINDING_CHANGED');
+        }
+        await options?.assertRosterBinding?.();
         const loyaltyScope = this.erpLoyaltyScope(context);
 
         const catalogBindingProof = options?.requireOperationalTerminalConfig ? readOperationalCatalogBindingProof() : undefined;
@@ -4025,7 +4054,7 @@ class SyncManager {
                     }, remainingRequestMs ?? 15_000);
                     const responseContentType = result.contentType;
                     payload = result.payload;
-                    await receivePosSecurityV2(payload, 'terminal-config');
+                    if (!rosterBinding) await receivePosSecurityV2(payload, 'terminal-config');
                     if (options?.requireOperationalTerminalConfig) assertOperationalTerminalConfig(payload, {
                         tenantId: context.tenantId!, terminalId: context.terminalId!, posDeviceId: context.posDeviceId,
                     });
@@ -4034,6 +4063,10 @@ class SyncManager {
                         tenantId: context.tenantId!, erpTerminalId: context.terminalId!,
                         posDeviceId: context.posDeviceId || undefined,
                     }, { masterScopes: requestedMasterScopes, resolvedScopes: requestedResolvedScopes });
+                    if (rosterBinding) {
+                        await options?.assertRosterBinding?.();
+                        await receivePosSecurityV2(payload, 'terminal-config');
+                    }
                     const configSnapshotMeta = payload?.snapshot_meta && typeof payload.snapshot_meta === 'object' && !Array.isArray(payload.snapshot_meta)
                         ? payload.snapshot_meta as Record<string, any>
                         : payload?.cache && typeof payload.cache === 'object' && !Array.isArray(payload.cache)
@@ -4181,7 +4214,7 @@ class SyncManager {
                     }
                 }
                 const structuredMasterData = await this.refreshTerminalStructuredMasterData(snapshot, catalogDelta, {
-                    assertCurrent: options?.requireOperationalTerminalConfig ? assertRefreshAuthorityCurrent : undefined,
+                    assertCurrent: options?.requireOperationalTerminalConfig ? assertRefreshAuthorityCurrent : options?.assertRosterBinding,
                     masterScopes: securityMasterScopes,
                     terminalIds: [
                         context.terminalId,
@@ -4224,6 +4257,7 @@ class SyncManager {
             ? mergeCatalogDeltaIntoSnapshot(cachedSnapshot!, snapshot, catalogDelta)
             : snapshot;
         if (options?.requireOperationalTerminalConfig) await assertRefreshAuthorityCurrent();
+        await options?.assertRosterBinding?.();
         const applied = applyTerminalConfigSnapshot(configForTerminalSnapshot, {
             terminalId: snapshotTerminalId,
             posDeviceId: context.posDeviceId || undefined,
