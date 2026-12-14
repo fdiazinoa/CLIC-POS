@@ -806,7 +806,7 @@ const Settings: React.FC<SettingsProps> = (props) => {
 
       case 'POS_REPORTS':
         if (!hasPermission('REPORTS_VIEW_SALES')) return <div className="p-6">No tienes permiso para consultar informes POS.</div>;
-        return <PosReports config={props.config} transactions={props.transactions} terminalId={props.terminalId} canReprintZ={hasPermission('POS_CLOSE_Z')} onClose={() => setCurrentView('HOME')} />;
+        return <PosReports config={props.config} users={props.users} currentUser={props.currentUser} roles={props.roles} transactions={props.transactions} terminalId={props.terminalId} canReprintZ={hasPermission('POS_CLOSE_Z')} onClose={() => setCurrentView('HOME')} />;
 
       case 'REPORTS':
         if (selectedCategory) {
