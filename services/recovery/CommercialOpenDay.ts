@@ -103,6 +103,13 @@ async function empty(db: DatabaseAdapter) {
     return true;
 }
 
+// Only the batch built by restore() can use the insert-only native import.
+// A persisted or downloaded _posRecovery property cannot grant write authority.
+const imports = new WeakSet<DurableDocumentMutation[]>();
+export function isOpenDayImport(batch: DurableDocumentMutation[]) {
+    return imports.has(batch);
+}
+
 const running = new WeakMap<DatabaseAdapter, { key: string; task: Promise<RestoredDay | null> }>();
 export function restoreOpenDay(db: DatabaseAdapter, source: Source) {
     const active = running.get(db);
@@ -142,7 +149,12 @@ async function restore(db: DatabaseAdapter, source: Source): Promise<RestoredDay
         day[collectionName].map(document => ({ collectionName, document })));
     writes.push({ collectionName: RECOVERY_STATE, document: { id, count: writes.length } });
     check();
-    await db.saveDocumentsAtomically(writes, true);
+    imports.add(writes);
+    try {
+        await db.saveDocumentsAtomically(writes, true);
+    } finally {
+        imports.delete(writes);
+    }
     check();
     return day;
 }
