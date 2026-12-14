@@ -219,6 +219,8 @@ export class LargeMasterSyncV3OperationalCatalog {
       description: optionalString(article.description),
       price: fxQuote ? convertV3TariffPrice(sale.price, fxQuote) : sale.price,
       ...(fxQuote ? { tariffConversion: { ...fxQuote, sourceUnitPrice: sale.price, sourceCommercialPrice: sale.price } } : {}),
+      ...(typeof article.cost === 'number' && Number.isFinite(article.cost) && article.cost >= 0
+        ? { cost: article.cost } : {}),
       category: stringValue(article.category),
       posCategoryId: optionalString(article.posCategoryId),
       familyId: optionalString(article.familyId),
