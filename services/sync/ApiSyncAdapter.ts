@@ -2610,6 +2610,12 @@ export class ApiSyncAdapter {
         requestHeaders: Record<string, string>;
         tokenResolution: ReturnType<typeof resolveSyncDeviceToken>;
     }): Error {
+        // A register or auth response can arrive after a successful reauthorization.
+        // Compare the header actually sent, never a fresh diagnostic snapshot.
+        const sent = input.requestHeaders['X-Device-Token'] || input.requestHeaders['x-device-token'];
+        if (!sent || sent !== getSyncDeviceToken()) {
+            return new Error('POS_SESSION_CHANGED: Reintenta con la sesión actual de la terminal.');
+        }
         this.erpAuthToken = null;
         this.clearCanonicalErpSyncToken();
         markSyncDeviceTokenInvalid('DEVICE_TOKEN_INVALID');
@@ -3567,6 +3573,32 @@ export class ApiSyncAdapter {
                 validate: data => this.assertOperationalResponseObject(data),
             },
         });
+    }
+
+    async fetchOpenDay() {
+        const target = this.resolveOperationalTarget();
+        if (!target || target.kind !== 'ERP_ACTIVE' || target.useLocalTarget) throw new Error('ERP_TARGET_REQUIRED');
+        return this.getOperationalPayload('/originals/open-day?includePending=1');
+    }
+
+    async pushOpenDayCollection(item: import('../../types').Collection, scope: string) {
+        if (isRecoveredOperation(item) || item.zReportId) throw new Error('RECOVERED_OPERATION_NO_REPLAY');
+        const target = this.resolveOperationalTarget();
+        if (!target || target.kind !== 'ERP_ACTIVE' || target.useLocalTarget) throw new Error('ERP_TARGET_REQUIRED');
+        const validate = (ack: any) => {
+            if (ack?.success !== true || !ack.receiptId || ack.collectionId !== item.id
+                || ack.terminalId !== target.terminalId || !['RECEIVED', 'APPLIED'].includes(ack.status)) {
+                throw new Error('POS_COLLECTION_RECEIPT_REQUIRED');
+            }
+        };
+        const collection = { ...item, openDayVersion: 1, terminalId: target.terminalId };
+        const result = await this.postOperationalPayload('/cash/collections', { collection }, {
+            expectedRecoveryScope: scope,
+            reauthenticateOn401: false,
+            responseValidator: { reference: 'pushOpenDayCollection:' + item.id, validate },
+        });
+        validate(result);
+        return result;
     }
 
     async recoveryCapabilities(): Promise<any> {

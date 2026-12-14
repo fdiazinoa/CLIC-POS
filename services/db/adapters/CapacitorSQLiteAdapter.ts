@@ -1,3 +1,4 @@
+import { isOpenDayImport, openDayApprovalGuard } from '../../recovery/CommercialOpenDay';
 import { attributeCheckoutDocumentRead, captureCheckoutDocumentReader, withCheckoutDocumentReadTrace } from '../../CheckoutDocumentReadTrace';
 import { recordCheckoutDiagnostic } from '../../CheckoutDiagnostics';
 import { markSettingsReturnQa, measureSettingsReturnQa, settingsReturnQaEnabled } from '../../../settingsReturnQaTrace';
@@ -503,6 +504,32 @@ export class CapacitorSQLiteAdapter implements DatabaseAdapter {
         await this.withWriteLock(async () => {
             const db = this.ensureDb();
             const now = new Date().toISOString();
+            const approval = openDayApprovalGuard(documents);
+            if (approval) {
+                if (requireAbsent || replaceCollections.length || configAuthority) throw Error('OPEN_DAY_STORAGE');
+                await this.executeUnlocked(documents.map(({collectionName,document,expectedDocument}) => ({
+                    statement: 'UPDATE documents SET data=?, updatedAt=? WHERE collection_name=? AND doc_id=? AND data=?',
+                    values:[JSON.stringify(document), now, collectionName, document.id, expectedDocument],
+                })), async () => { approval(); }, false, async () => {
+                    for (const {collectionName,document} of documents) {
+                        const saved = await db.query('SELECT data FROM documents WHERE collection_name=? AND doc_id=?',
+                            [collectionName,document.id]);
+                        if (saved.values?.[0]?.data !== JSON.stringify(document)) throw Error('OPEN_DAY_LOCAL_CONFLICT');
+                    }
+                    approval();
+                },'openDayApproval');
+                return;
+            }
+            if (isOpenDayImport(documents)) {
+                // A received document retains its original inventory stamp. It is not
+                // a sale against the newly installed catalog or a new fiscal issue.
+                if (!requireAbsent || replaceCollections.length || configAuthority) throw Error('OPEN_DAY_STORAGE');
+                await this.executeUnlocked(documents.map(({collectionName, document}) => ({
+                    statement: 'INSERT INTO documents(collection_name,doc_id,data,sort_order,updatedAt) VALUES(?,?,?,0,?)',
+                    values: [collectionName, document.id, JSON.stringify(document), now],
+                })), undefined, false, undefined, 'openDayImport');
+                return;
+            }
             if (documents.some(row=>row.v3FiscalMetadataOperation==='FISCAL_DISPATCH_CLAIM')) {
               if(requireAbsent||replaceCollections.length)throw Error('SYNC_V3_FISCAL_METADATA_MUTATION_DENIED');
               await validateFiscalDispatchClaimBatch(documents);
