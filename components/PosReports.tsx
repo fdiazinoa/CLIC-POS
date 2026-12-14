@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Printer, X } from 'lucide-react';
 import ZSalesPanel from './ZSalesPanel';
-import { canRepeatZ, withoutZSales, zSalesOutput, zSalesRole } from '../utils/zSalesOutput';
+import { posReportsZAccess, withoutZSales, zSalesOutput, zSalesRole } from '../utils/zSalesOutput';
 import type { BusinessConfig, CashMovement, Transaction, ZReport, User, RoleDefinition } from '../types';
 import { db } from '../utils/db';
 import { buildPosReportDocument, filterPosReportSource, localDate, POS_REPORT_NAMES, validReportDates } from '../utils/posReports';
@@ -36,7 +36,7 @@ const REPORT_DESCRIPTIONS: Record<PosReportKind, string> = {
 
 const PosReports: React.FC<Props> = ({ config, transactions, terminalId, salesTerminalId, onClose, users, currentUser, roles = [] }) => {
   const role = zSalesRole(currentUser, roles, users);
-  const canReprintZ = canRepeatZ(role);
+  const { canViewZ, canReprintZ } = posReportsZAccess(role);
   const hiddenModules = role?.zReportConfig?.hiddenModules || [];
   const [archive, setArchive] = useState<Transaction[]>([]);
   const [kind, setKind] = useState<PosReportKind>('SALES');
@@ -102,7 +102,7 @@ const PosReports: React.FC<Props> = ({ config, transactions, terminalId, salesTe
         <button type="button" onClick={onClose} aria-label="Cerrar informes POS" className="shrink-0 rounded-full bg-white p-3"><X /></button>
       </header>
       <div className="grid min-w-0 grid-cols-2 gap-2 md:grid-cols-4" role="group" aria-label="Tipo de informe">
-        {(Object.entries(POS_REPORT_NAMES) as [PosReportKind, string][]).filter(([key]) => key !== 'Z_HISTORY' || canReprintZ).map(([key, name]) =>
+        {(Object.entries(POS_REPORT_NAMES) as [PosReportKind, string][]).filter(([key]) => key !== 'Z_HISTORY' || canViewZ).map(([key, name]) =>
           <button type="button" key={key} aria-pressed={kind === key} onClick={() => setKind(key)} className={`min-w-0 rounded-xl border p-3 text-left transition-colors ${kind === key ? 'border-blue-700 bg-blue-700 text-white' : 'border-slate-200 bg-white text-slate-700 hover:border-blue-400'}`}><span className="block break-words text-sm font-bold leading-5">{name}</span><span className={`mt-1 block text-xs leading-4 ${kind === key ? 'text-blue-100' : 'text-slate-500'}`}>{REPORT_DESCRIPTIONS[key]}</span></button>)}
       </div>
       <div className="grid min-w-0 grid-cols-2 items-end gap-3 rounded-2xl border border-slate-200 bg-white p-4 lg:grid-cols-3 xl:grid-cols-6">
@@ -117,7 +117,7 @@ const PosReports: React.FC<Props> = ({ config, transactions, terminalId, salesTe
       {error && <p role="alert" className="text-red-700">{error}</p>}
       {presentation.error && <p role="alert" className="text-red-700">No se puede imprimir este informe: {presentation.error}</p>}
       {loading ? <p role="status">Cargando informes…</p> : !error && !presentation.error && valid && (kind === 'Z_HISTORY' ?
-        canReprintZ && <div className="space-y-3">{filtered.reports.length === 0 && <p>No hay cierres Z en este período.</p>}{filtered.reports.map(report => <article key={report.id} className="rounded-2xl border border-slate-200 bg-white p-4">
+        canViewZ && <div className="space-y-3">{filtered.reports.length === 0 && <p>No hay cierres Z en este período.</p>}{filtered.reports.map(report => <article key={report.id} className="rounded-2xl border border-slate-200 bg-white p-4">
           <h2 className="font-bold">{report.sequenceNumber} · {resolveTerminalDisplayName(report.terminalId, config.terminals)}</h2>
           <p className="text-sm text-slate-600">{new Date(report.closedAt).toLocaleString()} · {report.closedByUserName} · {report.transactionCount} tickets</p>
           <details className="mt-3"><summary className="cursor-pointer text-sm font-bold">Vista previa del cierre guardado</summary><iframe title={`Vista previa ${report.sequenceNumber}`} sandbox="" srcDoc={generateZReportReceipt(withoutZSales(report), hiddenModules, config)} className="mt-3 h-96 w-full rounded-xl border border-slate-200 bg-white" /></details>

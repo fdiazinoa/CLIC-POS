@@ -26,6 +26,13 @@ export function canRepeatZ(role?: RoleDefinition) {
     && (role.permissions.includes('ALL') || role.permissions.includes('POS_REPEAT_Z_REPORT'));
 }
 
+export function posReportsZAccess(role?: RoleDefinition) {
+  const canViewZ = !!role && role.isActive !== false && Array.isArray(role.permissions)
+    && (role.permissions.includes('ALL')
+      || (role.permissions.includes('REPORTS_VIEW_SALES') && role.permissions.includes('POS_CLOSE_Z')));
+  return { canViewZ, canReprintZ: canViewZ && canRepeatZ(role) };
+}
+
 // A saved Z and its old per-user switches are never an authorization source.
 // Keep the native snapshot intact for recovery. Email has no authenticated viewer.
 export function withoutZSales(report: ZReport): ZReport {
