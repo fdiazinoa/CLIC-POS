@@ -3,6 +3,8 @@
  * Unknown codes keep the original text so new failures are never hidden.
  */
 const V3_ERROR_MESSAGES: Record<string, string> = {
+  INVENTORY_PRESENTATION_BARCODE_AMBIGUOUS:
+    'Este código de barras está asignado a más de una presentación.',
   SYNC_V3_TARIFF_PRICE_REQUIRED:
     'Algún artículo del ticket no tiene precio en esa tarifa. Se conservó la tarifa anterior.',
   SYNC_V3_TARIFF_CHANGE_PROTECTED_CART:
