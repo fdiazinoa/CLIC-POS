@@ -9,7 +9,7 @@ import { Transaction, BusinessConfig, CashMovement, User, RoleDefinition, Collec
 import { sendZReportEmail } from '../utils/email';
 import { db } from '../utils/db';
 import ZReportHistory from './ZReportHistory';
-import { checkRecoveredClose, openDayErrorMessage, needsErpCheck } from '../services/recovery/CommercialOpenDay';
+import { checkRecoveredClose, openDayErrorMessage, needsErpCheck, openDayMemberForTerminal } from '../services/recovery/CommercialOpenDay';
 import { apiSyncAdapter } from '../services/sync/ApiSyncAdapter';
 import { openDayEnabled, openDayScope } from '../services/recovery/OpenDayFlag';
 import { resolveSyncTarget } from '../services/sync/SyncProfile';
@@ -224,7 +224,9 @@ const ZReportDashboard: React.FC<ZReportDashboardProps> = ({ transactions, cashM
    const normalizeTerminalId = (value?: string | null) => (value || '').trim().toLowerCase();
    const terminalKey = normalizeTerminalId(currentTerminalId);
    const isDefaultTerminal = terminalKey === 't1';
-   const matchesCurrentTerminal = (value?: string | null) => normalizeTerminalId(value) === terminalKey;
+   const recoveredMember = openDayMemberForTerminal(openDayEnabled() ? openDayScope() : null, currentTerminalId);
+   const matchesCurrentTerminal = (row: {terminalId?: string | null}) =>
+      normalizeTerminalId(row.terminalId) === terminalKey || (!row.terminalId && isDefaultTerminal) || recoveredMember(row);
 
    const transactionSource = replacementReport
       ? [
@@ -236,15 +238,15 @@ const ZReportDashboard: React.FC<ZReportDashboardProps> = ({ transactions, cashM
       : transactions;
 
    const filteredTransactions = transactionSource.filter(t =>
-      (matchesCurrentTerminal(t.terminalId) || (!t.terminalId && isDefaultTerminal)) &&
+      matchesCurrentTerminal(t) &&
       (!t.zReportId || t.zReportId === replacementReport?.id)
    );
    const filteredCashMovements = cashMovements.filter(m =>
-      matchesCurrentTerminal(m.terminalId) || (!m.terminalId && isDefaultTerminal)
+      matchesCurrentTerminal(m)
    );
    const includeReceivables = openDayEnabled() && resolveSyncTarget().kind === 'ERP_ACTIVE';
    const filteredCollections = selectZCollections(collections.filter(c =>
-      matchesCurrentTerminal(c.terminalId) || (!c.terminalId && isDefaultTerminal)
+      matchesCurrentTerminal(c)
    ), includeReceivables, replacementReport?.id);
    const awaitingERP = [
       ...filteredTransactions.filter(row => needsErpCheck(row,true)),

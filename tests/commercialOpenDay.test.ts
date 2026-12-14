@@ -6,7 +6,7 @@ import test from 'node:test';
 import { fixture } from './helpers/closePreparationSQLite';
 import { nativeRecoveryOperations } from './fixtures/nativeRecoveryOperations';
 import { buildNativeZReportContent } from '../services/recovery/NativeZReport';
-import { checkRecoveredClose, openDayErrorMessage, restoreOpenDay, belongsToOpenDay } from '../services/recovery/CommercialOpenDay';
+import { checkRecoveredClose, openDayErrorMessage, restoreOpenDay, belongsToOpenDay, openDayMemberForTerminal } from '../services/recovery/CommercialOpenDay';
 import { isRecoveredOperation } from '../services/recovery/PendingOperationsRecovery';
 import { buildErpSalePayload, buildErpCreditNotePayload, buildErpCashMovementPayload } from '../services/sync/erpOutboundPayloads';
 
@@ -253,5 +253,25 @@ test('a recovered sale in processing cannot hide a later rejected payment under 
         await assert.rejects(checkRecoveredClose(restored,source),/PENDING_APPLICATION/);
         data.pendingApplication=[];
         await checkRecoveredClose(restored,source);
+    } finally { f.close(); }
+});
+
+test('Z matches recovered rows by ERP UUID when the POS kept a different local code', async () => {
+    const {selectPendingSessionTransactions} = await import('../services/sync/ClosedTransactionMembership');
+    const f = fixture();
+    try {
+        const {db} = f.open();
+        const day = await restoreOpenDay(db, {scope,fetch:async()=>response()});
+        assert.ok(day);
+        const member = openDayMemberForTerminal(scope(), terminalId);
+        for (const row of [...day.transactions,...day.cashMovements,...day.collections]) {
+            assert.equal(member(row),true);
+            assert.equal(openDayMemberForTerminal(scope(),uuid(99))(row),false);
+            assert.equal(openDayMemberForTerminal({...scope(),key:'other'},terminalId)(row),false);
+        }
+        const tx = {...day.transactions[0],source_terminal_id:undefined};
+        const rows = [tx,{...tx,id:'local',_posRecovery:undefined}];
+        assert.deepEqual(selectPendingSessionTransactions(rows,[terminalId],new Set(),member),[tx]);
+        assert.deepEqual(selectPendingSessionTransactions(rows,[terminalId],new Set([tx.id]),member),[]);
     } finally { f.close(); }
 });

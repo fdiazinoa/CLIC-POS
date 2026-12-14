@@ -15,6 +15,14 @@ export function belongsToOpenDay(row: any, key: string): boolean {
     return !!key && mark?.source === 'commercial-v1' && mark.scope === key && text(mark.snapshotId);
 }
 
+// A relinked POS can use a local code while its Z report uses the ERP UUID.
+// Never add that code to the alias set for unrelated local operations.
+export function openDayMemberForTerminal(scope: Scope | null, terminalId: string) {
+    return (row: unknown) => !!scope && !!terminalId &&
+        (scope.terminalId === terminalId || scope.localId === terminalId) &&
+        belongsToOpenDay(row, scope.key);
+}
+
 function validateRow(group: Group, row: any) {
     if (!text(row?.id) || row.zReportId || row.z_report_id || row._posRecovery ||
         !Number.isFinite(Date.parse(group === 'cashMovements' ? row.timestamp : row.date))) return false;

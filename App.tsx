@@ -53,7 +53,7 @@ import { forwardedSetupCredentialSource, isolateCandidateSetupConfig,
 import { OpenDayGate } from './components/OpenDayGate';
 import { openDayEnabled, openDayScope } from './services/recovery/OpenDayFlag';
 import { isCashCollectionDocument } from './utils/zReportCollections';
-import { belongsToOpenDay } from './services/recovery/CommercialOpenDay';
+import { belongsToOpenDay, openDayMemberForTerminal } from './services/recovery/CommercialOpenDay';
 import AutomaticRecoveryDialog from './components/AutomaticRecoveryDialog';
 import type { RecoveryCloseInput } from './services/recovery/RecoveryCloseController';
 import { originalProvenance } from './services/recovery/RecoveryRuntime';
@@ -5747,7 +5747,7 @@ const AppContent: React.FC = () => {
   const getPendingTransactionsForTerminal = (terminalId: string) => {
     const terminalAliases = getTerminalReferenceKeys(terminalId);
     return selectPendingSessionTransactions(transactions,terminalAliases,
-      durableClosedMembershipIds);
+      durableClosedMembershipIds, openDayMemberForTerminal(openDayEnabled() ? openDayScope() : null, terminalId));
   };
 
   const getPendingCashMovementsForTerminal = (terminalId: string) => {
@@ -5755,9 +5755,10 @@ const AppContent: React.FC = () => {
     const isDefaultTerminal = terminalAliases.has('t1');
     const latestCloseTs = getLatestZCloseTimestamp(terminalId);
 
+    const recoveredMember = openDayMemberForTerminal(openDayEnabled() ? openDayScope() : null, terminalId);
     return cashMovements.filter(m => {
       const belongsToTerminal = terminalReferenceMatches(terminalAliases, isDefaultTerminal, m.terminalId, (m as any).source_terminal_id);
-      if (!belongsToTerminal) return false;
+      if (!belongsToTerminal && !recoveredMember(m)) return false;
       if ((m as any).zReportId) return false;
       if (isRecoveredOperation(m)) return true;
 
@@ -12908,6 +12909,7 @@ const AppContent: React.FC = () => {
       const terminalKey = normalizeTerminalId(terminalId);
       const terminalAliases = getTerminalReferenceKeys(terminalId);
       const isDefaultTerminal = terminalAliases.has('t1') || terminalKey === 't1';
+      const recoveredMember = openDayMemberForTerminal(openDayEnabled() ? openDayScope() : null, terminalId);
       const belongsToCurrentTerminal = (...values: Array<string | null | undefined>) =>
         terminalReferenceMatches(terminalAliases, isDefaultTerminal, ...values);
 
@@ -12941,7 +12943,7 @@ const AppContent: React.FC = () => {
       const terminalTransactions = reportTransactionIds
         ? transactionSource
           .filter(t => reportTransactionIds.has(t.id))
-          .filter(t => belongsToCurrentTerminal(t.terminalId, t.source_terminal_id))
+          .filter(t => (belongsToCurrentTerminal(t.terminalId, t.source_terminal_id) || recoveredMember(t)))
           .filter(t => !t.zReportId || t.zReportId === replacementReportId)
           .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())
         : pendingTransactions;
@@ -12949,14 +12951,14 @@ const AppContent: React.FC = () => {
       const terminalCashMovements = reportMovementIds
         ? cashMovements
           .filter(m => reportMovementIds.has(m.id))
-          .filter(m => belongsToCurrentTerminal(m.terminalId, (m as any).source_terminal_id))
+          .filter(m => (belongsToCurrentTerminal(m.terminalId, (m as any).source_terminal_id) || recoveredMember(m)))
         : pendingCashMovements;
 
       const terminalCollections = reportCollectionIds
         ? collections
           .filter(c => reportCollectionIds.has(c.id))
-          .filter(c => belongsToCurrentTerminal(c.terminalId, (c as any).source_terminal_id))
-        : collections.filter(c => belongsToCurrentTerminal(c.terminalId, (c as any).source_terminal_id) && !c.zReportId);
+          .filter(c => (belongsToCurrentTerminal(c.terminalId, (c as any).source_terminal_id) || recoveredMember(c)))
+        : collections.filter(c => (belongsToCurrentTerminal(c.terminalId, (c as any).source_terminal_id) || recoveredMember(c)) && !c.zReportId);
 
       // Final fail-safe: the modal may have opened while a delayed sync was
       // re-delivering a transaction. Never silently remove rows from a close
