@@ -9,9 +9,21 @@ export type ZSalesViewer = {
   users?: User[];
 };
 
-export function zSalesRole(user: User | null | undefined, roles: RoleDefinition[]) {
+// The authenticated object can outlive an ERP refresh. Deny until a new
+// login if the current user was disabled, removed or assigned another role.
+export function zSalesRole(user: User | null | undefined, roles: RoleDefinition[], users: User[] = []) {
   if (!user?.id || user.isActive === false) return;
-  return roles.find(role => role.id === (user.roleId || user.role) && role.isActive !== false);
+  const current = users.filter(candidate => candidate.id === user.id);
+  if (current.length !== 1 || current[0].isActive === false) return;
+  const id = current[0].roleId || current[0].role;
+  if (!id || id !== (user.roleId || user.role)) return;
+  const matches = roles.filter(role => role.id === id);
+  return matches.length === 1 && matches[0].isActive !== false ? matches[0] : undefined;
+}
+
+export function canRepeatZ(role?: RoleDefinition) {
+  return !!role && role.isActive !== false && Array.isArray(role.permissions)
+    && (role.permissions.includes('ALL') || role.permissions.includes('POS_REPEAT_Z_REPORT'));
 }
 
 // A saved Z and its old per-user switches are never an authorization source.
@@ -53,8 +65,7 @@ function archivedMembers(report: ZReport, transactions: Transaction[], viewer: Z
   const expected = members && new Set(members);
   const terminal = zSalesTerminal(viewer);
   const rows = transactions.filter(tx => tx.zReportId === report.id &&
-    (tx.terminalId ? zSalesTerminal({ ...viewer, terminalId: tx.terminalId }) === terminal :
-      terminal?.id === 'T1') && (!expected || expected.has(tx.id)));
+    tx.terminalId && zSalesTerminal({ ...viewer, terminalId: tx.terminalId }) === terminal && (!expected || expected.has(tx.id)));
   if (rows.length !== report.transactionCount || new Set(rows.map(tx => tx.id)).size !== rows.length ||
       (expected && expected.size !== rows.length)) return null;
   return rows;

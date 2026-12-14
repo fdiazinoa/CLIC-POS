@@ -37,6 +37,7 @@ interface ZReportDashboardProps {
    onReconcileDay: () => Promise<void>;
    onConfirmClose: (cashCounted: number, notes: string, reportData?: any) => Promise<void> | void;
    terminalId?: string;
+   salesTerminalId?: string;
    collections: Collection[];
 }
 
@@ -103,7 +104,7 @@ type AndroidZKeypadTarget =
    | { kind: 'DENOMINATION'; currencyCode: string; denominationKey: string; title: string }
    | { kind: 'PAYMENT_METHOD'; methodKey: string; title: string };
 
-const ZReportDashboard: React.FC<ZReportDashboardProps> = ({ transactions, cashMovements, config, userName, currentUser, roles, users, onClose, onConfirmClose, onReconcileDay, terminalId, collections }) => {
+const ZReportDashboard: React.FC<ZReportDashboardProps> = ({ transactions, cashMovements, config, userName, currentUser, roles, users, onClose, onConfirmClose, onReconcileDay, terminalId, salesTerminalId, collections }) => {
    const isAndroid = Capacitor.getPlatform() === 'android';
    const [cashCountedByCurrency, setCashCountedByCurrency] = useState<Record<string, string>>({});
    const [denominationCounts, setDenominationCounts] = useState<Record<string, Record<string, string>>>({});
@@ -549,7 +550,7 @@ const ZReportDashboard: React.FC<ZReportDashboardProps> = ({ transactions, cashM
    };
 
    if (showHistory) {
-      return <ZReportHistory config={config} users={users} currentUser={currentUser} roles={roles} activeTerminalId={currentTerminalId} salesTerminalId={terminalId} onRepeatReport={handleRepeatReportFromHistory} onClose={() => setShowHistory(false)} />;
+      return <ZReportHistory config={config} users={users} currentUser={currentUser} roles={roles} activeTerminalId={currentTerminalId} salesTerminalId={salesTerminalId} onRepeatReport={handleRepeatReportFromHistory} onClose={() => setShowHistory(false)} />;
    }
 
    return (
@@ -640,8 +641,8 @@ const ZReportDashboard: React.FC<ZReportDashboardProps> = ({ transactions, cashM
             {/* Summary Cards */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
 
-               {!isBlindClose && <ZSalesPanel config={config} terminalId={terminalId} users={users}
-                  role={zSalesRole(currentUser, roles)} transactions={filteredTransactions} currency={baseCurrencyCode} />}
+               {!isBlindClose && <ZSalesPanel config={config} terminalId={salesTerminalId} users={users}
+                  role={zSalesRole(currentUser, roles, users)} transactions={filteredTransactions} currency={baseCurrencyCode} />}
                {/* KPI Summary Card */}
                {!isBlindClose && (
                   <div className="grid grid-cols-1 gap-6 md:col-span-2 lg:grid-cols-2">

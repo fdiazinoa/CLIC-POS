@@ -13194,7 +13194,10 @@ const AppContent: React.FC = () => {
         console.log(`🖨️ Cierre Z ${newZReport.sequenceNumber}: enviando impresión automática a la impresora de tickets.`);
         try {
           const printed = await ThermalPrinterService.printZReport(newZReport, hiddenModules, config, {
-            sales: zSalesOutput({ config, terminalId, role: zSalesRole(currentUser, roles), users }, 'print', terminalTransactions),
+            sales: zSalesOutput({
+              config, terminalId: getCurrentTerminal()?.id === terminalId ? terminalId : undefined,
+              role: zSalesRole(currentUser, roles, users), users,
+            }, 'print', terminalTransactions),
             terminalId,
             preferredPrinterId,
             jobType: 'TICKET',
@@ -14865,6 +14868,7 @@ const AppContent: React.FC = () => {
       case 'SETTINGS':
         return (
           <Settings
+            salesTerminalId={getCurrentTerminal()?.id}
             config={config}
             onOpenAttendance={() => setCurrentView('ATTENDANCE')}
             users={users}
@@ -14951,6 +14955,7 @@ const AppContent: React.FC = () => {
       case 'SETTINGS_SYNC':
         return (
           <Settings
+            salesTerminalId={getCurrentTerminal()?.id}
             config={config}
             onOpenAttendance={() => setCurrentView('ATTENDANCE')}
             users={users}
@@ -15176,6 +15181,7 @@ const AppContent: React.FC = () => {
 
           return (
             <ZReportDashboard
+              salesTerminalId={getCurrentTerminal()?.id}
               users={users}
               transactions={terminalTransactions}
               cashMovements={terminalMovements}

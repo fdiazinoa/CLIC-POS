@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Printer, X } from 'lucide-react';
 import ZSalesPanel from './ZSalesPanel';
-import { withoutZSales, zSalesOutput, zSalesRole } from '../utils/zSalesOutput';
+import { canRepeatZ, withoutZSales, zSalesOutput, zSalesRole } from '../utils/zSalesOutput';
 import type { BusinessConfig, CashMovement, Transaction, ZReport, User, RoleDefinition } from '../types';
 import { db } from '../utils/db';
 import { buildPosReportDocument, filterPosReportSource, localDate, POS_REPORT_NAMES, validReportDates } from '../utils/posReports';
@@ -16,7 +16,7 @@ interface Props {
   config: BusinessConfig;
   transactions: Transaction[];
   terminalId?: string;
-  canReprintZ: boolean;
+  salesTerminalId?: string;
   users?: User[];
   currentUser?: User | null;
   roles?: RoleDefinition[];
@@ -34,8 +34,9 @@ const REPORT_DESCRIPTIONS: Record<PosReportKind, string> = {
   Z_HISTORY: 'Consultar y reimprimir cierres',
 };
 
-const PosReports: React.FC<Props> = ({ config, transactions, terminalId, canReprintZ, onClose, users, currentUser, roles = [] }) => {
-  const role = zSalesRole(currentUser, roles);
+const PosReports: React.FC<Props> = ({ config, transactions, terminalId, salesTerminalId, onClose, users, currentUser, roles = [] }) => {
+  const role = zSalesRole(currentUser, roles, users);
+  const canReprintZ = canRepeatZ(role);
   const hiddenModules = role?.zReportConfig?.hiddenModules || [];
   const [archive, setArchive] = useState<Transaction[]>([]);
   const [kind, setKind] = useState<PosReportKind>('SALES');
@@ -88,7 +89,7 @@ const PosReports: React.FC<Props> = ({ config, transactions, terminalId, canRepr
     setPrinting(true);
     try {
       if (report) await ThermalPrinterService.printZReport(report, hiddenModules, config, {
-        terminalId, sales: zSalesOutput({ config, terminalId, role, users }, 'print', archive, report),
+        terminalId: salesTerminalId, sales: zSalesOutput({ config, terminalId: salesTerminalId, role, users }, 'print', archive, report),
       });
       else if (document) await printPosReport(document, config, terminalId);
     } finally { setPrinting(false); }
@@ -116,11 +117,11 @@ const PosReports: React.FC<Props> = ({ config, transactions, terminalId, canRepr
       {error && <p role="alert" className="text-red-700">{error}</p>}
       {presentation.error && <p role="alert" className="text-red-700">No se puede imprimir este informe: {presentation.error}</p>}
       {loading ? <p role="status">Cargando informes…</p> : !error && !presentation.error && valid && (kind === 'Z_HISTORY' ?
-        <div className="space-y-3">{filtered.reports.length === 0 && <p>No hay cierres Z en este período.</p>}{filtered.reports.map(report => <article key={report.id} className="rounded-2xl border border-slate-200 bg-white p-4">
+        canReprintZ && <div className="space-y-3">{filtered.reports.length === 0 && <p>No hay cierres Z en este período.</p>}{filtered.reports.map(report => <article key={report.id} className="rounded-2xl border border-slate-200 bg-white p-4">
           <h2 className="font-bold">{report.sequenceNumber} · {resolveTerminalDisplayName(report.terminalId, config.terminals)}</h2>
           <p className="text-sm text-slate-600">{new Date(report.closedAt).toLocaleString()} · {report.closedByUserName} · {report.transactionCount} tickets</p>
           <details className="mt-3"><summary className="cursor-pointer text-sm font-bold">Vista previa del cierre guardado</summary><iframe title={`Vista previa ${report.sequenceNumber}`} sandbox="" srcDoc={generateZReportReceipt(withoutZSales(report), hiddenModules, config)} className="mt-3 h-96 w-full rounded-xl border border-slate-200 bg-white" /></details>
-          <ZSalesPanel config={config} terminalId={terminalId} users={users} role={role} report={report}
+          <ZSalesPanel config={config} terminalId={salesTerminalId} users={users} role={role} report={report}
             transactions={archive} currency={report.baseCurrency} />
           <button type="button" disabled={!ready || !canReprintZ} onClick={() => void print(report)} className="mt-3 rounded-xl bg-blue-700 px-4 py-2 font-bold text-white disabled:opacity-50">{printing ? 'Enviando…' : 'Reimprimir cierre Z'}</button>
         </article>)}</div> :
