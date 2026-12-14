@@ -209,6 +209,8 @@ export class LargeMasterSyncV3OperationalCatalog {
       name,
       description: optionalString(article.description),
       price: sale.price,
+      ...(typeof article.cost === 'number' && Number.isFinite(article.cost) && article.cost >= 0
+        ? { cost: article.cost } : {}),
       category: stringValue(article.category),
       posCategoryId: optionalString(article.posCategoryId),
       familyId: optionalString(article.familyId),
