@@ -50,6 +50,11 @@ import { createV3Progress, type V3Progress } from './services/sync/LargeMasterSy
 import LargeMasterSyncV3SetupProgress from './components/LargeMasterSyncV3SetupProgress';
 import { forwardedSetupCredentialSource, isolateCandidateSetupConfig,
   resolveSetupRegisterCredentials } from './services/sync/LargeMasterSyncV3SetupCredentials';
+import { attachOpenDayReview } from './services/recovery/OpenDayReview';
+import { OpenDayGate } from './components/OpenDayGate';
+import { openDayEnabled, openDayScope } from './services/recovery/OpenDayFlag';
+import { isCashCollectionDocument } from './utils/zReportCollections';
+import { belongsToOpenDay, openDayMemberForTerminal, pendingDay, checkRecoveredClose, needsErpCheck } from './services/recovery/CommercialOpenDay';
 import AutomaticRecoveryDialog from './components/AutomaticRecoveryDialog';
 import type { RecoveryCloseInput } from './services/recovery/RecoveryCloseController';
 import { originalProvenance } from './services/recovery/RecoveryRuntime';
@@ -2316,6 +2321,7 @@ const AppContent: React.FC = () => {
   const currentUserRef = useRef<User | null>(null);
   const requestCloseTableMapRef = useRef<() => void>(() => {});
   const [scanTargetTicketId, setScanTargetTicketId] = useState<string | null>(null); // NEW: Auto-select ticket from scan
+  const [verifiedOpenDay, setVerifiedOpenDay] = useState<string | null>(null);
   const [restoringHistory, setRestoringHistory] = useState(false);
   const [v3SetupProgress, setV3SetupProgress] = useState<V3Progress | null>(null);
   const v3ProgressCleanupRef = useRef<(() => void) | null>(null);
@@ -4740,7 +4746,36 @@ const AppContent: React.FC = () => {
   const [clientMasterDiagnostic, setClientMasterDiagnostic] = useState({ phase: 'BOOT_LOADING', code: '' });
   const clientOperationalResolverRef = useRef<ReturnType<typeof createOperationalMasterResolver> | null>(null);
   const clientLocalIpsRef = useRef<string[] | null>(null);
-  const [collections, setCollections] = useState<Collection[]>([]);
+  const [storedCollections, setCollections] = useState<Collection[]>([]);
+  const commercialCollections = openDayEnabled() && isErpManagedPosUserRuntime();
+  const collections = useMemo(() => commercialCollections ? storedCollections.filter(isCashCollectionDocument)
+    : storedCollections, [storedCollections, commercialCollections]);
+  const recoveredDay = useMemo(() => ({transactions, cashMovements, collections}), [transactions, cashMovements, collections]);
+  const pendingRecovery = useMemo(() => commercialCollections && !!verifiedOpenDay &&
+    pendingDay(recoveredDay).length > 0, [commercialCollections, verifiedOpenDay, recoveredDay]);
+  const activeReview = useRef<Promise<void> | null>(null);
+  const reconcileDay = useCallback(async () => {
+    if (!pendingRecovery || !verifiedOpenDay || verifiedOpenDay !== openDayScope().key) throw Error('OPEN_DAY_SCOPE');
+    if (activeReview.current) return activeReview.current;
+    const task = checkRecoveredClose(dbAdapter, recoveredDay, {scope: openDayScope, fetch: () => apiSyncAdapter.fetchOpenDay()})
+      .then(changes => {
+        if (openDayScope().key !== verifiedOpenDay) throw Error('OPEN_DAY_SCOPE');
+        const refresh = <T extends {id: string; zReportId?: string}>(rows: T[], updates: T[]) => rows.map(row =>
+          !row.zReportId && belongsToOpenDay(row, verifiedOpenDay) && needsErpCheck(row, true)
+            ? updates.find(update => update.id === row.id) ?? row : row);
+        if (changes.transactions.length) setTransactions(rows => refresh(rows, changes.transactions));
+        if (changes.cashMovements.length) setCashMovements(rows => refresh(rows, changes.cashMovements));
+        if (changes.collections.length) setCollections(rows => refresh(rows, changes.collections));
+      });
+    activeReview.current = task;
+    try { await task; } finally { activeReview.current = null; }
+  }, [pendingRecovery, recoveredDay, verifiedOpenDay]);
+
+  useEffect(() => {
+    if (!pendingRecovery) return;
+    return attachOpenDayReview(backgroundSyncManager, window,
+      () => navigator.onLine && !isPosSaleActive(), reconcileDay);
+  }, [pendingRecovery, reconcileDay]);
   const [activeRoomId, setActiveRoomId] = useState<string>('');
   const [activeRoomId2, setActiveRoomId2] = useState<string>(''); // For backward compatibility if needed
   const [supplierProductPrices, setSupplierProductPrices] = useState<any[]>([]);
@@ -5739,7 +5774,7 @@ const AppContent: React.FC = () => {
   const getPendingTransactionsForTerminal = (terminalId: string) => {
     const terminalAliases = getTerminalReferenceKeys(terminalId);
     return selectPendingSessionTransactions(transactions,terminalAliases,
-      durableClosedMembershipIds);
+      durableClosedMembershipIds, openDayMemberForTerminal(openDayEnabled() ? openDayScope() : null, terminalId));
   };
 
   const getPendingCashMovementsForTerminal = (terminalId: string) => {
@@ -5747,9 +5782,10 @@ const AppContent: React.FC = () => {
     const isDefaultTerminal = terminalAliases.has('t1');
     const latestCloseTs = getLatestZCloseTimestamp(terminalId);
 
+    const recoveredMember = openDayMemberForTerminal(openDayEnabled() ? openDayScope() : null, terminalId);
     return cashMovements.filter(m => {
       const belongsToTerminal = terminalReferenceMatches(terminalAliases, isDefaultTerminal, m.terminalId, (m as any).source_terminal_id);
-      if (!belongsToTerminal) return false;
+      if (!belongsToTerminal && !recoveredMember(m)) return false;
       if ((m as any).zReportId) return false;
       if (isRecoveredOperation(m)) return true;
 
@@ -9928,6 +9964,7 @@ const AppContent: React.FC = () => {
         companyId: setupResult?.companyId || null,
         storeId: setupResult?.storeId || null,
       });
+      if (isErpDirectBinding) setVerifiedOpenDay(null);
       if (isSlave) clearClientBindingRecovery();
       localStorage.removeItem(TERMINAL_SETUP_PENDING_KEY);
       localStorage.setItem(TERMINAL_BINDING_STATUS_KEY, 'BOUND');
@@ -12873,8 +12910,11 @@ const AppContent: React.FC = () => {
 
     // Route the whole recovered jornada before the legacy closure's effects/finally block.
     const recoveryAliases = originalProvenance().terminalIds;
+    const commercialScope = openDayEnabled() ? openDayScope().key : '';
+    const needsOriginalRecovery = (row: unknown) =>
+      isRecoveredOperation(row) && !belongsToOpenDay(row, commercialScope);
     const hasRecovered = [...transactions, ...cashMovements, ...collections].some(operation =>
-      !(operation as any).zReportId && isRecoveredOperation(operation) &&
+      !(operation as any).zReportId && needsOriginalRecovery(operation) &&
       (operation.terminalId === terminalId || recoveryAliases.includes(operation.terminalId || ''))
     );
     if (hasRecovered) {
@@ -12896,6 +12936,7 @@ const AppContent: React.FC = () => {
       const terminalKey = normalizeTerminalId(terminalId);
       const terminalAliases = getTerminalReferenceKeys(terminalId);
       const isDefaultTerminal = terminalAliases.has('t1') || terminalKey === 't1';
+      const recoveredMember = openDayMemberForTerminal(openDayEnabled() ? openDayScope() : null, terminalId);
       const belongsToCurrentTerminal = (...values: Array<string | null | undefined>) =>
         terminalReferenceMatches(terminalAliases, isDefaultTerminal, ...values);
 
@@ -12929,7 +12970,7 @@ const AppContent: React.FC = () => {
       const terminalTransactions = reportTransactionIds
         ? transactionSource
           .filter(t => reportTransactionIds.has(t.id))
-          .filter(t => belongsToCurrentTerminal(t.terminalId, t.source_terminal_id))
+          .filter(t => (belongsToCurrentTerminal(t.terminalId, t.source_terminal_id) || recoveredMember(t)))
           .filter(t => !t.zReportId || t.zReportId === replacementReportId)
           .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())
         : pendingTransactions;
@@ -12937,14 +12978,17 @@ const AppContent: React.FC = () => {
       const terminalCashMovements = reportMovementIds
         ? cashMovements
           .filter(m => reportMovementIds.has(m.id))
-          .filter(m => belongsToCurrentTerminal(m.terminalId, (m as any).source_terminal_id))
+          .filter(m => (belongsToCurrentTerminal(m.terminalId, (m as any).source_terminal_id) || recoveredMember(m)))
         : pendingCashMovements;
 
       const terminalCollections = reportCollectionIds
         ? collections
           .filter(c => reportCollectionIds.has(c.id))
-          .filter(c => belongsToCurrentTerminal(c.terminalId, (c as any).source_terminal_id))
-        : collections.filter(c => belongsToCurrentTerminal(c.terminalId, (c as any).source_terminal_id) && !c.zReportId);
+          .filter(c => (belongsToCurrentTerminal(c.terminalId, (c as any).source_terminal_id) || recoveredMember(c)))
+        : collections.filter(c => (belongsToCurrentTerminal(c.terminalId, (c as any).source_terminal_id) || recoveredMember(c)) && !c.zReportId);
+
+      if (pendingDay({transactions:terminalTransactions, cashMovements:terminalCashMovements, collections:terminalCollections}).length)
+        throw Error('OPEN_DAY_PENDING_APPLICATION');
 
       // Final fail-safe: the modal may have opened while a delayed sync was
       // re-delivering a transaction. Never silently remove rows from a close
@@ -12974,11 +13018,19 @@ const AppContent: React.FC = () => {
         }
       }
 
-      if ([...terminalTransactions, ...terminalCashMovements, ...terminalCollections].some(isRecoveredOperation)) {
+      if ([...terminalTransactions, ...terminalCashMovements, ...terminalCollections].some(needsOriginalRecovery)) {
         alert('La jornada contiene movimientos recuperados cuya cobertura todavía no ha sido confirmada por ERP. No se puede autorizar un cierre exacto.');
         return;
       }
 
+      if (commercialScope && resolveSyncTarget().kind === 'ERP_ACTIVE') {
+        try {
+          await backgroundSyncManager.retainClosingCollections(terminalCollections);
+        } catch {
+          alert('No se pudieron conservar los cobros pendientes. No se generó el cierre Z. Reintenta antes de continuar.');
+          return;
+        }
+      }
       if (!replacementReportId) {
         reservedCloseTransactionIds = terminalTransactions.map(transaction => transaction.id);
         reserveClosingTransactionIds(reservedCloseTransactionIds);
@@ -13094,6 +13146,7 @@ const AppContent: React.FC = () => {
 
       const newZReport: ZReport & Record<string, any> = {
         ...nativeZContent,
+        ...(commercialScope && resolveSyncTarget().kind === 'ERP_ACTIVE' && !replacementReportId ? { openDayVersion: 1 } : {}),
         recoveryMemberIds: {
           transactions: terminalTransactions.map(t => t.id),
           cashMovements: terminalCashMovements.map(m => m.id),
@@ -15092,6 +15145,7 @@ const AppContent: React.FC = () => {
               userName={currentUser?.name || ''}
               currentUser={currentUser}
               roles={roles}
+              onReconcileDay={reconcileDay}
               onConfirmClose={handleZReport}
               terminalId={currentTerminalId}
               onClose={() => {
@@ -16208,6 +16262,24 @@ const AppContent: React.FC = () => {
         <p className="text-gray-500 mt-2">Sincronizando usuarios y permisos</p>
       </div>
     );
+  }
+
+  if (openDayEnabled() && isErpManagedPosUserRuntime() && !restoringHistory
+    && !['ACTIVATION', 'TERMINAL_MODE_SELECTOR', 'SETUP', 'TERMINAL_PAIRING'].includes(currentView)
+    && getCurrentTerminal() && getCurrentDeviceRole() === DeviceRole.STANDARD_POS
+    && resolveSyncTarget().kind !== 'POS_MASTER') {
+    const scopeKey = openDayScope().key;
+    if (verifiedOpenDay !== scopeKey) {
+      return <OpenDayGate key={scopeKey} scopeKey={scopeKey} onReady={day => {
+        if (day) {
+          setTransactions(day.transactions);
+          setCashMovements(day.cashMovements);
+          setCollections(day.collections);
+          writeCriticalCollectionsMirror(parkedTickets, day.cashMovements);
+        }
+        setVerifiedOpenDay(scopeKey);
+      }} />;
+    }
   }
 
   const allowsViewportScroll = currentView === 'SETTINGS' || currentView === 'TERMINAL_PAIRING' || currentView === 'LOGIN';

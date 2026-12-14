@@ -1,3 +1,4 @@
+import { openDayApprovalGuard } from '../../recovery/CommercialOpenDay';
 import { ATTENDANCE_COLLECTION, validateAttendanceRecord } from '../../attendance/LocalAttendance';
 import type {
     DatabaseAdapter,
@@ -646,6 +647,8 @@ export class IndexedDBAdapter implements DatabaseAdapter {
                 const checks = documents.filter(row => requireAbsent || row.requireAbsent || row.expectedDocument !== undefined);
                 let pending = checks.length;
                 const publish = () => {
+                    try { openDayApprovalGuard(documents)?.(); }
+                    catch (error) { failure = error as Error; tx.abort(); return; }
                     if (failure) return;
                     const finish = (retained: unknown[] = []) => {
                         for (const name of replaceCollections) tx.objectStore(name).clear();

@@ -1,3 +1,4 @@
+import { openDayEnabled } from '../recovery/OpenDayFlag';
 import { posSecurityV2SetupHeaders } from './PosSecurityV2Transport';
 import { receivePosSecurityV2 } from './PosSecurityV2Sync';
 import { openArticleFormatsRuntime } from '../articleFormats/runtime';
@@ -6475,6 +6476,7 @@ class SyncManager {
      * Now uses API instead of localStorage
      */
     async pushCatalog(collection: SyncableCollection): Promise<void> {
+        if (collection === 'collections' && openDayEnabled() && syncPolicy.targetKind() === 'ERP_ACTIVE') return;
         if (this.isDisabled) return;
 
         if (!permissionService.isMasterTerminal() && collection !== 'internalSequences') {
@@ -6758,6 +6760,9 @@ class SyncManager {
         await waitForBackgroundSyncWindow();
         if (this.isDisabled) return 0;
         const target = syncPolicy.resolve();
+        // ERP 'collections' is the same product_groups alias already pulled as 'categories'.
+        // Never replace drawer receipts with the catalog on full or delta sync.
+        if (collection === 'collections' && openDayEnabled() && target.kind === 'ERP_ACTIVE') return 0;
         assertLegacyMasterPullAllowed(collection, target.kind);
         if (target.kind === 'POS_CLOUD_STAGING') {
             logSkippedNonMasterPull(collection, target.kind, 'POS_CLOUD_STAGING_PULL_BLOCKED');
