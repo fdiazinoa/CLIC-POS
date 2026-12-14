@@ -540,6 +540,7 @@ class TransactionService {
             pendingBalance: data.pendingBalance,
             dueDate: data.dueDate,
             ...(isV3FinancialDocument(data)&&data.currency==='DOP'?{currency:data.currency}:{}),
+            ...(data.currency === 'DOP' && data.items?.some(line => line.tariffConversion) ? { exchangeRate: 1 } : {}),
             settlementCurrencyCode: data.settlementCurrencyCode,
             settlementExchangeRate: data.settlementExchangeRate,
             settlementReceivedOriginal: data.settlementReceivedOriginal,
