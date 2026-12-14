@@ -1,3 +1,4 @@
+import { salesEmptyText, salesRowLabel, salesRowStats, type ZSalesOutput } from '../../../utils/zSalesOutput';
 import { BusinessConfig, ZReport } from '../../../types';
 import { resolveTerminalDisplayName } from '../../../utils/transactionHistoryPresentation';
 import { getCloseReceiptSummary, closeTaxLabel } from '../../../utils/closeReceiptSummary';
@@ -7,6 +8,7 @@ export const generateZReportReceipt = (
   report: ZReport,
   hiddenModules: string[] = [],
   config?: BusinessConfig,
+  sales: ZSalesOutput = [],
 ): string => {
   const width = '80mm'; // Standard thermal paper width
   const isXReport = (report as any).reportType === 'X';
@@ -249,6 +251,14 @@ export const generateZReportReceipt = (
           <span class="bold">${formatCurrency(stats.advancementsTotal || 0)}</span>
         </div>
       ` : ''}
+
+      ${sales.map(({ label, rows }) => `
+        <div class="section-title">${escapeLabel(label.toUpperCase())}</div>
+        ${rows?.map(row => `
+          <div class="bold" style="overflow-wrap:anywhere">${escapeLabel(salesRowLabel(row))}</div>
+          <div class="row"><span>${escapeLabel(salesRowStats(row))}</span><span>${formatCurrency(row.netSales)}</span></div>
+        `).join('') || `<div>${salesEmptyText(rows)}</div>`}
+      `).join('')}
 
       ${enabledSections.has('SELLER_SUMMARY') ? `
         <div class="section-title">RESUMEN X VENDEDOR</div>

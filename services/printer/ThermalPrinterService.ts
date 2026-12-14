@@ -2,6 +2,7 @@ import { runPrintTask } from './PrintFeedback';
 import { notifyBrowserPrint } from './BrowserPrint';
 import { ZReport, BusinessConfig } from '../../types';
 import { buildEscPosZReportPayload } from './EscPosFormatter';
+import { withoutZSales, type ZSalesOutput } from '../../utils/zSalesOutput';
 import { generateZReportReceipt } from './templates/ZReportReceipt';
 import { PrintRouterService } from './PrintRouterService';
 import { shouldSuppressBrowserPrintFallback } from './PrintRuntime';
@@ -17,7 +18,7 @@ const ThermalPrinterServiceInternal = {
         report: ZReport,
         hiddenModules: string[] = [],
         config?: BusinessConfig,
-        options?: { terminalId?: string; preferredPrinterId?: string; jobType?: string }
+        options?: { terminalId?: string; preferredPrinterId?: string; jobType?: string; sales?: ZSalesOutput }
     ): Promise<boolean> => {
         try {
             console.log("🖨️ Starting Thermal Print Job for Z-Report:", report.sequenceNumber);
@@ -26,10 +27,12 @@ const ThermalPrinterServiceInternal = {
             // non-ISO currency symbols in baseCurrency, so HTML fallback must never
             // block the native thermal payload.
             const runtimeConfig = config || ({ terminals: [], availablePrinters: [] } as BusinessConfig);
-            const escPosBase64 = buildEscPosZReportPayload(report, hiddenModules, config);
             const isXReport = (report as any).reportType === 'X';
+            const receipt = isXReport ? report : withoutZSales(report);
+            const sales = isXReport ? undefined : options?.sales;
+            const escPosBase64 = buildEscPosZReportPayload(receipt, hiddenModules, config, sales);
             const copies = resolveConfiguredPrintCopies(runtimeConfig, isXReport ? 'xReport' : 'zReport');
-            const buildReceiptHtml = () => generateZReportReceipt(report, hiddenModules, config);
+            const buildReceiptHtml = () => generateZReportReceipt(receipt, hiddenModules, config, sales);
 
             let printedSilently = false;
 
