@@ -1,3 +1,4 @@
+import { fiscalClockNotice } from './FiscalClockNotice';
 import { markSettingsReturnQa, measureSettingsReturnQa } from '../../settingsReturnQaTrace';
 import {validOrdinaryReturnReference,originalReferencePendingCode} from './FiscalReturnV1';
 import {verifyReturnStatus,returnStatusMessage} from './FiscalReturnStatus';
@@ -86,6 +87,7 @@ export function createFiscalWorkflowV2Client({localSigningProbeEnabled=LOCAL_SIG
  let offlinePrefetch:Promise<void>|null=null;
  const retirements=new Map<string,Promise<FiscalRetirementRecord>>();
  const refills=new Map<string,Promise<void>>();const inFlight=new Map<string,Promise<FiscalWorkflowStateV2>>();let cursor='',generation=0;let currentAuthority:{fingerprint:string;authorityHash:string;expires:number}|null=null;
+ let leaseClockSampleAt = -Infinity;
  let leasePreparationError:string|null=null,allocationPreparationError:string|null=null,allocationPrefetch:Promise<void>|null=null;
  let discovering:{key:string;promise:Promise<void>}|null=null;
  const authorityFingerprint=(auth:ReturnType<typeof readAuth>)=>json([auth.base,auth.headers,(auth as any).fingerprint||null]);
@@ -190,8 +192,10 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
    return preparationError?{reason:/DISABLED/.test(preparationError)?'PREPARATION_DISABLED':'PREPARATION_FAILED',code:preparationError}:{reason:'MISSING_AUTHORIZATION'};
   }catch(error){const code=error instanceof Error?error.message:'OFFLINE_FISCAL_PREPARATION_FAILED';return {reason:/OPERATION_REUSED/.test(code)?'PREPARATION_RETRY_REQUIRED':/CLOCK_ROLLBACK/.test(code)?'CLOCK_ROLLBACK':/RANGE_EXPIRED/.test(code)?'FISCAL_RANGE_EXPIRED':/RANGE_EXHAUSTED/.test(code)?'FISCAL_RANGE_EXHAUSTED':/REVOKED/.test(code)?'AUTHORITY_REVOKED':'AUTHORITY_CHANGED',code};}
  },
+ clockNotice(){return fiscalClockNotice(allocationPreparationError,leasePreparationError);},
  async prepareOfflineAuthority():Promise<void>{
   await this.prefetchOfflineAllocation().catch(()=>undefined);
+  if(allocationPreparationError?.startsWith('OFFLINE_FISCAL_CLOCK_'))return;
   try{if(await store()?.offlineAllocation?.(await readOfflineAuthority()))return;}catch{/* V1 still checks its own unchanged authority. */}
   await this.prefetchOfflineLease();
  },
@@ -461,13 +465,29 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
   if(offlinePrefetch)return offlinePrefetch;
   offlinePrefetch=(async()=>{
    const native=store();if(!native?.saveOfflineLeasePage||!native.offlineLease||!native.offlineLeasePermitCount)return;
-   const authority=await readOfflineAuthority(),existing=await native.offlineLease(authority),epoch=generation;
-   if(existing&&await native.offlineLeasePermitCount(existing.leaseId)===existing.saleCapacity
-    &&await native.offlineLeasePermitCount(existing.leaseId,true)>Math.min(16,existing.saleCapacity/4))return;
+   const authority=await readOfflineAuthority(),epoch=generation;
+   let needsClock=false;
+   const existing=await native.offlineLease(authority).catch((error: unknown)=>{
+     if(!(error instanceof Error) || error.message!=='OFFLINE_FISCAL_CLOCK_INVALID')throw error;
+     needsClock=true;
+     return native.offlineLease!(authority,true);
+   });
+   const full=existing && await native.offlineLeasePermitCount(existing.leaseId)===existing.saleCapacity
+    && await native.offlineLeasePermitCount(existing.leaseId,true)>Math.min(16,existing.saleCapacity/4);
+   if(full && !needsClock && performance.now()-leaseClockSampleAt<300000)return;
    const captured=readAuth();captured.assertCurrent();
    const capability=(await request('offline-lease/capability',undefined,undefined,ALLOCATION_TIMEOUT_MS)).data;
    if(capability?.schemaVersion!==1||capability.capability!=='OFFLINE_FISCAL_LEASE_V1'||capability.version!==1
     ||!contexts(capability.scope,authority.scope)||capability.policy?.pageSize!==16)fail('OFFLINE_FISCAL_LEASE_DISABLED');
+   // Reuse the authenticated capability time without requesting a new permit pool.
+   if(full && existing && Date.parse(capability.serverTime)<Date.parse(existing.validUntil)){
+     captured.assertCurrent();
+     if(epoch!==generation||JSON.stringify(await readOfflineAuthority())!==JSON.stringify(authority))fail('OFFLINE_FISCAL_BINDING_CHANGED');
+     await native.saveOfflineLeasePage(existing,[],authority,capability.serverTime);
+     leaseClockSampleAt=performance.now();
+     leasePreparationError=null;
+     return;
+   }
    const operationKey=fiscalWorkflowScopeKey(authority.scope)+'|offline-lease-v1';
    const loadPermitPages=async(operationId:string)=>{
     let leaseId:string|null=null,page=0;
@@ -500,7 +520,7 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
     operationId=await native.refillOperation(operationKey);
     await loadPermitPages(operationId);
    }
-   await native.savePermits(operationKey,operationId,[]);leasePreparationError=null;
+   await native.savePermits(operationKey,operationId,[]);leaseClockSampleAt=performance.now();leasePreparationError=null;
    if(typeof window!=='undefined')window.dispatchEvent(new CustomEvent('offlineFiscalReserveUpdated'));
   })().catch(async error=>{leasePreparationError=error instanceof Error&&/^[A-Z0-9_]+$/.test(error.message)?error.message:error instanceof Error&&error.name==='AbortError'?'OFFLINE_FISCAL_PREPARATION_TIMEOUT':'OFFLINE_FISCAL_PREPARATION_FAILED';if(typeof console!=='undefined')console.warn('[fiscal] offline lease preparation failed',preparationDiagnostic(error));const code=leasePreparationError;
    // Explicit ERP lease withdrawal is authoritative and durable; anything else is quarantined in memory
@@ -542,7 +562,7 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
   return checkout;
  },
  enabled(){try{const auth=readAuth();auth.assertCurrent();return hasFiscalWorkflowCapability(auth.base,auth.headers);}catch{return false;}},
- invalidate(){generation++;cursor='';currentAuthority=null;lastLocalSigningProbe=null;},
+ invalidate(){generation++;allocationPreparationError=null;leasePreparationError=null;cursor='';currentAuthority=null;lastLocalSigningProbe=null;},
  discover():Promise<void>{
   let auth:ReturnType<typeof readAuth>;try{auth=readAuth();auth.assertCurrent();}catch(error){return Promise.reject(error);}
   probeLocalSigningPreference(auth);

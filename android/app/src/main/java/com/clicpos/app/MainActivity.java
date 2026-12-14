@@ -169,6 +169,12 @@ public class MainActivity extends BridgeActivity {
 
     private class AndroidAppBridge {
         @JavascriptInterface
+        public String fiscalClock() {
+            int boot = android.provider.Settings.Global.getInt(getContentResolver(), "boot_count", -1);
+            return boot + ":" + android.os.SystemClock.elapsedRealtime();
+        }
+
+        @JavascriptInterface
         public boolean isEmulator() {
             String hardware = Build.HARDWARE == null ? "" : Build.HARDWARE.toLowerCase(java.util.Locale.ROOT);
             String product = Build.PRODUCT == null ? "" : Build.PRODUCT.toLowerCase(java.util.Locale.ROOT);

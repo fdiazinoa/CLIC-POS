@@ -81,3 +81,10 @@ test('C1 repair: refill rotation only reacts to explicit rotation signals and re
  const policy=source('services/fiscal/OfflineFiscalFailurePolicy.ts');
  assert.match(policy,/PREPARATION_RETRY_REQUIRED/);
 });
+
+test('an unreadable queue cannot authorize a credential rotation', async () => {
+ await assert.rejects(drainPendingOfflineFiscalPush({
+  count:async()=>{throw Error('queue unavailable');},
+  sendNext:async()=>assert.fail('should not send'),
+ }), /queue unavailable/);
+});

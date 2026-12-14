@@ -30,7 +30,7 @@ const defaultSendNext = async (): Promise<unknown> => {
 };
 
 export const countPendingOfflineFiscalPush = async (): Promise<number> => {
-    try { return await defaultCount(); } catch { return 0; }
+    return defaultCount();
 };
 
 /** Sends at most `maxAttempts` batches (default 3). Stops as soon as a pass does not reduce the queue, so
@@ -41,7 +41,7 @@ export async function drainPendingOfflineFiscalPush(options: OfflineFiscalPushDr
     const sleep = options.sleep || defaultSleep;
     const maxAttempts = Math.max(1, Math.min(3, options.maxAttempts ?? 3));
 
-    let pending = await count().catch(() => 0);
+    let pending = await count();
     if (pending === 0) return { pending: 0, drained: true, attempts: 0 };
 
     let attempts = 0;

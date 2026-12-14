@@ -2393,6 +2393,11 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    const [showTariffSelector, setShowTariffSelector] = useState(false);
    const [productForModifiers, setProductForModifiers] = useState<Product | null>(null);
    const [isReturnMode, setIsReturnMode] = useState(false);
+   const [clockAlert,setClockAlert] = useState(false);
+   const [clockNotice,setClockNotice] = useState(() => fiscalWorkflowV2Client.clockNotice());
+   const [clockFeedback,setClockFeedback] = useState('');
+   const [clockBusy,setClockBusy] = useState(false);
+   const clockAction = useRef(false);
    const [errorToast, setErrorToast] = useState<string | null>(null);
    useEffect(() => {
       if (!errorToast) return;
@@ -7676,9 +7681,74 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    const fiscalCheckoutOperationRef=useRef<string|null>(null);
    const paymentFractionPartProofRef=useRef<{receiptId:string;operationId:string}|null>(null);
    useEffect(()=>{if(cart.length===0)fiscalCheckoutOperationRef.current=null;},[cart.length]);
+   const refreshFiscalDate = async () => {
+      await fiscalWorkflowV2Client.prepareOfflineAuthority().catch(() => undefined);
+      setClockNotice(fiscalWorkflowV2Client.clockNotice());
+   };
+   const handleClockAction = async (renew: boolean) => {
+      if (clockAction.current) return;
+      if (renew && (!hasPermission('SETTINGS_ACCESS') || !clockNotice.reauthorize || showPaymentModal || cart.length)) return;
+      clockAction.current = true;
+      setClockBusy(true);
+      setClockFeedback('');
+      try {
+         if (!renew) {
+            await refreshFiscalDate();
+            return;
+         }
+         if (!await clicConfirm('¿Reautorizar esta terminal con el ERP? Puede sincronizar ventas pendientes y renovar la reserva fiscal.')) return;
+         const { reauthorizeTerminal } = await import('../services/sync/TerminalReauthorizationService');
+         const result = await reauthorizeTerminal();
+         setClockNotice(fiscalWorkflowV2Client.clockNotice());
+         if (!result.ok) {
+            setClockFeedback(result.deferred ? 'Hay ventas fiscales pendientes de sincronizar. Reintenta cuando se hayan enviado.' : 'No se pudo reautorizar. Consulta el diagnóstico fiscal en Ajustes.');
+            return;
+         }
+         const readiness = await fiscalWorkflowV2Client.offlineReadiness();
+         if (['READY_ALLOCATION','READY_V1'].includes(readiness.reason)) setClockAlert(false);
+         else setClockFeedback('La terminal fue reautorizada. Aún falta confirmar la reserva fiscal.');
+      } catch {
+         setClockFeedback('No se pudo verificar la reserva. Consulta el diagnóstico fiscal en Ajustes.');
+      } finally {
+         clockAction.current = false;
+         setClockBusy(false);
+      }
+   };
    useEffect(()=>{
-      const prepare=()=>{if(v3Operational&&fiscalCompliance.mode==='ECF')void fiscalWorkflowV2Client.prepareOfflineAuthority().catch(()=>undefined);if(v3Operational&&fiscalCompliance.mode==='ECF'&&fiscalWorkflowV2Client.enabled())void fiscalWorkflowV2Client.prefetch().catch(()=>undefined);};
-      const unsubscribe=subscribeFiscalWorkflowCapability(prepare);prepare();return unsubscribe;
+      const prepare=()=>{if(v3Operational&&fiscalCompliance.mode==='ECF')void refreshFiscalDate();if(v3Operational&&fiscalCompliance.mode==='ECF'&&fiscalWorkflowV2Client.enabled())void fiscalWorkflowV2Client.prefetch().catch(()=>undefined);};
+      if (!v3Operational || fiscalCompliance.mode !== 'ECF') return;
+      let lastRefresh = performance.now();
+      let lastWall = Date.now();
+      let lastTick = performance.now();
+      const refresh = () => {
+         if (!navigator.onLine) return;
+         lastRefresh = performance.now();
+         void refreshFiscalDate();
+      };
+      const checkJump = () => {
+         const wall = Date.now(), tick = performance.now();
+         if (Math.abs(wall - lastWall - (tick - lastTick)) > 60000) refresh();
+         lastWall = wall;
+         lastTick = tick;
+      };
+      const clockStatus = (event: Event) => {
+         const status = (event as CustomEvent).detail;
+         setClockAlert(status !== 'ok');
+         setClockNotice(fiscalWorkflowV2Client.clockNotice());
+         if (status === 'ok') setClockFeedback('');
+         if (status !== 'ok' && performance.now() - lastRefresh > 30000) refresh();
+      };
+      window.addEventListener('posFiscalClock',clockStatus);
+      document.addEventListener('visibilitychange',checkJump);
+      const timer = window.setInterval(checkJump,30000);
+      const unsubscribe=subscribeFiscalWorkflowCapability(prepare);
+      prepare();
+      return () => {
+         unsubscribe();
+         window.clearInterval(timer);
+         window.removeEventListener('posFiscalClock',clockStatus);
+         document.removeEventListener('visibilitychange',checkJump);
+      };
    },[v3Operational,terminalId,fiscalCompliance.mode]);
    const fiscalRetirementUIRef=useRef({cart,terminalConfig:activeTerminalConfig,terminalId,currentFiscalCheckoutCartIdentity,onUpdateCart});
    fiscalRetirementUIRef.current={cart,terminalConfig:activeTerminalConfig,terminalId,currentFiscalCheckoutCartIdentity,onUpdateCart};
@@ -9319,6 +9389,23 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
 
          {dispatchAuthorityError&&<div role="status" className="fixed top-16 right-4 z-50 bg-amber-50 border rounded-xl p-3 max-w-sm"><p>La autoridad de despacho está pendiente. Los cobros nuevos permanecen cerrados hasta completar la preparación.</p><button type="button" onClick={()=>setDispatchAuthorityRetry(value=>value+1)}>Reintentar sincronización</button><details><summary>Detalle</summary><code>{dispatchAuthorityError}</code></details></div>}
          {renderPresentationWarning(hasFormattedPresentationLine)}
+         {clockAlert && v3Operational && fiscalCompliance.mode === 'ECF' && (
+            <div role="alert" className="fixed left-1/2 top-4 z-[10000] w-[92%] max-w-xl -translate-x-1/2 rounded-xl border border-amber-400 bg-amber-50 p-4 text-sm text-amber-950 shadow-lg">
+               <strong>No se pudo confirmar la fecha fiscal</strong>
+               <p>{clockNotice.text}</p>
+               {clockFeedback && <p role="status">{clockFeedback}</p>}
+               <button type="button" className="mt-2 rounded-lg bg-amber-900 px-3 py-2 text-white"
+                  disabled={clockBusy} onClick={() => void handleClockAction(false)}>
+                  Reintentar sincronización
+               </button>
+               {clockNotice.reauthorize && (
+                  !hasPermission('SETTINGS_ACCESS') ? <p>Solicita la reautorización a un usuario con acceso a Ajustes.</p>
+                  : cart.length || showPaymentModal ? <p>Deja el ticket en espera y sal del cobro para reautorizar.</p>
+                  : <button type="button" className="ml-2 mt-2 rounded-lg border border-amber-900 px-3 py-2"
+                       disabled={clockBusy} onClick={() => void handleClockAction(true)}>Reautorizar terminal</button>
+               )}
+            </div>
+         )}
          {errorToast && (
             <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-[100] animate-in slide-in-from-bottom-5 fade-in duration-300">
                <div className="bg-red-600 text-white px-6 py-4 rounded-2xl shadow-2xl flex items-center gap-3 font-bold border-2 border-red-400">
