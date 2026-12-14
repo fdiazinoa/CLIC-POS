@@ -1,3 +1,5 @@
+import { saveNewCollection } from '../services/sync/OpenDayCollections';
+import { dbAdapter } from '../services/db';
 import React, { useState, useMemo, useEffect } from 'react';
 import { X, DollarSign, Check, AlertCircle, Printer, Save, Banknote, CreditCard, ArrowRightLeft, FileText } from 'lucide-react';
 import { Customer, Transaction, BusinessConfig, Collection, CollectionMethod, User } from '../types';
@@ -281,7 +283,7 @@ const AccountReceivableModal: React.FC<AccountReceivableModalProps> = ({
             };
 
             // 1. Save Collection
-            await db.saveDocument('collections', newCollection);
+            await saveNewCollection(dbAdapter, newCollection);
 
             // 2. Update affected transactions
             const [activeTransactions, historyTransactions] = await Promise.all([

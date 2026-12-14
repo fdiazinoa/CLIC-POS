@@ -1,3 +1,4 @@
+import { isOpenDayImport } from '../../recovery/CommercialOpenDay';
 import { attributeCheckoutDocumentRead, captureCheckoutDocumentReader, withCheckoutDocumentReadTrace } from '../../CheckoutDocumentReadTrace';
 import { recordCheckoutDiagnostic } from '../../CheckoutDiagnostics';
 import { markSettingsReturnQa, measureSettingsReturnQa, settingsReturnQaEnabled } from '../../../settingsReturnQaTrace';
@@ -503,6 +504,16 @@ export class CapacitorSQLiteAdapter implements DatabaseAdapter {
         await this.withWriteLock(async () => {
             const db = this.ensureDb();
             const now = new Date().toISOString();
+            if (isOpenDayImport(documents)) {
+                // A received document retains its original inventory stamp. It is not
+                // a sale against the newly installed catalog or a new fiscal issue.
+                if (!requireAbsent || replaceCollections.length || configAuthority) throw Error('OPEN_DAY_STORAGE');
+                await this.executeUnlocked(documents.map(({collectionName, document}) => ({
+                    statement: 'INSERT INTO documents(collection_name,doc_id,data,sort_order,updatedAt) VALUES(?,?,?,0,?)',
+                    values: [collectionName, document.id, JSON.stringify(document), now],
+                })), undefined, false, undefined, 'openDayImport');
+                return;
+            }
             if (documents.some(row=>row.v3FiscalMetadataOperation==='FISCAL_DISPATCH_CLAIM')) {
               if(requireAbsent||replaceCollections.length)throw Error('SYNC_V3_FISCAL_METADATA_MUTATION_DENIED');
               await validateFiscalDispatchClaimBatch(documents);

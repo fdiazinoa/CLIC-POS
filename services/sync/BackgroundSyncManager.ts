@@ -1,3 +1,6 @@
+import { originalProvenance } from '../recovery/RecoveryRuntime';
+import { openDayEnabled } from '../recovery/OpenDayFlag';
+import { listPendingCollections, retainCollections, sendPendingCollections } from './OpenDayCollections';
 import { AUDIT_CONTEXT_RETRY_DELAY_MS, isAuditContextBlocked, isAuditContextMissing } from './AuditContextRetry';
 import { reconcileAuthorizationBackups } from '../audit/PosOperationalAudit';
 import { isFormatOwnedDocument } from '../articleFormats/activation';
@@ -553,6 +556,17 @@ class BackgroundSyncManager {
                 collectionErrors.push(`cashMovements: ${error?.message || 'unknown error'}`);
             });
 
+            // Independent receipts share the cash movement schedule.
+            if (openDayEnabled() && operationalTarget.kind === 'ERP_ACTIVE') {
+                const scope = originalProvenance().key;
+                const active = () => this.remoteEnabled && generation === this.remoteGeneration
+                    && !isPosSaleActive() && navigator.onLine && originalProvenance().key === scope;
+                await sendPendingCollections(dbAdapter, scope, active, async item => {
+                    const result = await apiSyncAdapter.pushOpenDayCollection(item, scope);
+                    await completeLegacyMutationAfterDurableAck(result, 'collection:' + item.id);
+                }).catch(error => collectionErrors.push('collections: ' + error.message));
+            }
+
             // 4) Z-Reports
             await this.processCollection<ZReport>('zReports', async (item) => {
                 return (apiSyncAdapter as any).pushZReport?.(item);
@@ -871,6 +885,9 @@ class BackgroundSyncManager {
             oldestCreatedAt = oldestCreatedAt === null ? createdAt : Math.min(oldestCreatedAt, createdAt);
         });
 
+        if (openDayEnabled() && !collectionOverride && syncPolicy.targetKind() === 'ERP_ACTIVE') {
+            count += (await listPendingCollections(dbAdapter, originalProvenance().key)).length;
+        }
         const pendingRanges = await getPendingMasterNumberRanges();
         count += pendingRanges.length;
 
@@ -878,6 +895,10 @@ class BackgroundSyncManager {
         this.auditPendingCount = auditPendingCount;
         this.updateState({ pendingCount: count, blockedCount });
         return durableRetryAt;
+    }
+
+    async retainClosingCollections(items: import('../../types').Collection[]) {
+        if (openDayEnabled()) await retainCollections(dbAdapter, originalProvenance().key, items);
     }
 
     private updateState(newState: Partial<SyncState>) {
