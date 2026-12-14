@@ -1,3 +1,4 @@
+import { selectPosUsersForRuntime } from '../utils/posUserReconciliation';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -6,15 +7,18 @@ import ts from 'typescript';
 
 const manager = readFileSync(new URL('../services/sync/SyncManager.ts', import.meta.url), 'utf8');
 const methods = manager.slice(manager.indexOf('    public async refreshErpPosUserRoster('), manager.indexOf('    private ensureDeviceToken()'));
-function subject(kind: string, users: unknown[], refresh: (...args: any[]) => Promise<unknown>) {
+function subject(kind: string, users: unknown[], refresh: (...args: any[]) => Promise<unknown>, readBinding?: () => unknown) {
   const Constructor = runInNewContext(ts.transpile(`class Subject { ${methods} }\nSubject;`, { target: ts.ScriptTarget.ES2022 }), {
+    selectPosUsersForRuntime, usesLargeMasterSyncV3Authority: () => Boolean(readBinding),
+    readLargeMasterSyncV3BoundIdentity: readBinding, LargeMasterSyncV3Error: Error,
+    setTimeout: (resolve: () => void) => resolve(),
     syncPolicy: { resolve: () => ({ kind }) }, db: { get: async () => users },
   });
   const instance = new Constructor(); instance.refreshTerminalResolvedConfig = refresh; return instance;
 }
 
 test('one forced security snapshot returns updated config and roster without forcing the catalog', async () => {
-  let calls = 0; const config = { terminals: [] }; const users = [{ id: 'authorized' }];
+  let calls = 0; const config = { terminals: [] }; const users = [{ id: 'authorized', syncSource: 'ERP_SNAPSHOT' }];
   const instance = subject('ERP_ACTIVE', users, async (_: unknown, options: any) => {
     calls++;
     assert.equal(options.forceRemoteFetch, true);
@@ -86,7 +90,7 @@ test('empty local roster fetches security instead of reusing the startup cache',
     assert.equal(result.length, 0, 'a newer empty roster must not resurrect a revoked user');
 
   }
-  assert.match(app, /if \(usableUsers.length === 0\) \{\s*throw new Error/);
+  assert.match(app, /if \(usableUsers.length === 0\) \{\s*if \(isErpSetupMode\) setRosterPending\(true\);\s*throw new Error/);
   assert.ok(app.indexOf('const license = await checkLicenseStatus') < app.indexOf('let startupErpUsers:'));
   assert.ok(app.indexOf("markBootStage('READY')") < app.indexOf('syncManager.refreshErpStartupSecurity(finalConfig,', app.indexOf("markBootStage('READY')")));
 });
@@ -117,7 +121,7 @@ test('background users unlock a failed bootstrap; empty users never unlock it', 
     let loaded = false; let error: string | null = 'No authorized users';
     const execute = runInNewContext(ts.transpile(`(async () => {${body}})`, { target: ts.ScriptTarget.ES2022 }), {
       security: {}, db: { get: async () => users }, visiblePosUsersForRuntime: (value: unknown) => value,
-      setUsers() {}, setConfig() {}, setBootstrapError(value: string | null) { error = value; },
+      setUsers() {}, setConfig() {}, setRosterPending() {}, setBootstrapError(value: string | null) { error = value; },
       setIsSecurityLoaded(value: boolean) { loaded = value; },
     });
     await execute();
@@ -217,5 +221,33 @@ test('startup documents refresh repairs stale empty assignments without global f
   } finally {
     dbAdapter.getCollection = originalGet;
     dbAdapter.saveCollection = originalSave;
+  }
+});
+
+test('fresh pairing requires an active ERP roster and retries a stale identity once', async () => {
+  const users: unknown[] = [{ syncSource: 'LOCAL_SEED' }, { syncSource: 'ERP_SNAPSHOT', isActive: false }];
+  let calls = 0;
+  const instance = subject('ERP_ACTIVE', users, async (_, opts) => {
+    assert.equal(opts.forceFullCatalog, true);
+    await opts.assertRosterBinding();
+    if (++calls === 1) throw new Error('SYNC_V3_SETUP_IDENTITY_MISMATCH');
+    users.push({ id: 'active', syncSource: 'ERP_SNAPSHOT' });
+    return {};
+  }, () => ({ deviceId: 'current' }));
+  const result = await instance.refreshErpPosUserRoster({});
+  assert.equal(calls, 2);
+  assert.deepEqual(selectPosUsersForRuntime(result, { erpManaged: true }).map(u => u.id), ['active']);
+});
+
+test('persistent mismatch, changed binding or forbidden response cannot trigger unlimited retry', async () => {
+  for (const scenario of ['stale', 'changed', 'forbidden']) {
+    let calls = 0;
+    const instance = subject('ERP_ACTIVE', [], async () => {
+      calls++;
+      throw new Error(scenario === 'forbidden' ? 'HTTP 403' : 'SYNC_V3_SETUP_IDENTITY_MISMATCH');
+    }, () => ({ deviceId: scenario === 'changed' && calls ? 'new' : 'original' }));
+    await assert.rejects(instance.refreshErpPosUserRoster({}), scenario === 'changed'
+      ? /SYNC_V3_BINDING_CHANGED/ : scenario === 'forbidden' ? /403/ : /IDENTITY_MISMATCH/);
+    assert.equal(calls, scenario === 'stale' ? 2 : 1);
   }
 });
