@@ -6,7 +6,7 @@ import test from 'node:test';
 import { fixture } from './helpers/closePreparationSQLite';
 import { nativeRecoveryOperations } from './fixtures/nativeRecoveryOperations';
 import { buildNativeZReportContent } from '../services/recovery/NativeZReport';
-import { restoreOpenDay, belongsToOpenDay } from '../services/recovery/CommercialOpenDay';
+import { checkRecoveredClose, openDayErrorMessage, restoreOpenDay, belongsToOpenDay } from '../services/recovery/CommercialOpenDay';
 import { isRecoveredOperation } from '../services/recovery/PendingOperationsRecovery';
 import { buildErpSalePayload, buildErpCreditNotePayload, buildErpCashMovementPayload } from '../services/sync/erpOutboundPayloads';
 
@@ -119,12 +119,14 @@ test('ERP migration and actual service → SQLite → mixed Z → zero pending d
           insert into erp_terminals values('${terminalId}','${storeId}');
         `);
         await pg.exec(readFileSync(join(erp!, 'supabase/migrations/20261213120000_pos_open_day.sql'), 'utf8'));
+        await pg.exec(readFileSync(join(erp!, 'supabase/migrations/20261213233500_pos_open_day_status_enum.sql'), 'utf8'));
+        await pg.exec(readFileSync(join(erp!, 'supabase/migrations/20261214001500_pos_open_day_pending_application.sql'), 'utf8'));
         const insert = (event: string, body: any, date: string) =>
             pg.query("insert into erp_sync_inbox(tenant_id,store_id,terminal_id,event_type,payload,status,created_at) values($1,$2,$3,$4,$5,'APPLIED',$6)",
                 [tenantId, storeId, terminalId, event, { company_id: companyId, ...body }, date]);
         const fetch = () => readOpenDay({ rpc: async () => ({ data: (await pg.query(
-            'select erp_pos_open_day_v1($1,$2,$3,$4) as day', [tenantId, companyId, storeId, terminalId])).rows[0].day }) },
-            { p_tenant_id: tenantId, p_company_id: companyId, p_store_id: storeId, p_terminal_id: terminalId });
+            'select erp_pos_open_day_v1($1,$2,$3,$4,true) as day', [tenantId, companyId, storeId, terminalId])).rows[0].day }) },
+            { p_tenant_id: tenantId, p_company_id: companyId, p_store_id: storeId, p_terminal_id: terminalId },{includePending:true});
         const closedAt = '2026-09-06T10:00:00Z';
         await insert('CASH_CLOSE_POSTED', { report: { id: 'Z1', openDayVersion: 1, closedAt,
             recoveryMemberIds: { transactions: [], cashMovements: [], collections: [] } } }, closedAt);
@@ -133,8 +135,18 @@ test('ERP migration and actual service → SQLite → mixed Z → zero pending d
         await insert('SALES_CREDIT_NOTE_POSTED', { transaction: day.transactions[1] }, refund.date);
         for (const movement of day.cashMovements) await insert('CASH_MOVEMENT_POSTED', { movement }, movement.timestamp);
         await insert('POS_COLLECTION_POSTED', { collection: day.collections[0] }, day.collections[0].date);
+        await insert('PAYMENT_POSTED',{summary:{transaction_id: sale.id},payments:[{source_transaction_id:sale.id}]},sale.date);
+        await pg.exec("update erp_sync_inbox set status='FAILED' where event_type in ('SALE_POSTED','PAYMENT_POSTED')");
         const recovered = await restoreOpenDay(db, { scope, fetch });
         assert.ok(recovered);
+        assert.equal(recovered.transactions.length,2);
+        assert.equal(recovered.cashMovements.length,2);
+        assert.equal(recovered.collections.length,1);
+        await assert.rejects(checkRecoveredClose(recovered,{scope,fetch}),/PENDING_APPLICATION/);
+        await pg.exec("update erp_sync_inbox set status='APPLIED' where event_type='SALE_POSTED'");
+        await assert.rejects(checkRecoveredClose(recovered,{scope,fetch}),/PENDING_APPLICATION/);
+        await pg.exec("update erp_sync_inbox set status='APPLIED' where event_type='PAYMENT_POSTED'");
+        await checkRecoveredClose(recovered,{scope,fetch});
         const ids = (rows: {id: string}[]) => rows.map(row => row.id);
         await insert('SALE_POSTED', { transaction: next }, next.date);
         await insert('CASH_CLOSE_POSTED', { report: { ...report(recovered), id: 'Z2', closedAt: '2026-09-08T00:00:00Z',
@@ -172,5 +184,48 @@ test('a concurrent write leaves the attempt blocked through restart and retry', 
             return response();
         } }), /LOCAL_CONFLICT/);
         await assert.rejects(restoreOpenDay(f.restart().db, { scope, fetch: async () => response() }), /LOCAL_CONFLICT/);
+    } finally { f.close(); }
+});
+
+test('a rejected sale and payment restore once without replay and require ERP confirmation before Z',async()=>{
+    const f = fixture();
+    try {
+        const {db} = f.open();
+        f.enabled(false);
+        const data = response();
+        data.pendingApplication = [{group:'transactions',id:data.transactions[0].id,status:'FAILED'}];
+        const source = {scope,fetch:async()=>data};
+        const restored = await restoreOpenDay(db,source);
+        assert.ok(restored);
+        const row = restored.transactions[0];
+        assert.ok(isRecoveredOperation(row));
+        assert.equal(row.syncStatus,'BLOCKED_FUNCTIONAL');
+        assert.equal((row as any)._forceSyncReplay,false);
+        assert.equal(row.date,data.transactions[0].date);
+        assert.deepEqual(row.payments,data.transactions[0].payments);
+        assert.equal(await restoreOpenDay(f.restart().db,source),null);
+        await assert.rejects(checkRecoveredClose(restored,source),/PENDING_APPLICATION/);
+        await assert.rejects(checkRecoveredClose(restored,{scope,fetch:async()=>response()}),/INCOMPLETE/);
+        const missing = response();
+        missing.transactions.shift();
+        missing.count--;
+        await assert.rejects(checkRecoveredClose(restored,{scope,fetch:async()=>({...missing,pendingApplication:[]})}),/INCOMPLETE/);
+        data.pendingApplication=[];
+        await checkRecoveredClose(restored,source);
+    } finally { f.close(); }
+});
+
+test('unknown or orphan ERP pending states cannot create a partial day',async()=>{
+    const f=fixture();
+    try {
+        const {db}=f.open();
+        for(const status of ['FAILED','FAKE']){
+            const data=response();
+            data.pendingApplication=[{group:'transactions',id:'absent',status}];
+            await assert.rejects(restoreOpenDay(db,{scope,fetch:async()=>data}),/INCOMPLETE/);
+            assert.deepEqual(await db.getCollection('transactions'),[]);
+        }
+        for(const [code,detail] of [['Operational fetch failed: 403','denegó'],['OPEN_DAY_DISABLED','desactivada'],['OPEN_DAY_NO_BASELINE','referencia'],['OPEN_DAY_INCOMPLETE','documentos'],['Failed to fetch','internet']])
+            assert.ok(openDayErrorMessage(new Error(code)).includes(detail));
     } finally { f.close(); }
 });

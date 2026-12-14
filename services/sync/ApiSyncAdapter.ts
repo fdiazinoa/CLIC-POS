@@ -3572,7 +3572,7 @@ export class ApiSyncAdapter {
     async fetchOpenDay() {
         const target = this.resolveOperationalTarget();
         if (!target || target.kind !== 'ERP_ACTIVE' || target.useLocalTarget) throw new Error('ERP_TARGET_REQUIRED');
-        return this.getOperationalPayload('/originals/open-day');
+        return this.getOperationalPayload('/originals/open-day?includePending=1');
     }
 
     async pushOpenDayCollection(item: import('../../types').Collection, scope: string) {

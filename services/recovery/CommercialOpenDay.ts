@@ -27,12 +27,48 @@ function validateRow(group: Group, row: any) {
         && row.allocations.every((a: any) => a?.collectionId === row.id && text(a.transactionId) && Number.isFinite(a.amount));
 }
 
+const pendingStatuses = new Set(['FAILED','DEAD_LETTER','RECEIVED','PROCESSING','APPLY_PENDING','STAGED']);
+function pendingByDocument(data: any) {
+    const pending = new Map<string,string>();
+    if (data.pendingApplication === undefined) return pending;
+    if (!Array.isArray(data.pendingApplication)) throw Error('OPEN_DAY_INCOMPLETE');
+    for (const item of data.pendingApplication) {
+        const key = JSON.stringify([item?.group,item?.id]);
+        if (!groups.includes(item?.group) || !text(item.id) || !pendingStatuses.has(item.status) || pending.has(key))
+            throw Error('OPEN_DAY_INCOMPLETE');
+        pending.set(key,item.status);
+    }
+    return pending;
+}
+
+export function rejectedAtRecovery(row: any): boolean {
+    const mark = row?._posRecovery;
+    return mark?.source === 'commercial-v1' && ['FAILED','DEAD_LETTER'].includes(mark.erpStatus);
+}
+
+export function openDayErrorMessage(error: unknown) {
+    const code = error instanceof Error ? error.message : '';
+    if (code === 'OPEN_DAY_NO_BASELINE') return 'Falta el primer cierre Z de referencia confirmado en el ERP. Solicita la revisión de la jornada anterior.';
+    if (code === 'OPEN_DAY_DISABLED') return 'La recuperación de jornada está desactivada en el ERP. Solicita su activación.';
+    if (code === 'OPEN_DAY_LOCAL_CONFLICT') return 'Hay operaciones locales durante la recuperación. Conserva la base y solicita una revisión antes de continuar.';
+    if (/OPEN_DAY_SCOPE|ERP_TARGET_REQUIRED|DEVICE_TOKEN|BINDING|: 401/.test(code)) return 'El ERP no pudo validar la identidad de esta caja. Revisa su autorización y vinculación.';
+    if (/: 403|ERP_ACTIVE_REQUIRED/.test(code)) return 'El ERP denegó el acceso a la jornada. Comprueba que la caja esté autorizada y activa en el ERP.';
+    if (/OPEN_DAY_INCOMPLETE|OPEN_DAY_INVALID_DOCUMENT|: 409/.test(code)) return 'El ERP no pudo confirmar todos los documentos o cierres de la jornada. Solicita una revisión sin borrar la base.';
+    if (code === 'OPEN_DAY_STORAGE') return 'No se pudo guardar la jornada en este equipo. Revisa el almacenamiento local.';
+    if (/: 5[0-9]{2}|: 404/.test(code)) return 'El servicio de recuperación de jornada del ERP no está disponible. Reintenta en unos minutos.';
+    if (/fetch|offline|network|timeout|aborted/i.test(code)) return 'No se pudo conectar con el ERP. Comprueba la conexión a internet y reintenta.';
+    return 'No se pudo completar la recuperación de la jornada. Conserva la base local y solicita una revisión.';
+}
+
 function decode(data: any, scope: Scope): RestoredDay {
+    if (data?.status === 'unavailable') throw Error(data.reason === 'INCONSISTENT' ? 'OPEN_DAY_INCOMPLETE' : 'OPEN_DAY_NO_BASELINE');
+    if (data?.status === 'disabled') throw Error('OPEN_DAY_DISABLED');
+    const pending = pendingByDocument(data);
     if (!scope.terminalId || !scope.tenantId || !scope.localId ||
         data?.scope?.terminalId !== scope.terminalId || data.scope.tenantId !== scope.tenantId) {
         throw Error('OPEN_DAY_SCOPE');
     }
-    if (data.status === 'new' && groups.every(group => data[group] === undefined) && data.count === undefined)
+    if (data.status === 'new' && !pending.size && groups.every(group => data[group] === undefined) && data.count === undefined)
         return { transactions: [], cashMovements: [], collections: [] };
     if (data.status !== 'ready' || !text(data.baselineId)) throw Error('OPEN_DAY_INCOMPLETE');
     const day: RestoredDay = { transactions: [], cashMovements: [], collections: [] };
@@ -43,15 +79,18 @@ function decode(data: any, scope: Scope): RestoredDay {
         for (const row of data[group]) {
             if (!validateRow(group, row) || ids.has(row.id)) throw Error('OPEN_DAY_INVALID_DOCUMENT');
             ids.add(row.id);
+            const key = JSON.stringify([group,row.id]);
+            const erpStatus = pending.get(key);
+            pending.delete(key);
             // The authenticated inbox owns the canonical terminal. Its old local alias can change on relink.
             day[group].push({
-                ...row, terminalId: scope.localId, syncStatus: 'COMPLETED', _forceSyncReplay: false,
-                _posRecovery: { source: 'commercial-v1', scope: scope.key, snapshotId: data.baselineId },
+                ...row, terminalId: scope.localId, syncStatus: erpStatus ? 'BLOCKED_FUNCTIONAL' : 'COMPLETED', _forceSyncReplay: false,
+                _posRecovery: { source: 'commercial-v1', scope: scope.key, snapshotId: data.baselineId, ...(erpStatus ? { erpStatus } : {}) },
             });
             count++;
         }
     }
-    if (count !== data.count) throw Error('OPEN_DAY_INCOMPLETE');
+    if (pending.size || count !== data.count) throw Error('OPEN_DAY_INCOMPLETE');
     return day;
 }
 
@@ -97,8 +136,6 @@ async function restore(db: DatabaseAdapter, source: Source): Promise<RestoredDay
     check();
     const data = await source.fetch();
     check();
-    if (data?.status === 'unavailable') throw Error('OPEN_DAY_NO_BASELINE');
-    if (data?.status === 'disabled') throw Error('OPEN_DAY_DISABLED');
     const day = decode(data, scope);
     if (!(await empty(db))) throw Error('OPEN_DAY_LOCAL_CONFLICT');
     const writes: DurableDocumentMutation[] = groups.flatMap(collectionName =>
@@ -108,4 +145,20 @@ async function restore(db: DatabaseAdapter, source: Source): Promise<RestoredDay
     await db.saveDocumentsAtomically(writes, true);
     check();
     return day;
+}
+
+// Read-only. A failed sale or its payment must not disappear behind an applied Z.
+export async function checkRecoveredClose(day: RestoredDay, source: Source) {
+    const affected = groups.flatMap(group => day[group].filter(rejectedAtRecovery).map(row => ({group,row})));
+    if (!affected.length) return;
+    const scope = source.scope();
+    const data = await source.fetch();
+    if (source.scope().key !== scope.key || !Array.isArray(data?.pendingApplication)) throw Error('OPEN_DAY_INCOMPLETE');
+    const current = decode(data,scope);
+    for (const {group,row} of affected) {
+        const live = current[group].find(item => item.id === row.id);
+        if (!live || !belongsToOpenDay(row,scope.key) || (row as any)._posRecovery.snapshotId !== data.baselineId)
+            throw Error('OPEN_DAY_INCOMPLETE');
+        if ((live as any)._posRecovery.erpStatus) throw Error('OPEN_DAY_PENDING_APPLICATION');
+    }
 }
