@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { BusinessConfig, RoleDefinition, Transaction, User, ZReport } from '../types';
 import { Z_SALES_REPORTS } from '../utils/zSalesReports';
-import { allowedZSales, canRepeatZ, withoutZSales, zSalesOutput, zSalesRole } from '../utils/zSalesOutput';
+import { allowedZSales, canRepeatZ, posReportsZAccess, withoutZSales, zSalesOutput, zSalesRole } from '../utils/zSalesOutput';
 import { generateZReportReceipt } from '../services/printer/templates/ZReportReceipt';
 import { buildEscPosZReportPayload } from '../services/printer/EscPosFormatter';
 import { buildZReportEmailContractReport } from '../services/email/zReportEmailService';
@@ -105,4 +105,19 @@ test('unresolved and other active terminals cannot borrow T1 policy even if T1 i
     assert.deepEqual(zSalesOutput(scoped, 'print', [ticket], report), []);
   }
   assert.ok(zSalesOutput(viewer, 'print', [{ ...ticket, terminalId: undefined }], report).every(s => s.rows === null));
+});
+
+
+test('Ajustes exige informes y cierre para consultar el historial y además repetir para imprimir', () => {
+  const keys: RoleDefinition['permissions'] = ['REPORTS_VIEW_SALES', 'POS_CLOSE_Z', 'POS_REPEAT_Z_REPORT'];
+  for (let mask = 0; mask < 8; mask++) {
+    const permissions = keys.filter((_, index) => (mask & (1 << index)) !== 0);
+    assert.deepEqual(posReportsZAccess({ ...role, permissions }), {
+      canViewZ: (mask & 3) === 3, canReprintZ: mask === 7,
+    }, permissions.join(', '));
+  }
+  const all: RoleDefinition = { ...role, permissions: ['ALL'] };
+  assert.deepEqual(posReportsZAccess(all), { canViewZ: true, canReprintZ: true });
+  assert.deepEqual(posReportsZAccess({ ...all, isActive: false }), { canViewZ: false, canReprintZ: false });
+  assert.deepEqual(posReportsZAccess(undefined), { canViewZ: false, canReprintZ: false });
 });
