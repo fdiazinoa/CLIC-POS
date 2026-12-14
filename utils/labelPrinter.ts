@@ -1,7 +1,8 @@
 import { formatItemLabelPrice, missingItemLabelPriceMessage, usesItemLabelPrice, type ItemLabelPrice } from './itemLabelPrice';
-import { notifyPrintQueued, runPrintTask } from '../services/printer/PrintFeedback';
+import { notifyPrintQueued, runPrintTask, PrintOutputError } from '../services/printer/PrintFeedback';
 import { BusinessConfig, LabelElement, LabelTemplate } from '../types';
-import { PrintRouterService } from '../services/printer/PrintRouterService';
+import { PrintRouterService, resolveTerminalPrinter } from '../services/printer/PrintRouterService';
+import { buildZebraZd411LabelPayload, isZebraZd411UsbLabel } from '../services/printer/ZebraZd411';
 import { buildEscPosLabelPayload } from '../services/printer/EscPosFormatter';
 import { nativePrintBridge } from '../services/printer/NativePrintBridge';
 import { offlinePrintQueueService } from '../services/printer/OfflinePrintQueueService';
@@ -199,15 +200,6 @@ const printLabelsFromTemplateInternal = async ({
   }
 
   const printRef = referenceId || `LBL-${Date.now()}`;
-  const printableHtml = renderPrintableDocument(template, preparedRecords, config.currencySymbol || '$', false);
-  const printLabelPrice = usesItemLabelPrice(template);
-  const printSalePrice = !printLabelPrice || template.elements.some(element => element.dataSource === 'PRODUCT_PRICE');
-  const escPosBase64 = buildEscPosLabelPayload(preparedRecords.map(record => ({
-    ...record,
-    price: printSalePrice ? record.price : undefined,
-    labelPrice: printLabelPrice ? record.labelPrice : undefined,
-  })), config.currencySymbol || '$');
-
   const stillCurrent = async () => {
     try {
       await assertPriceAuthority?.();
@@ -220,6 +212,52 @@ const printLabelsFromTemplateInternal = async ({
     printed: false, method: 'none', priceAuthorityChanged: true,
     message: 'Los precios de etiqueta o la terminal cambiaron. Revisa la vista previa.',
   };
+
+  const printer = resolveTerminalPrinter(config, 'LABEL', terminalId);
+  if (printer && isZebraZd411UsbLabel(printer)) {
+    if (!await stillCurrent()) return stalePrice;
+    let zplBase64: string;
+    try {
+      zplBase64 = buildZebraZd411LabelPayload(template, preparedRecords, (element, record) =>
+        element.dataSource === 'PRODUCT_PRICE' && !Number.isFinite(record.price)
+          ? '' : valueFromElement(element, record, config.currencySymbol || '$'));
+    } catch (error) {
+      return { printed: false, method: 'none', message: error instanceof Error ? error.message : 'La plantilla Zebra no es válida.' };
+    }
+    if (!await stillCurrent()) return stalePrice;
+    try {
+      await PrintRouterService.routeAndPrintZpl(config, printer.id, zplBase64);
+      return { printed: true, method: 'silent', message: 'Etiquetas enviadas a la Zebra por USB. Comprueba si salieron impresas.' };
+    } catch (error) {
+      if (!(error instanceof PrintOutputError) || error.code !== 'ZPL_USB_UNAVAILABLE') {
+        return {
+          printed: false, method: 'none',
+          message: error instanceof PrintOutputError ? error.message : new PrintOutputError('ZPL_USB_WRITE_UNCERTAIN').message,
+        };
+      }
+      if (usesItemLabelPrice(template)) {
+        return {
+          printed: false, method: 'none',
+          message: 'La Zebra no está disponible. Conéctala y vuelve a imprimir desde el modal para verificar el precio de etiqueta.',
+        };
+      }
+      if (!await stillCurrent()) return stalePrice;
+      await offlinePrintQueueService.enqueueJob({
+        role: 'LABEL', printerId: printer.id, terminalId, jobType: 'LABEL', referenceId: printRef,
+        zplBase64, source: 'LABEL_PRINT',
+      });
+      return { printed: false, method: 'queued', message: 'Etiqueta en cola para la Zebra vinculada. Si Android cambia su dirección USB, vuelve a vincularla y genera la etiqueta de nuevo.' };
+    }
+  }
+
+  const printableHtml = renderPrintableDocument(template, preparedRecords, config.currencySymbol || '$', false);
+  const printLabelPrice = usesItemLabelPrice(template);
+  const printSalePrice = !printLabelPrice || template.elements.some(element => element.dataSource === 'PRODUCT_PRICE');
+  const escPosBase64 = buildEscPosLabelPayload(preparedRecords.map(record => ({
+    ...record,
+    price: printSalePrice ? record.price : undefined,
+    labelPrice: printLabelPrice ? record.labelPrice : undefined,
+  })), config.currencySymbol || '$');
 
   let printedSilently = false;
   if (!await stillCurrent()) return stalePrice;
