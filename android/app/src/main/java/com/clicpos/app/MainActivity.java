@@ -65,6 +65,7 @@ public class MainActivity extends BridgeActivity {
                 Log.w(TAG, "QA fiscal KeyChain plugin unavailable");
             }
         }
+        registerPlugin(MsMallCredentialsPlugin.class);
         super.onCreate(savedInstanceState);
         // Capacitor sets its own debugging policy while building the bridge.
         if (BuildConfig.WEBVIEW_PROFILE_QA) WebView.setWebContentsDebuggingEnabled(true);
