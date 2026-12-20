@@ -192,3 +192,17 @@ test('an external clock update may verify local readiness while network retries 
   assert.equal(await queue.run('online'), false);
   assert.equal(await queue.run('verify'), true);
 });
+
+test('successful local verification after reauthorization cancels the session retry', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f = setup();
+  f.queue.degraded('DEVICE_TOKEN_INVALID');
+  f.queue.sessionChanged();
+  f.response(async () => ({reason:'READY_V1'}));
+  assert.equal(await f.queue.run('verify'), true);
+  t.mock.timers.tick(600000);
+  await flush();
+  assert.equal(f.calls(),1);
+  assert.equal(f.states.at(-1),'ready');
+  f.dispose();
+});

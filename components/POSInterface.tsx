@@ -7797,9 +7797,9 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
             setClockFeedback(result.deferred ? 'Hay ventas fiscales pendientes de sincronizar. Reintenta cuando se hayan enviado.' : 'No se pudo reautorizar. Consulta el diagnóstico fiscal en Ajustes.');
             return;
          }
-         const readiness = await fiscalWorkflowV2Client.offlineReadiness();
-         if (['READY_ALLOCATION','READY_V1'].includes(readiness.reason)) setClockAlert(false);
-         else setClockFeedback('La terminal fue reautorizada. Aún falta confirmar la reserva fiscal.');
+         if (!await fiscalClockConfirmed()) {
+            setClockFeedback('La terminal fue reautorizada. Aún falta confirmar la reserva fiscal.');
+         }
       } catch {
          setClockFeedback('No se pudo verificar la reserva. Consulta el diagnóstico fiscal en Ajustes.');
       } finally {
