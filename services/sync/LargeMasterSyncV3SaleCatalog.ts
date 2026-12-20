@@ -1,6 +1,7 @@
 import type { V3CategoryFilter } from './LargeMasterSyncV3Categories';
 import { LargeMasterSyncV3Runtime } from './LargeMasterSyncV3Runtime';
 import { LargeMasterSyncV3Error, type LargeMasterSyncV3RuntimeVersion } from './LargeMasterSyncV3Types';
+import { readV3TariffFxQuote } from './LargeMasterSyncV3TariffFx';
 
 type RecordObject = Record<string, unknown>;
 
@@ -53,6 +54,7 @@ export class LargeMasterSyncV3SaleCatalog {
 
   get version(): LargeMasterSyncV3RuntimeVersion { return this.runtime.version; }
   get tariffId(): string { return id(this.tariff.id); }
+  get fxQuote() { return readV3TariffFxQuote(this.tariff); }
 
   private async priceArticles(articles: RecordObject[]): Promise<V3SaleArticle[]> {
     const eligible = articles.filter(article => id(article.id)
