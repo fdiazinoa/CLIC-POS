@@ -477,7 +477,7 @@ const RECOVERABLE_AUTH_ERROR = new Set([
     'DEVICE_TOKEN_MISSING_LOCAL', 'DEVICE_TOKEN_MISSING_FROM_REGISTER',
 ]);
 
-export function captureStaleTerminalAuthorization(snapshot: TerminalSessionSnapshot): (() => void) | null {
+export function captureStaleTerminalAuthorization(snapshot: TerminalSessionSnapshot, registrationOnly = false): (() => void) | null {
     const storage = getStorage();
     if (!storage) throw Error('SYNC_AUTH_STORAGE_REQUIRED');
     const read = () => [
@@ -493,6 +493,25 @@ export function captureStaleTerminalAuthorization(snapshot: TerminalSessionSnaps
     if (takeoverBlock !== null) throw Error('SYNC_AUTH_TAKEOVER_BLOCKED');
     if (projection === '1') throw Error('SYNC_AUTH_BINDING_PROJECTION_REQUIRED');
     if (statuses.includes('REVOKED')) throw Error('SYNC_AUTH_REVOCATION_REQUIRES_REVIEW');
+    // A legacy register may have saved both tokens without ever setting a status.
+    // Only a fresh, scope-checked ERP /auth may promote that document.
+    if (registrationOnly) {
+        const c = snapshot.credentials;
+        if (c.deviceTokenSource !== 'ERP_REGISTER' || c.authStatus || c.lastAuthError || mirrorError
+            || (mirrorStatus && !['AUTHENTICATED', 'BOUND'].includes(mirrorStatus))
+            || !c.companyId || !c.storeId || !c.syncToken || c.identityMigrationRequired
+            || (c.tenantId && c.erpTenantId && c.tenantId !== c.erpTenantId)
+            || (c.terminalId && c.erpTerminalId && c.terminalId !== c.erpTerminalId))
+            throw Error('SYNC_AUTH_RECOVERY_SCOPE_REQUIRED');
+        const check = () => {
+            if (read().some((value, index) => value !== state[index])) throw Error('SYNC_AUTH_SESSION_CHANGED');
+            assertTerminalBindingMirrors(storage, c);
+            const token = storage.getItem('clic_erp_sync_token');
+            if (token !== null && token !== c.syncToken) throw Error('SYNC_AUTH_SESSION_CHANGED');
+        };
+        check();
+        return check;
+    }
     if (!statuses.some(value => RECOVERABLE_AUTH_STATUS.has(value)) && !errors.some(value => RECOVERABLE_AUTH_ERROR.has(value))) return null;
     if (statuses.some(value => value && !RECOVERABLE_AUTH_STATUS.has(value) && !['AUTHENTICATED', 'BOUND'].includes(value))
         || errors.some(value => value && !RECOVERABLE_AUTH_ERROR.has(value))) throw Error('SYNC_AUTH_STALE_STATE_UNSAFE');

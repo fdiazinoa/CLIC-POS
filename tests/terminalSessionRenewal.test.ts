@@ -236,3 +236,63 @@ test('fiscal recovery rolls back partial WebView writes and preserves newer auth
   assert.equal(values.get('clic_sync_last_auth_error'), 'DEVICE_REVOKED');
   assert.equal(values.get('clic_terminal_authorization_block'), '{}');
 });
+
+const missingRegistration = (patch: Record<string, unknown> = {}) => {
+  const current = credentials({ terminalId: canonicalTerminal, authStatus: undefined, syncTokenExpiresAt: null, ...patch });
+  const values = install(current);
+  values.set('CLIC_POS_DEVICE_ID', current.deviceId);
+  return { current, values };
+};
+
+test('missing registration status needs one ERP proof, survives reload and skips a healthy session', async () => {
+  const { recoverMissingRegistrationStatus } = await import('../services/sync/TerminalSessionRenewal');
+  const { current, values } = missingRegistration();
+  let calls = 0, native = '';
+  setTerminalCredentialNativeWriterForTests(async value => { native = value; });
+  const ports = fiscalRenewalPorts(current, () => { calls++; return authResponse; });
+  const first = recoverMissingRegistrationStatus(ports);
+  assert.ok(first);
+  assert.equal(recoverMissingRegistrationStatus(ports), first);
+  assert.equal((await first).reason, 'AUTHORIZATION_RECOVERED');
+  assert.equal(calls, 1);
+  assert.equal(JSON.parse(native).authStatus, 'AUTHENTICATED');
+  assert.equal(native, values.get('clic_terminal_credentials_v1'));
+  assert.equal(values.get('clic_sync_auth_status'), 'AUTHENTICATED');
+  install(JSON.parse(native));
+  assert.equal(recoverMissingRegistrationStatus(ports), null);
+  assert.equal(calls, 1);
+});
+
+test('automatic repair does not call ERP on a blocked or incomplete registration', async () => {
+  const { recoverMissingRegistrationStatus } = await import('../services/sync/TerminalSessionRenewal');
+  let calls = 0;
+  for (const patch of [{authStatus:'REVOKED'}, {authStatus:'NEEDS_REAUTH'}, {authStatus:'UNKNOWN'},
+    {identityMigrationRequired:true}, {lastAuthError:'DEVICE_SUPERSEDED'}, {storeId:null}, {deviceTokenSource:'OTHER'}]) {
+    const { current } = missingRegistration(patch);
+    const result = await recoverMissingRegistrationStatus(fiscalRenewalPorts(current, () => { calls++; return authResponse; }));
+    assert.ok(!result?.renewed);
+  }
+  const { current, values } = missingRegistration({syncToken:'blocked'});
+  values.set('clic_terminal_authorization_block', '{}');
+  assert.equal((await recoverMissingRegistrationStatus(fiscalRenewalPorts(current, () => { calls++; return authResponse; })))?.renewed, false);
+  assert.equal(calls, 0);
+});
+
+test('missing status stays untrusted on disconnect, wrong echo, takeover or device swap mid-flight', async () => {
+  const { recoverMissingRegistrationStatus } = await import('../services/sync/TerminalSessionRenewal');
+  for (const failure of ['offline','echo','takeover','swap']) {
+    const { current, values } = missingRegistration({authStatus:null,syncToken:failure});
+    let calls = 0;
+    const ports = fiscalRenewalPorts(current, () => {
+      calls++;
+      if (failure === 'offline') throw Error('offline');
+      if (failure === 'takeover') values.set('clic_sync_auth_status','REVOKED');
+      if (failure === 'swap') values.set('CLIC_POS_DEVICE_ID','other');
+      return failure === 'echo' ? {...authResponse,tenantId:'other'} : authResponse;
+    });
+    assert.equal((await recoverMissingRegistrationStatus(ports))?.renewed, false);
+    assert.equal((await recoverMissingRegistrationStatus(ports))?.renewed, false);
+    assert.equal(calls, 1);
+    assert.equal(JSON.parse(values.get('clic_terminal_credentials_v1')!).authStatus, null);
+  }
+});

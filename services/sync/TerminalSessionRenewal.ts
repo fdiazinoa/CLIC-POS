@@ -31,7 +31,7 @@ const literal = (value: unknown): value is string => typeof value === 'string' &
  * current session without re-pairing: the device token, and therefore the fiscal binding
  * and the offline reserve, stay untouched. An answer without a date is an open-ended session.
  */
-const renew = async (ports: SessionRenewalPorts, fiscalRecovery: boolean): Promise<SessionRenewalResult> => {
+const renew = async (ports: SessionRenewalPorts, fiscalRecovery: boolean, registrationOnly = false): Promise<SessionRenewalResult> => {
   const readCredentials = ports.credentials || readTerminalCredentialsSync;
   const readTarget = ports.target || (() => resolveSyncTarget() as RenewalTarget);
   const save = ports.save || saveTerminalSessionCAS;
@@ -53,7 +53,13 @@ const renew = async (ports: SessionRenewalPorts, fiscalRecovery: boolean): Promi
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
     const snapshot = capture();
-    const recoveryGuard = fiscalRecovery ? captureStaleTerminalAuthorization(snapshot) : null;
+    const recoveryGuard = fiscalRecovery ? captureStaleTerminalAuthorization(snapshot, registrationOnly) : null;
+    if (registrationOnly && (!recoveryGuard || credentials.identityMigrationRequired
+      || !literal(credentials.companyId) || !literal(credentials.storeId) || !literal(credentials.syncToken)
+      || credentials.companyId !== snapshot.credentials.companyId || credentials.storeId !== snapshot.credentials.storeId
+      || credentials.syncToken !== snapshot.credentials.syncToken || credentials.deviceTokenSource !== 'ERP_REGISTER'
+      || credentials.lastAuthError || (credentials.authStatus && !['AUTHENTICATED', 'BOUND'].includes(credentials.authStatus))))
+      throw Error('SYNC_AUTH_RECOVERY_SCOPE_REQUIRED');
     const assertCurrent = () => {
       recoveryGuard?.();
       if (!recoveryGuard) return;
@@ -137,3 +143,22 @@ const renewSingleFlight = (ports: SessionRenewalPorts, fiscalRecovery: boolean):
 
 export const renewTerminalSession = (ports: SessionRenewalPorts = {}) => renewSingleFlight(ports, false);
 export const renewFiscalTerminalSession = (ports: SessionRenewalPorts = {}) => renewSingleFlight(ports, true);
+
+// One protected attempt per canonical registration in this WebView. Never let a
+// normal in-flight renewal stand in for the ERP identity proof.
+let registrationAttempt: { document: string; base: string; promise: Promise<SessionRenewalResult> } | undefined;
+export function recoverMissingRegistrationStatus(ports: SessionRenewalPorts = {}): Promise<SessionRenewalResult> | null {
+  const snapshot = (ports.capture || captureTerminalSessionSnapshot)();
+  const c = snapshot.credentials;
+  if (c.deviceTokenSource !== 'ERP_REGISTER' || c.authStatus) return null;
+  const target = (ports.target || resolveSyncTarget)();
+  const base = JSON.stringify([target?.baseUrl, target?.kind, target?.terminalId, snapshot.generation]);
+  if (registrationAttempt?.document === snapshot.document && registrationAttempt.base === base)
+    return registrationAttempt.promise;
+  const promise: Promise<SessionRenewalResult> = renew(ports, true, true).then(result => {
+    if (result.renewed && registrationAttempt?.promise === promise) registrationAttempt = undefined;
+    return result;
+  });
+  registrationAttempt = { document: snapshot.document, base, promise };
+  return promise;
+}

@@ -1,7 +1,7 @@
 import { readTerminalCredentialsSync } from './TerminalCredentialStore';
 import { registerErpSyncTerminal } from '../../utils/erpSyncLifecycle';
 import { resolveLocalDeviceId } from '../../utils/deviceRevocation';
-import { renewFiscalTerminalSession, renewTerminalSession } from './TerminalSessionRenewal';
+import { recoverMissingRegistrationStatus, renewFiscalTerminalSession, renewTerminalSession } from './TerminalSessionRenewal';
 
 export type TerminalReauthorizationResult = {
   ok: boolean;
@@ -66,7 +66,7 @@ export const needsTerminalReauthorization = (): { required: boolean; reason: str
  * device token only and leaves attempt reconciliation to its separate workflow.
  */
 export const reauthorizeTerminal = async (
-  options: { reconcileFiscalSession?: boolean } = {},
+  options: { reconcileFiscalSession?: boolean; recoverRegistrationOnly?: boolean } = {},
 ): Promise<TerminalReauthorizationResult> => {
   const credentials = readTerminalCredentialsSync();
   const deviceId = String(credentials.deviceId || resolveLocalDeviceId() || '').trim();
@@ -74,7 +74,7 @@ export const reauthorizeTerminal = async (
   if (!deviceId || !terminalId) {
     return { ok: false, message: 'La terminal no tiene identidad local para reautorizar (deviceId/terminalId).' };
   }
-  if (!options.reconcileFiscalSession) {
+  if (!options.reconcileFiscalSession && !options.recoverRegistrationOnly) {
     // Registers change the ERP terminal projection, which revokes the offline lease backing any sale that
     // has not reached the ERP yet. Prioritize the pending offline outbox: renew only the session, drain it,
     // and if it cannot be drained do NOT rotate authority. That keeps confirmed sales pushable and turns an
@@ -115,9 +115,11 @@ export const reauthorizeTerminal = async (
     }
   }
 
-  const staleNote = options.reconcileFiscalSession ? '' : await reconcileStaleFiscalCheckout();
-  const session = options.reconcileFiscalSession ? await renewFiscalTerminalSession() : await renewTerminalSession();
-  if (options.reconcileFiscalSession && !session.renewed) {
+  const staleNote = options.reconcileFiscalSession || options.recoverRegistrationOnly ? '' : await reconcileStaleFiscalCheckout();
+  const recovery = recoverMissingRegistrationStatus();
+  if (options.recoverRegistrationOnly && !recovery) return { ok: false, message: '' };
+  const session = await (recovery || (options.reconcileFiscalSession ? renewFiscalTerminalSession() : renewTerminalSession()));
+  if ((recovery || options.reconcileFiscalSession) && !session.renewed) {
     return { ok: false, message: `No se renovó la autorización fiscal: ${session.reason}.` };
   }
   const sessionNote = session.reason === 'AUTHORIZATION_RECOVERED'
