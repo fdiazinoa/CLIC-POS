@@ -1,5 +1,7 @@
 # Verificación de promoción V3 estable
 
+Para compilar por la vía autorizada, configurar `VITE_LARGE_MASTER_SYNC_V3_STABLE=true`, `CLIC_POS_SIGNED_V3_STABLE=true`, `VITE_POS_FISCAL_IDLE_PREFETCH=true` y `VITE_LARGE_MASTER_SYNC_V3_BASE_URL` con el origen HTTPS autorizado. Mantener desactivados candidato, canario, diagnósticos y opciones de QA. La verificación exige el origen y la marca exacta `clic-pos:stable-v3:idle-prefetch:v1` en el JavaScript compilado de `dist/assets` dentro del APK.
+
 Usar únicamente con el artefacto generado en modo `stable-v3`. Completar una copia de `qa/release-evidence.template.json` con observaciones reales y los datos adicionales siguientes.
 
 - `buildMode` igual a `stable-v3`, `packageName` igual a `com.clicpos.app` y `apkPath` absoluto al archivo firmado.

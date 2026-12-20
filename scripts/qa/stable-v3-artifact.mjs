@@ -45,14 +45,19 @@ function verifyArchive(apk, evidence) {
     && Object.keys(hashes).length === files.length && files.includes(prefix + 'index.html')
     && files.some(name => name.endsWith('.js') && name.startsWith(prefix + 'assets/')), 'inventario de assets');
   let originPresent = false;
+  let markerPresent = false;
   for (const entry of files) {
     const name = entry.slice(prefix.length);
     check(!/[?*[\\]/.test(name) && name.split('/').every(seg => seg && seg !== '.' && seg !== '..'), 'ruta de asset');
     const bytes = read(entry);
-    if (name.endsWith('.js') && bytes.includes(JSON.stringify(evidence.downloadOrigin))) originPresent = true;
+    if (name.startsWith('assets/') && name.endsWith('.js')) {
+      originPresent ||= bytes.includes(JSON.stringify(evidence.downloadOrigin));
+      markerPresent ||= bytes.includes(JSON.stringify('clic-pos:stable-v3:idle-prefetch:v1'));
+    }
     check(sha256(bytes) === hashes[name], 'hash de ' + name);
     if (['cordova.js','cordova_plugins.js'].includes(name)) check(!bytes.length, name);
   }
+  check(markerPresent, 'marca JS stable-v3 ausente');
   check(originPresent, 'downloadOrigin ausente en assets');
 }
 

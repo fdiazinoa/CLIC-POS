@@ -52,9 +52,14 @@ test('stable-v3 checks archive bytes, tool results and exact signed asset set', 
     const apkPath = join(dir, 'fixture.zip');
     mkdirSync(join(dir, 'assets/public/assets'), { recursive: true });
     writeFileSync(join(dir, 'assets/public/index.html'), 'html');
-    writeFileSync(join(dir, 'assets/public/assets/app.js'), JSON.stringify(manifest.downloadOrigin));
-    const hashes = { 'index.html': digest('html'), 'assets/app.js': digest(JSON.stringify(manifest.downloadOrigin)) };
-    function archive(extra: object) {
+    const origin = JSON.stringify(manifest.downloadOrigin);
+    const marker = JSON.stringify('clic-pos:stable-v3:idle-prefetch:v1');
+    const bundle = origin + ';' + marker;
+    // A JS file outside dist/assets must never satisfy either check.
+    writeFileSync(join(dir, 'assets/public/other.js'), bundle);
+    function archive(extra: object, script = bundle) {
+      writeFileSync(join(dir, 'assets/public/assets/app.js'), script);
+      const hashes = { 'index.html': digest('html'), 'assets/app.js': digest(script), 'other.js': digest(bundle) };
       writeFileSync(join(dir, 'assets/clic-pos-stable.json'), JSON.stringify({ ...manifest, hashes, ...extra }));
       rmSync(apkPath, { force: true });
       execFileSync('zip', ['-qr', apkPath, 'assets'], { cwd: dir });
@@ -65,9 +70,11 @@ test('stable-v3 checks archive bytes, tool results and exact signed asset set', 
     assert.throws(() => validatePromotionEvidence(baseline, { ...valid, apkSha256: digest('other') }), /apkSha256/);
     for (const change of [{ buildMode: 'normal-v2' }, { operationalV3Candidate: true },
       { sourceCommit: 'b'.repeat(40) }, { idlePrefetch: false }, { hashes: {} },
-      { hashes: { ...hashes, 'assets/app.js': digest('tampered') } }]) {
+      { hashes: { 'index.html': digest('html'), 'other.js': digest(bundle), 'assets/app.js': digest('tampered') } }]) {
       assert.throws(() => validatePromotionEvidence(baseline, archive(change)), /manifiesto|inventario|hash de/);
     }
+    assert.throws(() => validatePromotionEvidence(baseline, archive({}, origin)), /marca JS/);
+    assert.throws(() => validatePromotionEvidence(baseline, archive({}, marker)), /downloadOrigin/);
     const current = archive({});
     output('aapt', "package: name='com.clicpos.phase1qa' versionCode='1845' versionName='1.1.845'");
     assert.throws(() => validatePromotionEvidence(baseline, current), /paquete/);
