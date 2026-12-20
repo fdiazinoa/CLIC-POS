@@ -444,7 +444,7 @@ const walk = (dir, relative = '') => {
   }
 };
 walk(dist);
-if (process.env.VITE_LARGE_MASTER_SYNC_V3_STABLE === 'true' && !openDayPackaged) {
+if ((stableV3 || process.env.VITE_POS_OPEN_DAY_ENABLED === 'true') && !openDayPackaged) {
   throw new Error('Falta recuperación de jornada en el JavaScript del APK estable');
 }
 if (!Object.keys(hashes).length) throw new Error('dist está vacío');

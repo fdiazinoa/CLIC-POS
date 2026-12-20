@@ -66,7 +66,7 @@ test('exact pre-Gradle producer binds stable metadata and packaged hashes, rejec
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   const dist=join(root,'dist'),assets=join(root,'android/app/src/main/assets'),web=join(assets,'public');
   const report=join(root,'report.json'),marker=join(assets,'clic-pos-stable.json'),metadata=join(root,'metadata.json');
-  const candidateJs='const origin='+JSON.stringify(origin);
+  const candidateJs='const origin='+JSON.stringify(origin)+';const recovery="clic-pos:open-day:v1";';
   const js=candidateJs+';const buildMode="clic-pos:stable-v3:idle-prefetch:v1";';
   for(const dir of [dist,web]){mkdirSync(join(dir,'assets'),{recursive:true});writeFileSync(join(dir,'index.html'),'index');writeFileSync(join(dir,'assets/runtime.js'),candidateJs);}
   const emit=(env:NodeJS.ProcessEnv)=>producer('ASSET_REPORT=',[root,report,sha,'1845','1.1.845'],env);
