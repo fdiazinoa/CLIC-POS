@@ -55,6 +55,10 @@ if [[ "${PLAIN_VERSION_NAME}" == "true" && "${V3_CANDIDATE_ENABLED}" != "true" ]
 fi
 export CLIC_POS_RELEASE_PLAIN_VERSION_NAME="${PLAIN_VERSION_NAME}"
 # Explicit false overrides Vite dotenv files as well as caller environment.
+if [[ "${VITE_LARGE_MASTER_SYNC_V3_STABLE-false}" == "true" ]]; then
+  [[ "${VITE_POS_OPEN_DAY_ENABLED-true}" == "true" ]] || fail "V3 estable requiere recuperación de jornada."
+  export VITE_POS_OPEN_DAY_ENABLED=true
+fi
 export VITE_LARGE_MASTER_SYNC_V3_CANARY="${V3_CANARY_ENABLED}"
 export VITE_LARGE_MASTER_SYNC_V3_CANDIDATE="${V3_CANDIDATE_ENABLED}"
 export CLIC_POS_SIGNED_V3_CANARY="${SIGNED_V3_CANARY_OPT_IN}"
@@ -389,6 +393,7 @@ const hashes = {};
 const operationalV3Candidate = process.env.VITE_LARGE_MASTER_SYNC_V3_CANDIDATE === 'true';
 const downloadOrigin = operationalV3Candidate ? process.env.VITE_LARGE_MASTER_SYNC_V3_BASE_URL : null;
 const downloadOriginAssets = [];
+let openDayPackaged = false;
 const walk = (dir, relative = '') => {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const name = path.join(relative, entry.name);
@@ -397,6 +402,9 @@ const walk = (dir, relative = '') => {
       const original = fs.readFileSync(path.join(dist, name));
       const copy = fs.readFileSync(path.join(packaged, name));
       if (!original.equals(copy)) throw new Error(`Asset distinto: ${name}`);
+      if (name.startsWith('assets/') && name.endsWith('.js') && copy.includes('clic-pos:open-day:v1')) {
+        openDayPackaged = true;
+      }
       hashes[name] = crypto.createHash('sha256').update(copy).digest('hex');
       if (operationalV3Candidate && name.endsWith('.js') && downloadOrigin
         && copy.toString('utf8').includes(JSON.stringify(downloadOrigin))) downloadOriginAssets.push(name);
@@ -404,6 +412,9 @@ const walk = (dir, relative = '') => {
   }
 };
 walk(dist);
+if (process.env.VITE_LARGE_MASTER_SYNC_V3_STABLE === 'true' && !openDayPackaged) {
+  throw new Error('Falta recuperación de jornada en el JavaScript del APK estable');
+}
 if (!Object.keys(hashes).length) throw new Error('dist está vacío');
 if (operationalV3Candidate && !downloadOriginAssets.length) {
   throw new Error('El origen V3 validado no está presente en los assets JavaScript empaquetados');
@@ -474,6 +485,7 @@ rm "${RELEASE_GATE_REPORT}"
 
 cat > "${REPORT_DEST}" <<EOF
 versionCode=${NEXT_VERSION_CODE}
+openDayEnabled=${VITE_POS_OPEN_DAY_ENABLED-false}
 versionName=${ARTIFACT_VERSION_NAME}
 functionalBaselineVersion=${SOURCE_VERSION_NAME}
 diagnosticBuild=${CLIC_POS_DIAGNOSTICS:-false}
