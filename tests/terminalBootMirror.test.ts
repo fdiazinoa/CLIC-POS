@@ -86,7 +86,10 @@ test('native read failure and concurrent rotation cannot overwrite newer web cre
 });
 
 test('a complete BOUND mirror cannot mask a native revocation or scope conflict', async () => {
-  for (const patch of [{ authStatus: 'REVOKED' }, { companyId: 'other' }, { storeId: 'other' }, { tenantId: 'other' }]) {
+  for (const patch of [
+    { authStatus: 'REVOKED' }, { authStatus: 'REVOKED', terminalId: null, erpTerminalId: null },
+    { companyId: 'other' }, { storeId: 'other' }, { tenantId: 'other' },
+  ]) {
     const values = setup();
     values.set(key, JSON.stringify(native));
     setTerminalCredentialNativeReaderForTests(async () => JSON.stringify({ ...native, ...patch }));
