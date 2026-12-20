@@ -199,3 +199,29 @@ test('equal expiry and mixed pool use the SQLite reserve index without temporary
   assert.match(plans.join(' '),/pos_fiscal_permits_pool_v2/);
   assert.doesNotMatch(plans.join(' '),/TEMP B-TREE/);
 });
+
+test('invalid and expired sessions never use idle evidence or issue a request',async t=>{
+  const f=await fixture(t);
+  const check=t.mock.method(f.native,'salePermitReserveUntil');
+  f.credentials.syncToken='mismatched';
+  await f.client.prefetchOnIdleSync();
+  f.credentials.syncToken='synthetic-sync';
+  f.credentials.syncTokenExpiresAt=new Date(f.clock.now-1).toISOString();
+  await f.client.prefetchOnIdleSync();
+  assert.equal(f.calls(),1);
+  assert.equal(check.mock.callCount(),0);
+});
+
+test('low balance cannot bypass session rotation during the local read',async t=>{
+  const f=await fixture(t);
+  f.native.salePermitReserveUntil=async()=>{f.credentials.deviceToken='rotated';return null;};
+  await assert.rejects(f.client.prefetchOnIdleSync(),/SCOPE_CHANGED/);
+  assert.equal(f.calls(),1);
+});
+
+test('insufficient validity after the local read triggers the full refill',async t=>{
+  const f=await fixture(t);
+  f.native.salePermitReserveUntil=async()=>f.clock.now+60000;
+  await f.client.prefetchOnIdleSync();
+  assert.equal(f.calls(),2);
+});
