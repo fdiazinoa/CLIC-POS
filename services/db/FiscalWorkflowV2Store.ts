@@ -67,6 +67,19 @@ export class NativeFiscalWorkflowV2Store implements FiscalWorkflowStore {
  async refillOperation(scopeKey:string):Promise<string>{return this.transaction(async sql=>{let row=one(await sql.query('SELECT operation_id FROM pos_fiscal_refill_v2 WHERE scope_key=?',[scopeKey]));if(!row){row={operation_id:createUuid()};await sql.run('INSERT INTO pos_fiscal_refill_v2(scope_key,operation_id)VALUES(?,?)',[scopeKey,row.operation_id],false);}return row.operation_id;});}
  /** The ERP rejects a reused operation id after a lease rotation; rotate it once instead of looping 409s. */
  async rotateRefillOperation(scopeKey:string):Promise<string>{return this.transaction(async sql=>{await sql.run('DELETE FROM pos_fiscal_refill_v2 WHERE scope_key=?',[scopeKey],false);const operation_id=createUuid();await sql.run('INSERT INTO pos_fiscal_refill_v2(scope_key,operation_id)VALUES(?,?)',[scopeKey,operation_id],false);return operation_id;});}
+ // Read only. Replayed permits may already have been reserved or consumed.
+ async salePermitReserveUntil(scopeKey:string,authorityHash:string,afterIso:string):Promise<number|null>{
+  return this.lock(async()=>{
+   const rows=(await this.connection().query(`
+    SELECT expires_at FROM pos_fiscal_permits_v2
+    WHERE scope_key=? AND state='AVAILABLE' AND expires_at>?
+      AND json_extract(permit_json,'$.operationKind')='SALE'
+      AND json_extract(permit_json,'$.authorityHash')=?
+      AND json_extract(permit_json,'$.leaseId') IS NULL
+    ORDER BY expires_at,permit_id LIMIT 2`,[scopeKey,afterIso,authorityHash])).values;
+   return rows?.length===2 ? Math.min(...rows.map(row=>Date.parse(row.expires_at))) : null;
+  });
+ }
  async savePermits(scopeKey:string,operationId:string,permits:FiscalWorkflowPermitV2[]):Promise<void>{await this.transaction(async sql=>{const operation=one(await sql.query('SELECT operation_id FROM pos_fiscal_refill_v2 WHERE scope_key=?',[scopeKey]));if(operation?.operation_id!==operationId)fail();if(permits.length>16)fail();for(const permit of permits){const encoded=JSON.stringify(permit);const old=one(await sql.query('SELECT permit_json FROM pos_fiscal_permits_v2 WHERE permit_id=?',[permit.permitId]));if(old){const previous=JSON.parse(old.permit_json);if(JSON.stringify({...previous,state:undefined})!==JSON.stringify({...permit,state:undefined}))fail();continue;}if(permit.state&&permit.state!=='PERMIT')continue;await sql.run("INSERT INTO pos_fiscal_permits_v2(permit_id,transaction_id,scope_key,permit_json,expires_at,state)VALUES(?,?,?,?,?,'AVAILABLE')",[permit.permitId,permit.transactionId,fiscalWorkflowScopeKey(permit.scope),encoded,permit.expiresAt],false);}await sql.run('DELETE FROM pos_fiscal_refill_v2 WHERE scope_key=? AND operation_id=?',[scopeKey,operationId],false);});}
  async checkoutForTable(scopeKey:string,accountId:string,tableId:string):Promise<FiscalWorkflowCheckoutV2|null>{return this.lock(async()=>{
   const row=(await this.connection().query("SELECT c.checkout_json FROM pos_fiscal_checkouts_v2 c JOIN documents s ON s.collection_name='v3TicketSettlements' AND s.doc_id=? AND json_extract(s.data,'$.transactionId')=c.transaction_id WHERE c.scope_key=? AND c.phase IN ('COMMITTED','ACKNOWLEDGED')",[accountId,scopeKey])).values?.[0];

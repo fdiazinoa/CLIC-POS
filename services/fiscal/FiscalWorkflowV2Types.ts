@@ -47,6 +47,7 @@ export interface FiscalWorkflowStore {
  refillOperation(scopeKey:string):Promise<string>;
  /** Rotates the persisted issuance operation for a scope (explicit ERP 409/lease rotation). */
  rotateRefillOperation?(scopeKey:string):Promise<string>;
+ salePermitReserveUntil?(scopeKey:string,authorityHash:string,afterIso:string):Promise<number|null>;
  savePermits(scopeKey:string,operationId:string,permits:FiscalWorkflowPermitV2[]):Promise<void>;
  reserveCheckout(scopeKey:string,cartIdentity:string,selection?:{operationKind:'RETURN'|'VOID';originalReference:NonNullable<FiscalWorkflowPermitV2['originalReference']>},operationId?:string,options?:FiscalWorkflowReserveOptions):Promise<FiscalWorkflowCheckoutV2>;
  markPaymentPossible(checkoutId:string,paymentId:string,evidence?:OfflineFiscalPaymentEvidence):Promise<void>;
