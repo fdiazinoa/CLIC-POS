@@ -217,14 +217,14 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
  },
  clockNotice(){return fiscalClockNotice(allocationPreparationError,leasePreparationError);},
  async prepareOfflineAuthority():Promise<void>{
-  await this.prefetchOfflineAllocation().catch(()=>undefined);
+  const notifyFailure = captureReserveFailure();
+  await this.prefetchOfflineAllocation(notifyFailure).catch(()=>undefined);
   if(allocationPreparationError?.startsWith('OFFLINE_FISCAL_CLOCK_'))return;
   try{if(await store()?.offlineAllocation?.(await readOfflineAuthority()))return;}catch{/* V1 still checks its own unchanged authority. */}
-  await this.prefetchOfflineLease();
+  await this.prefetchOfflineLease(notifyFailure);
  },
- async prefetchOfflineAllocation():Promise<void>{
+ async prefetchOfflineAllocation(notifyFailure = captureReserveFailure()):Promise<void>{
   if(allocationPrefetch)return allocationPrefetch;
-  const notifyFailure = captureReserveFailure();
   let repeatedAuthorityChange=false;
   allocationPrefetch=(async()=>{const native=store();if(!native?.saveAllocation)return;const local=await readOfflineAuthority(),epoch=generation,captured=readAuth();captured.assertCurrent();
    const operationKey=offlineFiscalAllocationRefillKey(local);
@@ -485,9 +485,8 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
   return out;
  },
  async offlineReady():Promise<boolean>{const readiness=await this.offlineReadiness();if(readiness.reason==='READY_ALLOCATION')return true;try{const native=store();if(!native?.offlineLease)return false;const authority=await readOfflineAuthority();if(await native.offlineLease(authority))return true;const current=await native.currentCheckout(fiscalWorkflowScopeKey(authority.scope));return Boolean(current?.phase==='EFFECT_POSSIBLE'&&current.permit?.leaseId&&await bindingCompatible(native,current.offlineBindingHash,authority)&&Number.isFinite(Date.parse(current.offlineEffectAt||''))&&Date.parse(current.offlineEffectAt!)<Date.parse(current.permit.expiresAt));}catch{return false;}},
- prefetchOfflineLease():Promise<void>{
+ prefetchOfflineLease(notifyFailure = captureReserveFailure()):Promise<void>{
   if(offlinePrefetch)return offlinePrefetch;
-  const notifyFailure = captureReserveFailure();
   offlinePrefetch=(async()=>{
    const native=store();if(!native?.saveOfflineLeasePage||!native.offlineLease||!native.offlineLeasePermitCount)return;
    const authority=await readOfflineAuthority(),epoch=generation;
