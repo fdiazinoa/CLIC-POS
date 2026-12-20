@@ -630,10 +630,10 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
       ||!/^\d{9}(?:\d{2})?$/.test(permit.issuerRnc)||!Number.isFinite(Date.parse(permit.expiresAt))||Date.parse(permit.expiresAt)<=Date.now()
       ||!permit.transactionId||!permit.permitId||!permit.nonce||permit.authorityHash!==data.authorityHash||permit.state&&permit.state!=='PERMIT')fail();
     auth.assertCurrent();if(epoch!==generation||!hasFiscalWorkflowCapability(auth.base,auth.headers))fail('FISCAL_WORKFLOW_DISABLED');
-    await native.savePermits(key,operationId,data.permits);auth.assertCurrent();if(epoch!==generation)fail('FISCAL_WORKFLOW_DISABLED');
+    await native.savePermits(key,operationId,data.permits,idlePrefetchEnabled);auth.assertCurrent();if(epoch!==generation)fail('FISCAL_WORKFLOW_DISABLED');
     if(data.refillRequired){currentAuthority=null;continue;}
     currentAuthority={fingerprint:authorityFingerprint(auth),authorityHash:data.authorityHash,expires:Date.now()+300000};
-    if(idlePrefetchEnabled)recentRefill={at:Date.now(),native};
+    if(idlePrefetchEnabled)recentRefill=data.permits.length>=2?{at:Date.now(),native}:null;
     return;
    }
    fail('FISCAL_WORKFLOW_PERMIT_REQUIRED');
