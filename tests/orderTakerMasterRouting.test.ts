@@ -353,15 +353,29 @@ test('tentativa B parcial restaura ownership A y permite limpiar A obsoleta', as
 
 test('timeouts de transporte customer/release comienzan después de resolver master', () => {
   const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
-  const customer = app.slice(app.indexOf('const handleAddCustomer'), app.indexOf('const handleRepairLegacyReceivables'));
-  assert.ok(customer.indexOf("resolveValidatedOperationalApiUrl('/api/customers')") < customer.indexOf('dispatchLegacyLanMutation<any>'));
-  assert.match(customer, /url: customerEndpoint,[\s\S]*?timeoutMs: 5000/);
   const pos = readFileSync(new URL('../components/POSInterface.tsx', import.meta.url), 'utf8');
-  const closeRelease = pos.slice(pos.indexOf("const releaseEndpoint = await resolveValidatedOperationalApiUrl('/api/mesas/liberar')"), pos.indexOf('await onExitToMap', pos.indexOf("const releaseEndpoint = await resolveValidatedOperationalApiUrl('/api/mesas/liberar')")));
-  assert.ok(closeRelease.indexOf('resolveValidatedOperationalApiUrl') < closeRelease.indexOf('dispatchLegacyLanMutation<any>'));
-  assert.match(closeRelease, /url: releaseEndpoint,[\s\S]*?timeoutMs: 4000/);
-  const emptyRelease = pos.slice(pos.indexOf("try { releaseEndpoint = await resolveValidatedOperationalApiUrl('/api/mesas/liberar'); }"), pos.indexOf('const releaseData', pos.indexOf("try { releaseEndpoint = await resolveValidatedOperationalApiUrl('/api/mesas/liberar'); }")));
-  assert.ok(emptyRelease.indexOf('resolveValidatedOperationalApiUrl') < emptyRelease.indexOf('dispatchLegacyLanMutation<any>'));
-  assert.match(emptyRelease, /url: releaseEndpoint,[\s\S]*?timeoutMs: 2500/);
+  const transport = (source: string, from: string, until: string, route: string, endpoint: string, timeout: number) => {
+    const start = source.indexOf(from);
+    const end = source.indexOf(until, start);
+    assert.ok(start >= 0 && end > start, from);
+    const block = source.slice(start, end);
+    const resolve = block.indexOf(`${endpoint} = await resolveValidatedOperationalApiUrl('${route}')`);
+    const dispatch = block.indexOf('await dispatchLegacyLanMutation<any>({');
+    assert.ok(resolve >= 0 && dispatch > resolve, route);
+    const request = block.slice(dispatch);
+    const url = request.indexOf(`url: ${endpoint},`);
+    const deadline = request.indexOf(`timeoutMs: ${timeout},`);
+    assert.ok(url >= 0 && deadline > url && request.indexOf('});') > deadline);
+    assert.equal(block.match(/timeoutMs:/g)?.length, 1);
+    assert.equal(block.match(/dispatchLegacyLanMutation/g)?.length, 1);
+    return block;
+  };
+  const customer = transport(app, 'const handleAddCustomer', 'const handleRepairLegacyReceivables',
+    '/api/customers', 'customerEndpoint', 5000);
+  const releaseEnd = 'const releaseData = releaseRes.data';
+  const closeRelease = transport(pos, "const releaseEndpoint = await resolveValidatedOperationalApiUrl('/api/mesas/liberar')",
+    releaseEnd, '/api/mesas/liberar', 'releaseEndpoint', 4000);
+  const emptyRelease = transport(pos, "try { releaseEndpoint = await resolveValidatedOperationalApiUrl('/api/mesas/liberar'); }",
+    releaseEnd, '/api/mesas/liberar', 'releaseEndpoint', 2500);
   for (const source of [customer, closeRelease, emptyRelease]) assert.doesNotMatch(source, /requestJson<any>|fetch\(/);
 });
