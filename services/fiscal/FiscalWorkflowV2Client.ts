@@ -23,7 +23,7 @@ import {fiscalStatusSourceChecksum} from './FiscalStatusProof';
 import {sha256Utf8} from '../sync/LargeMasterSyncV3Client';
 import {readOfflineFiscalLocalAuthority,offlineFiscalSessionState} from './OfflineFiscalLeaseContext';
 import {recordCheckoutTrace} from '../audit/CheckoutTrace';
-import {notifyOfflineFiscalReserveDegraded} from './OfflineFiscalReconciliation';
+import {captureReserveFailure} from './OfflineFiscalReconciliation';
 import {absoluteFiscalRecoveryIdentity,isAbsoluteFiscalRecoveryScope} from './AbsoluteFiscalRecoveryIdentity';
 import type {AbsoluteFiscalRecoveryCandidate} from '../db/AbsoluteFiscalRecoveryStore';
 import {validateOfflineFiscalLease,validateOfflineFiscalPermit,type OfflineFiscalLease,type TableFiscalSaleContext} from './OfflineFiscalLease';
@@ -88,7 +88,9 @@ const LOCAL_SIGNING_PROBE_TIMEOUT_MS = 2_000;
 // Keep the original ERP error for callers. Only the retry scheduler needs
 // to distinguish an unlabelled HTTP rejection from a transport outage.
 const permanentRejections = new WeakSet<Error>();
+const retryableHttpErrors = new WeakSet<Error>();
 const retryCause = (code: string, error: unknown) =>
+ error instanceof Error && retryableHttpErrors.has(error) ? 'OFFLINE_FISCAL_NETWORK_ERROR' :
  error instanceof Error && permanentRejections.has(error) ? 'FISCAL_REQUEST_REJECTED' :
  error instanceof TypeError && /failed to fetch|networkerror|network request failed|load failed/i.test(error.message)
   ? 'OFFLINE_FISCAL_NETWORK_ERROR' : code;
@@ -125,7 +127,13 @@ const ALLOCATION_TIMEOUT_MS = 25_000;
 
 const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,timeoutMs=8000)=>{
   const auth=readAuth();auth.assertCurrent();const controller=new AbortController(),abort=()=>controller.abort();signal?.addEventListener('abort',abort,{once:true});const timer=setTimeout(abort,timeoutMs);
-  try{const response=await fetchImpl(`${auth.base}/fiscal/workflow/v2/${path}`,{method:body?'POST':'GET',headers:{...auth.headers,'x-pos-capabilities':'largeMasterSyncV3 fiscalReturnConsumerFinalE32',Accept:'application/json',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{}),credentials:'omit',cache:'no-store',redirect:'error',signal:controller.signal});const data=await response.json();auth.assertCurrent();if(!response.ok){
+  try{const response=await fetchImpl(`${auth.base}/fiscal/workflow/v2/${path}`,{method:body?'POST':'GET',headers:{...auth.headers,'x-pos-capabilities':'largeMasterSyncV3 fiscalReturnConsumerFinalE32',Accept:'application/json',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{}),credentials:'omit',cache:'no-store',redirect:'error',signal:controller.signal});let data;
+   try { data = await response.json(); }
+   catch (error) {
+    if(error instanceof Error && !response.ok && ([408,429].includes(response.status) || response.status >= 500)) retryableHttpErrors.add(error);
+    throw error;
+   }
+   auth.assertCurrent();if(!response.ok){
     const error = Error(typeof data?.code==='string'?data.code:'FISCAL_WORKFLOW_UNAVAILABLE');
     if(response.status>=400 && response.status<500 && ![408,429].includes(response.status)) permanentRejections.add(error);
     throw error;
@@ -216,6 +224,7 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
  },
  async prefetchOfflineAllocation():Promise<void>{
   if(allocationPrefetch)return allocationPrefetch;
+  const notifyFailure = captureReserveFailure();
   let repeatedAuthorityChange=false;
   allocationPrefetch=(async()=>{const native=store();if(!native?.saveAllocation)return;const local=await readOfflineAuthority(),epoch=generation,captured=readAuth();captured.assertCurrent();
    const operationKey=offlineFiscalAllocationRefillKey(local);
@@ -248,7 +257,7 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
    await native.saveAllocation(data.authorization as OfflineFiscalAllocation,local,data.serverTime);await native.savePermits(operationKey,operationId,[]);allocationPreparationError=null;
    if(typeof window!=='undefined')window.dispatchEvent(new CustomEvent('offlineFiscalReserveUpdated'));
   })().catch(async error=>{allocationPreparationError=error instanceof Error&&/^[A-Z0-9_]+$/.test(error.message)?error.message:error instanceof Error&&error.name==='AbortError'?'OFFLINE_FISCAL_PREPARATION_TIMEOUT':'OFFLINE_FISCAL_PREPARATION_FAILED';if(typeof console!=='undefined')console.warn('[fiscal] offline allocation preparation failed',preparationDiagnostic(error));const code=allocationPreparationError;
-   if(repeatedAuthorityChange||/^(FISCAL_ALLOCATION_(MASTER_REQUIRED|RANGE_REQUIRED)|FISCAL_WORKFLOW_(SCOPE_CHANGED|DEVICE_CHANGED|ERP_ACTIVE_REQUIRED|ASSIGNMENT_REQUIRED|ISSUER_SCOPE_REQUIRED))$/.test(code))await withdrawErpAuthority('allocation',code);else notifyOfflineFiscalReserveDegraded(retryCause(code,error));throw error;}).finally(()=>{allocationPrefetch=null;});return allocationPrefetch;
+   if(repeatedAuthorityChange||/^(FISCAL_ALLOCATION_(MASTER_REQUIRED|RANGE_REQUIRED)|FISCAL_WORKFLOW_(SCOPE_CHANGED|DEVICE_CHANGED|ERP_ACTIVE_REQUIRED|ASSIGNMENT_REQUIRED|ISSUER_SCOPE_REQUIRED))$/.test(code))await withdrawErpAuthority('allocation',code);else notifyFailure(retryCause(code,error));throw error;}).finally(()=>{allocationPrefetch=null;});return allocationPrefetch;
  },
  async allocationDraft(checkout:FiscalWorkflowCheckoutV2){const native=store();if(!native?.allocationDraft)fail('OFFLINE_FISCAL_NATIVE_REQUIRED');const draft=await native!.allocationDraft!(checkout);if(!checkout.allocation||![0,1,2].includes(draft.fiscalEnvironment)||checkout.allocation.environment!==undefined&&checkout.allocation.environment!==draft.fiscalEnvironment)fail('OFFLINE_FISCAL_SOURCE_AUTHORITY_CHANGED');checkout.allocation.environment=draft.fiscalEnvironment;return draft;},
  async offlineStatus():Promise<{remaining:number;validUntil:string|null;remainingByType?:Record<string,number>}|null>{try{const native=store(),local=await readOfflineAuthority(),allocation=await native?.allocationAvailability?.(local);if(allocation)return {remaining:Object.values(allocation.remaining).reduce((sum,n)=>sum+n,0),validUntil:null,remainingByType:allocation.remaining};if(!native?.offlineLease||!native.offlineLeasePermitCount)return null;const lease=await native.offlineLease(await readOfflineAuthority());return lease?{remaining:await native.offlineLeasePermitCount(lease.leaseId,true),validUntil:lease.validUntil}:null;}catch{return null;}},
@@ -478,6 +487,7 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
  async offlineReady():Promise<boolean>{const readiness=await this.offlineReadiness();if(readiness.reason==='READY_ALLOCATION')return true;try{const native=store();if(!native?.offlineLease)return false;const authority=await readOfflineAuthority();if(await native.offlineLease(authority))return true;const current=await native.currentCheckout(fiscalWorkflowScopeKey(authority.scope));return Boolean(current?.phase==='EFFECT_POSSIBLE'&&current.permit?.leaseId&&await bindingCompatible(native,current.offlineBindingHash,authority)&&Number.isFinite(Date.parse(current.offlineEffectAt||''))&&Date.parse(current.offlineEffectAt!)<Date.parse(current.permit.expiresAt));}catch{return false;}},
  prefetchOfflineLease():Promise<void>{
   if(offlinePrefetch)return offlinePrefetch;
+  const notifyFailure = captureReserveFailure();
   offlinePrefetch=(async()=>{
    const native=store();if(!native?.saveOfflineLeasePage||!native.offlineLease||!native.offlineLeasePermitCount)return;
    const authority=await readOfflineAuthority(),epoch=generation;
@@ -540,7 +550,7 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
   })().catch(async error=>{leasePreparationError=error instanceof Error&&/^[A-Z0-9_]+$/.test(error.message)?error.message:error instanceof Error&&error.name==='AbortError'?'OFFLINE_FISCAL_PREPARATION_TIMEOUT':'OFFLINE_FISCAL_PREPARATION_FAILED';if(typeof console!=='undefined')console.warn('[fiscal] offline lease preparation failed',preparationDiagnostic(error));const code=leasePreparationError;
    // Explicit ERP lease withdrawal is authoritative and durable; anything else is quarantined in memory
    // and reconciled online without destroying a reserve whose fiscal identity did not change.
-   if(/^(FISCAL_OFFLINE_(LEASE_REVOKED|BINDING_CHANGED|AUTHORITY_CHANGED|MASTER_REQUIRED)|OFFLINE_FISCAL_LEASE_REVOKED)$/.test(code))await withdrawErpAuthority('lease',code);else notifyOfflineFiscalReserveDegraded(retryCause(code,error));throw error;}).finally(()=>{offlinePrefetch=null;});return offlinePrefetch;
+   if(/^(FISCAL_OFFLINE_(LEASE_REVOKED|BINDING_CHANGED|AUTHORITY_CHANGED|MASTER_REQUIRED)|OFFLINE_FISCAL_LEASE_REVOKED)$/.test(code))await withdrawErpAuthority('lease',code);else notifyFailure(retryCause(code,error));throw error;}).finally(()=>{offlinePrefetch=null;});return offlinePrefetch;
  },
  async reserveReturnCheckout(cartIdentity:string,operationId:string):Promise<FiscalWorkflowCheckoutV2>{
   const native=store();

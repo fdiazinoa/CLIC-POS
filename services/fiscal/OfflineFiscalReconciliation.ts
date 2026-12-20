@@ -64,7 +64,7 @@ export function createFiscalReconciliation(ports: Ports) {
       pending = true;
       paused = false;
     }
-    if (!pending || paused) return Promise.resolve(false);
+    if (!pending || (paused && reason !== 'verify')) return Promise.resolve(false);
     cancel();
     if (reason !== 'verify') {
       if (reason !== 'retry') attempt = 0;
@@ -80,7 +80,7 @@ export function createFiscalReconciliation(ports: Ports) {
       try { result = await ports.check(current, reason === 'verify'); }
       catch (error) { result = {reason: error instanceof Error ? error.message : 'UNKNOWN'}; }
       if (!current()) return false;
-      if (paused) { flight = undefined; observer?.('paused'); return false; }
+      if (paused && reason !== 'verify') { flight = undefined; observer?.('paused'); return false; }
       if (result.reason === 'READY_V1' || result.reason === 'READY_ALLOCATION') {
         trace('OFFLINE_RESERVE_RECOVERED', reason + ': ' + result.reason);
         success();
@@ -106,7 +106,11 @@ export function createFiscalReconciliation(ports: Ports) {
     else { invalidate(); if (pending) observer?.('pending'); }
   };
   return {
-    run, degraded, visibility, success, reset, sessionChanged,
+    run, degraded, visibility, reset, sessionChanged,
+    capture() {
+      const start = epoch;
+      return (code: string) => { if (start === epoch) degraded(code); };
+    },
     subscribe(next: Observer) {
       observer = next;
       return () => { if (observer === next) { observer = undefined; reset(); } };
@@ -132,6 +136,14 @@ function attach() {
   window.addEventListener('terminalSessionRenewed', reconciliation.sessionChanged);
   window.addEventListener('online', () => void reconciliation.run('online'));
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', reconciliation.visibility);
+}
+export function captureReserveFailure() {
+  const notify = reconciliation.capture();
+  return (code: string) => {
+    if (typeof window === 'undefined') return;
+    attach();
+    notify(code);
+  };
 }
 export function notifyOfflineFiscalReserveDegraded(code: string): void {
   if (typeof window === 'undefined') return;

@@ -134,7 +134,7 @@ test('real preparation distinguishes a rejected request from a failed fetch with
   const host = new EventTarget();
   Object.defineProperty(globalThis,'window',{configurable:true,value:host});
   try {
-    for (const rejected of [false,true]) {
+    for (const status of [0,403,401,429,503]) {
       const states:string[]=[];
       const dispose=subscribeFiscalReconciliation(state=>states.push(state));
       try {
@@ -145,13 +145,13 @@ test('real preparation distinguishes a rejected request from a failed fetch with
           readAuth:()=>({base:'https://test.invalid',headers:{},descriptor:scope,assertCurrent(){}}),
           fetchImpl:async()=>{
             calls++;
-            if(rejected)return {ok:false,status:403,json:async()=>({})};
+            if(status)return {ok:false,status,json:async()=>{ if(status===403)return {};throw SyntaxError('Not JSON'); }};
             throw new TypeError('Failed to fetch');
           },
         } as any);
         await client.prepareOfflineAuthority();
         assert.equal(calls,1);
-        assert.equal(states.at(-1),rejected?'paused':'pending');
+        assert.equal(states.at(-1),[401,403].includes(status)?'paused':'pending');
         assert.equal((await client.offlineReadiness()).reason,'PREPARATION_FAILED');
       } finally { dispose(); }
     }
@@ -168,4 +168,27 @@ test('an intermediate clock ok joins the current check and cannot confirm an exh
   assert.equal(f.calls(),1);
   assert.deepEqual(f.states,['checking','paused']);
   f.dispose();
+});
+
+test('a client failure captured before unmount cannot rearm another context', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f = setup();
+  const stale = f.queue.capture();
+  f.dispose();
+  stale('TIMEOUT');
+  t.mock.timers.tick(120000); await flush();
+  assert.equal(f.calls(),0);
+});
+
+test('an external clock update may verify local readiness while network retries remain paused', async () => {
+  const queue = createFiscalReconciliation({
+    online: () => false, visible: () => true,
+    check: async (_, localOnly) => {
+      assert.equal(localOnly,true);
+      return {reason:'READY_ALLOCATION'};
+    },
+  });
+  queue.degraded('DEVICE_TOKEN_INVALID');
+  assert.equal(await queue.run('online'), false);
+  assert.equal(await queue.run('verify'), true);
 });
