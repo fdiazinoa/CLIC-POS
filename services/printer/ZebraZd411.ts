@@ -12,7 +12,11 @@ export const isZebraZd411UsbLabel = (printer?: Partial<PrinterDevice>): boolean 
   /\bZPL\b/i.test(printer.name || '');
 
 const field = (value: string, prefix = ''): string => {
-  const bytes = new TextEncoder().encode(value.replace(/[\u0000-\u001f\u007f]/g, ' '));
+  const bytes = new TextEncoder().encode(value);
+  // Replace ASCII controls only. UTF-8 multibyte sequences use bytes above 0x7f.
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] < 0x20 || bytes[i] === 0x7f) bytes[i] = 0x20;
+  }
   const hex = Array.from(bytes, byte => '_' + byte.toString(16).padStart(2, '0').toUpperCase()).join('');
   return `^FH_^FD${prefix}${hex}^FS`;
 };

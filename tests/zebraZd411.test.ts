@@ -47,6 +47,14 @@ test('hardware test is one 40x25 mm ZPL label and does not change persistent set
   assert.doesNotMatch(zpl, /\^JUS|~JC|~JA/);
 });
 
+test('replaces all ASCII controls with spaces without modifying Unicode or printable bytes', () => {
+  const controls = String.fromCharCode(...Array.from({ length: 32 }, (_, i) => i), 127);
+  const row = { ...record, productName: 'Café' + controls + '~ñ' };
+  const zpl = decode(buildZebraZd411LabelPayload(template, [row], (element, data) =>
+    element.type === 'BARCODE' ? data.sku : data.productName));
+  assert.ok(zpl.includes('^FH_^FD' + fieldHex('Café' + ' '.repeat(33) + '~ñ') + '^FS'));
+});
+
 test('encodes UTF-8 and ZPL delimiters as field data and rejects dimensions beyond the ZD411 print width', () => {
   const zpl = decode(buildZebraZd411LabelPayload(template, [record], (element, row) =>
     element.type === 'BARCODE' ? row.sku : row.productName));
