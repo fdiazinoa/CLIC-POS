@@ -15,14 +15,48 @@ def v3Canary = System.getenv('VITE_LARGE_MASTER_SYNC_V3_CANARY') == 'true'
 def signedV3CanaryOptIn = System.getenv('CLIC_POS_SIGNED_V3_CANARY') == 'true'
 def v3Candidate = System.getenv('VITE_LARGE_MASTER_SYNC_V3_CANDIDATE') == 'true'
 def signedV3CandidateOptIn = System.getenv('CLIC_POS_SIGNED_V3_CANDIDATE') == 'true'
+def v3Stable = System.getenv('VITE_LARGE_MASTER_SYNC_V3_STABLE') == 'true'
+def signedV3StableOptIn = System.getenv('CLIC_POS_SIGNED_V3_STABLE') == 'true'
 def plainVersionName = System.getenv('CLIC_POS_RELEASE_PLAIN_VERSION_NAME') == 'true'
 
 if (gradle.startParameter.taskNames.any { it.toLowerCase().contains('release') }) {
     ['VITE_LARGE_MASTER_SYNC_V3_CANARY', 'CLIC_POS_SIGNED_V3_CANARY',
      'VITE_LARGE_MASTER_SYNC_V3_CANDIDATE', 'CLIC_POS_SIGNED_V3_CANDIDATE',
+     'VITE_LARGE_MASTER_SYNC_V3_STABLE', 'CLIC_POS_SIGNED_V3_STABLE',
      'CLIC_POS_RELEASE_PLAIN_VERSION_NAME'].each { name ->
         def value = System.getenv(name) == null ? 'false' : System.getenv(name)
         if (!(value in ['true', 'false'])) throw new GradleException("${name} debe ser true o false.")
+    }
+    if (v3Stable != signedV3StableOptIn || (v3Stable && (v3Canary || v3Candidate))) {
+        throw new GradleException('El release estable V3 requiere ambas banderas y excluye canario y candidato.')
+    }
+    def stableMarker = file('src/main/assets/clic-pos-stable.json')
+    if (stableMarker.isFile() != v3Stable) {
+        throw new GradleException('El marcador estable debe coincidir con el modo de release.')
+    }
+    if (v3Stable) {
+        if (System.getenv('VITE_POS_FISCAL_IDLE_PREFETCH') != 'true' ||
+            ['CLIC_POS_DIAGNOSTICS', 'CLIC_POS_WEBVIEW_PROFILE', 'CLIC_POS_TABLE_LATENCY_QA',
+             'CLIC_POS_BROAD_DIAGNOSTICS', 'CLIC_POS_SCANNER_FOCUS_DIAGNOSTICS', 'CLIC_POS_DEBUG_SYNC',
+             'CLIC_POS_QA_DCPTEST', 'VITE_POS_FISCAL_LOCAL_SIGNING_QA', 'VITE_POS_FISCAL_LOCAL_PRINT_QA',
+             'VITE_POS_SETTINGS_RETURN_TRACE', 'VITE_TABLE_LATENCY_QA'].any {
+                System.getenv(it) != null && System.getenv(it) != 'false'
+             }) throw new GradleException('V3 estable exige la fase 2C y excluye modos de diagnóstico.')
+        def origin
+        try {
+            origin = new URI(System.getenv('VITE_LARGE_MASTER_SYNC_V3_BASE_URL') ?: '')
+        } catch (URISyntaxException ignored) {
+            throw new GradleException('Origen V3 estable inválido.')
+        }
+        if (origin.scheme != 'https' || !origin.host || origin.rawUserInfo != null ||
+            origin.rawQuery != null || origin.rawFragment != null || origin.rawPath != '' || origin.port > 65535) {
+            throw new GradleException('V3 estable exige un origen HTTPS explícito sin credenciales.')
+        }
+        def proof = new groovy.json.JsonSlurper().parse(stableMarker)
+        if (proof.buildMode != 'stable-v3' || proof.stableV3 != true || proof.signedV3StableOptIn != true ||
+            proof.idlePrefetch != true || proof.downloadOrigin != origin.toString() || !proof.hashes) {
+            throw new GradleException('El marcador estable no corresponde al modo de compilación.')
+        }
     }
     if (plainVersionName && !v3Candidate) {
         throw new GradleException('El nombre sin sufijos requiere el modo operativo V3 explícito; no cambia la política de promoción.')
