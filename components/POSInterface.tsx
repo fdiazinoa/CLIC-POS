@@ -30,6 +30,7 @@ import {prepareFiscalFormatRuntime} from '../services/fiscal/FiscalWorkflowV2For
 import {createUuid} from '../utils/uuid';
 import {assertFiscalWorkflowCheckoutReplay,readFiscalWorkflowLocalScope} from '../services/fiscal/FiscalWorkflowCheckoutReplay';
 import { subscribeFiscalWorkflowCapability } from '../services/fiscal/FiscalWorkflowV2Capability';
+import { fiscalClockConfirmed, notifyOfflineFiscalReserveDegraded, reconcileNow, subscribeFiscalReconciliation } from '../services/fiscal/OfflineFiscalReconciliation';
 import { fiscalWorkflowV2Client } from '../services/fiscal/FiscalWorkflowV2Client';
 import { recoverCommittedOrdinaryFiscalAttempt, retirePreparedOrdinaryFiscalAttempt } from '../services/fiscal/OrdinaryOfflineFiscalReconciliation';
 import type {FiscalWorkflowCheckoutV2, OfflineFiscalPaymentEvidence} from '../services/fiscal/FiscalWorkflowV2Types';
@@ -7777,21 +7778,17 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
    const fiscalCheckoutOperationRef=useRef<string|null>(null);
    const paymentFractionPartProofRef=useRef<{receiptId:string;operationId:string}|null>(null);
    useEffect(()=>{if(cart.length===0)fiscalCheckoutOperationRef.current=null;},[cart.length]);
-   const refreshFiscalDate = async () => {
-      await fiscalWorkflowV2Client.prepareOfflineAuthority().catch(() => undefined);
-      setClockNotice(fiscalWorkflowV2Client.clockNotice());
-   };
    const handleClockAction = async (renew: boolean) => {
-      if (clockAction.current) return;
+      if (clockAction.current || clockBusy) return;
+      if (!renew) {
+         void reconcileNow('manual');
+         return;
+      }
       if (renew && (!hasPermission('SETTINGS_ACCESS') || !clockNotice.reauthorize || showPaymentModal || cart.length)) return;
       clockAction.current = true;
       setClockBusy(true);
       setClockFeedback('');
       try {
-         if (!renew) {
-            await refreshFiscalDate();
-            return;
-         }
          if (!await clicConfirm('¿Reautorizar esta terminal con el ERP? Puede sincronizar ventas pendientes y renovar la reserva fiscal.')) return;
          const { reauthorizeTerminal } = await import('../services/sync/TerminalReauthorizationService');
          const result = await reauthorizeTerminal();
@@ -7811,28 +7808,55 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       }
    };
    useEffect(()=>{
-      const prepare=()=>{if(v3Operational&&fiscalCompliance.mode==='ECF')void refreshFiscalDate();if(v3Operational&&fiscalCompliance.mode==='ECF'&&fiscalWorkflowV2Client.enabled())void fiscalWorkflowV2Client.prefetch().catch(()=>undefined);};
+      setClockBusy(false);
+      setClockFeedback('');
+      setClockAlert(false);
       if (!v3Operational || fiscalCompliance.mode !== 'ECF') return;
-      let lastRefresh = performance.now();
+      let active = true;
+      const stop = subscribeFiscalReconciliation(state => {
+         if (!active || document.hidden) return;
+         setClockNotice(fiscalWorkflowV2Client.clockNotice());
+         if (state === 'ready') {
+            setClockAlert(false);
+            setClockFeedback('');
+            setClockBusy(false);
+            return;
+         }
+         if (clockAction.current) return;
+         setClockBusy(state === 'checking');
+         setClockFeedback({
+            checking: 'Comprobando la fecha fiscal…',
+            offline: 'Sin conexión. Se reintentará cuando vuelva la red.',
+            pending: 'La fecha sigue pendiente. Se reintentará automáticamente.',
+            paused: 'No se pudo confirmar la fecha. Revisa el diagnóstico fiscal en Ajustes.',
+            exhausted: 'La fecha sigue pendiente. Comprueba la conexión y vuelve a intentarlo.',
+         }[state]);
+      });
+      const refresh = async () => {
+         await fiscalWorkflowV2Client.prepareOfflineAuthority().catch(() => undefined);
+         if (active && !document.hidden) setClockNotice(fiscalWorkflowV2Client.clockNotice());
+      };
+      const prepare = () => {
+         void refresh();
+         if (fiscalWorkflowV2Client.enabled()) void fiscalWorkflowV2Client.prefetch().catch(() => undefined);
+      };
       let lastWall = Date.now();
       let lastTick = performance.now();
-      const refresh = () => {
-         if (!navigator.onLine) return;
-         lastRefresh = performance.now();
-         void refreshFiscalDate();
-      };
       const checkJump = () => {
          const wall = Date.now(), tick = performance.now();
-         if (Math.abs(wall - lastWall - (tick - lastTick)) > 60000) refresh();
+         if (document.hidden) return;
+         if (navigator.onLine && Math.abs(wall - lastWall - (tick - lastTick)) > 60000) void refresh();
          lastWall = wall;
          lastTick = tick;
       };
       const clockStatus = (event: Event) => {
          const status = (event as CustomEvent).detail;
-         setClockAlert(status !== 'ok');
+         if (document.hidden) return;
+         if (status === 'ok') { void fiscalClockConfirmed(); return; }
+         if (status !== 'blocked') return;
+         setClockAlert(true);
          setClockNotice(fiscalWorkflowV2Client.clockNotice());
-         if (status === 'ok') setClockFeedback('');
-         if (status !== 'ok' && performance.now() - lastRefresh > 30000) refresh();
+         notifyOfflineFiscalReserveDegraded('OFFLINE_FISCAL_CLOCK_INVALID');
       };
       window.addEventListener('posFiscalClock',clockStatus);
       document.addEventListener('visibilitychange',checkJump);
@@ -7840,12 +7864,14 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
       const unsubscribe=subscribeFiscalWorkflowCapability(prepare);
       prepare();
       return () => {
+         active = false;
+         stop();
          unsubscribe();
          window.clearInterval(timer);
          window.removeEventListener('posFiscalClock',clockStatus);
          document.removeEventListener('visibilitychange',checkJump);
       };
-   },[v3Operational,terminalId,fiscalCompliance.mode]);
+   },[v3Operational,terminalId,activeTerminalId,fiscalCompliance.mode]);
    const fiscalRetirementUIRef=useRef({cart,terminalConfig:activeTerminalConfig,terminalId,currentFiscalCheckoutCartIdentity,onUpdateCart});
    fiscalRetirementUIRef.current={cart,terminalConfig:activeTerminalConfig,terminalId,currentFiscalCheckoutCartIdentity,onUpdateCart};
    useEffect(() => {
@@ -9495,7 +9521,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                {clockFeedback && <p role="status">{clockFeedback}</p>}
                <button type="button" className="mt-2 rounded-lg bg-amber-900 px-3 py-2 text-white"
                   disabled={clockBusy} onClick={() => void handleClockAction(false)}>
-                  Reintentar sincronización
+                  {clockBusy && !clockAction.current ? 'Sincronizando…' : 'Reintentar sincronización'}
                </button>
                {clockNotice.reauthorize && (
                   !hasPermission('SETTINGS_ACCESS') ? <p>Solicita la reautorización a un usuario con acceso a Ajustes.</p>
