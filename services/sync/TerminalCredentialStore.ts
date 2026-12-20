@@ -353,13 +353,12 @@ export const readTerminalCredentials = async (): Promise<TerminalCredentials> =>
     const stored = readJson(raw || null);
     const legacy = storage ? buildFromLegacyKeys(storage) : {};
     const scope = ['deviceId', 'tenantId', 'erpTenantId', 'companyId', 'storeId'] as const;
-    if (nativeId && (
-        !storage || blockedIdentity(storage, native, stored, legacy)
+    // A revoked native document may no longer retain its terminal UUID.
+    if (!storage || blockedIdentity(storage, native, stored, legacy)
         || [stored, legacy].some(c =>
-            (c.terminalId && c.terminalId !== nativeId)
-            || (c.erpTerminalId && c.erpTerminalId !== nativeId)
-            || scope.some(k => native[k] && c[k] && native[k] !== c[k]))
-    )) {
+            (nativeId && c.terminalId && c.terminalId !== nativeId)
+            || (nativeId && c.erpTerminalId && c.erpTerminalId !== nativeId)
+            || scope.some(k => native[k] && c[k] && native[k] !== c[k]))) {
         throw Error('SYNC_BINDING_RECOVERY_CONFLICT');
     }
     const local = readTerminalCredentialsSync();
