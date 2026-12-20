@@ -483,7 +483,7 @@ import {
   resolveRegisterErpTerminalId,
   resolveRegisterTerminalCode,
 } from './services/sync/erpRegisterResponse';
-import { clearStoredSyncToken, readTerminalCredentials, saveTerminalCredentialsSync } from './services/sync/TerminalCredentialStore';
+import { clearStoredSyncToken, projectBootCredentials, readTerminalCredentials, saveTerminalCredentialsSync } from './services/sync/TerminalCredentialStore';
 import {
   clearPersistedTerminalAuthorizationBlock,
   isDeviceExplicitlyAuthorizedByBootstrap,
@@ -7354,26 +7354,11 @@ const AppContent: React.FC = () => {
         const storedDeviceId = await resolveOrCreatePersistentDeviceId();
         setDeviceId(storedDeviceId);
         const persistedTerminalCredentials = await readTerminalCredentials();
-        if (
-          persistedTerminalCredentials.terminalId ||
-          persistedTerminalCredentials.deviceToken ||
-          persistedTerminalCredentials.syncToken
-        ) {
-          saveTerminalCredentialsSync({
-            ...persistedTerminalCredentials,
-            deviceId: persistedTerminalCredentials.deviceId || storedDeviceId,
-            tenantId: persistedTerminalCredentials.tenantId || persistedTerminalCredentials.erpTenantId || localStorage.getItem('clic_tenant_id') || null,
-          });
-          console.info('terminal_credentials_loaded_from_persistent_storage', {
-            terminalId: persistedTerminalCredentials.terminalId || null,
-            deviceId: persistedTerminalCredentials.deviceId || storedDeviceId,
-            deviceTokenPresent: Boolean(persistedTerminalCredentials.deviceToken),
-            syncTokenPresent: Boolean(persistedTerminalCredentials.syncToken),
-          });
+        if (!projectBootCredentials(persistedTerminalCredentials, storedDeviceId)) {
+          throw new Error('SYNC_BINDING_RECOVERY_CONFLICT');
         }
         const restoredPersistentOperationalIdentity = restorePersistentOperationalIdentity(
-          persistedTerminalCredentials as Record<string, any>,
-          storedDeviceId
+          persistedTerminalCredentials, storedDeviceId
         );
 
         const persistedTenantId = (localStorage.getItem('clic_tenant_id') || '').trim();
