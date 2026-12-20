@@ -76,7 +76,7 @@ export class NativeFiscalWorkflowV2Store implements FiscalWorkflowStore {
       AND json_extract(permit_json,'$.operationKind')='SALE'
       AND json_extract(permit_json,'$.authorityHash')=?
       AND json_extract(permit_json,'$.leaseId') IS NULL
-    ORDER BY expires_at,permit_id LIMIT 2`,[scopeKey,afterIso,authorityHash])).values;
+    ORDER BY expires_at LIMIT 2`,[scopeKey,afterIso,authorityHash])).values;
    return rows?.length===2 ? Math.min(...rows.map(row=>Date.parse(row.expires_at))) : null;
   });
  }

@@ -176,3 +176,26 @@ test('batch lookup validates operation and rolls back in-batch conflicts before 
   assert.equal(size(),3);
   assert.equal(db.prepare('SELECT count(*) n FROM pos_fiscal_refill_v2').get()!.n,0);
 });
+
+test('equal expiry and mixed pool use the SQLite reserve index without temporary sorting',async t=>{
+  const {db,clock}=await fixture(t);
+  const plans:string[]=[];
+  const native=new NativeFiscalWorkflowV2Store(()=>({
+    query:async(q:string,v:any[]=[])=>{
+      for(const row of db.prepare('EXPLAIN QUERY PLAN '+q).all(...v))plans.push(String(row.detail));
+      return {values:db.prepare(q).all(...v)};
+    },
+    run:async()=>{throw Error('unexpected write');},
+    execute:async()=>{throw Error('unexpected transaction');},
+  }),work=>work());
+  const read=()=>native.salePermitReserveUntil(fiscalWorkflowScopeKey(scope),authorityHash,new Date(clock.now+60000).toISOString());
+  assert.equal(await read(),clock.now+600000);
+  db.exec(`INSERT INTO pos_fiscal_permits_v2 (permit_id,transaction_id,scope_key,permit_json,expires_at,state)
+    SELECT 'lease','lease-sale',scope_key,json_set(permit_json,'$.leaseId','lease'),expires_at,state
+    FROM pos_fiscal_permits_v2 WHERE rowid=1`);
+  assert.equal(await read(),clock.now+600000);
+  db.exec("UPDATE pos_fiscal_permits_v2 SET state='CONSUMED' WHERE rowid=1");
+  assert.equal(await read(),null);
+  assert.match(plans.join(' '),/pos_fiscal_permits_pool_v2/);
+  assert.doesNotMatch(plans.join(' '),/TEMP B-TREE/);
+});
