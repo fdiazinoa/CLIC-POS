@@ -10354,7 +10354,7 @@ const POSInterface: React.FC<POSInterfaceProps> = ({
                            value={searchTerm}
                            onChange={(e) => handleCatalogSearchInput(e.target.value)}
                            onKeyDown={(event) => void submitSearchOnEnter(event, handleRetailSearchSubmit)}
-                           className="w-full pl-12 pr-12 py-2.5 bg-gray-100 rounded-xl border-none outline-none focus:bg-white focus:ring-2 focus:ring-purple-500 text-sm font-bold transition-all"
+                           className="w-full pl-12 pr-12 py-2.5 bg-white rounded-xl border-none ring-1 ring-slate-200 outline-none focus:ring-2 focus:ring-purple-500 text-sm font-bold transition-all"
                         />
                         <button
                            type="button"
