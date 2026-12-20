@@ -388,12 +388,12 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 const [root, report, sourceCommit] = process.argv.slice(2);
 const dist = path.join(root, 'dist');
+let openDayPackaged = false;
 const packaged = path.join(root, 'android/app/src/main/assets/public');
 const hashes = {};
 const operationalV3Candidate = process.env.VITE_LARGE_MASTER_SYNC_V3_CANDIDATE === 'true';
 const downloadOrigin = operationalV3Candidate ? process.env.VITE_LARGE_MASTER_SYNC_V3_BASE_URL : null;
 const downloadOriginAssets = [];
-let openDayPackaged = false;
 const walk = (dir, relative = '') => {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const name = path.join(relative, entry.name);
@@ -412,7 +412,7 @@ const walk = (dir, relative = '') => {
   }
 };
 walk(dist);
-if (process.env.VITE_LARGE_MASTER_SYNC_V3_STABLE === 'true' && !openDayPackaged) {
+if (process.env.VITE_POS_OPEN_DAY_ENABLED === 'true' && !openDayPackaged) {
   throw new Error('Falta recuperación de jornada en el JavaScript del APK estable');
 }
 if (!Object.keys(hashes).length) throw new Error('dist está vacío');
