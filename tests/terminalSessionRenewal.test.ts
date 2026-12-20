@@ -296,3 +296,23 @@ test('missing status stays untrusted on disconnect, wrong echo, takeover or devi
     assert.equal(JSON.parse(values.get('clic_terminal_credentials_v1')!).authStatus, null);
   }
 });
+
+test('explicit fiscal recovery retries an offline boot once online without changing registration', async () => {
+  const { recoverMissingRegistrationStatus } = await import('../services/sync/TerminalSessionRenewal');
+  const { current, values } = missingRegistration({syncToken:'offline-boot'});
+  let calls = 0;
+  const ports = fiscalRenewalPorts(current, () => {
+    if (++calls === 1) throw Error('offline');
+    return authResponse;
+  });
+  assert.equal((await recoverMissingRegistrationStatus(ports))?.renewed, false);
+  assert.equal((await recoverMissingRegistrationStatus(ports))?.renewed, false);
+  assert.equal(calls, 1);
+  const retry = recoverMissingRegistrationStatus(ports, true);
+  assert.ok(retry);
+  assert.equal(recoverMissingRegistrationStatus(ports, true), retry);
+  assert.equal(recoverMissingRegistrationStatus(ports), retry);
+  assert.equal((await retry).reason, 'AUTHORIZATION_RECOVERED');
+  assert.equal(calls, 2);
+  assert.equal(JSON.parse(values.get('clic_terminal_credentials_v1')!).authStatus, 'AUTHENTICATED');
+});

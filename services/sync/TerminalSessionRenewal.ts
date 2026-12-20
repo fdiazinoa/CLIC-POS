@@ -144,21 +144,26 @@ const renewSingleFlight = (ports: SessionRenewalPorts, fiscalRecovery: boolean):
 export const renewTerminalSession = (ports: SessionRenewalPorts = {}) => renewSingleFlight(ports, false);
 export const renewFiscalTerminalSession = (ports: SessionRenewalPorts = {}) => renewSingleFlight(ports, true);
 
-// One protected attempt per canonical registration in this WebView. Never let a
+// One automatic attempt per registration. Manual retries share a pending proof but may
+// replace a completed failure (e.g. a boot without network). Never let a
 // normal in-flight renewal stand in for the ERP identity proof.
-let registrationAttempt: { document: string; base: string; promise: Promise<SessionRenewalResult> } | undefined;
-export function recoverMissingRegistrationStatus(ports: SessionRenewalPorts = {}): Promise<SessionRenewalResult> | null {
+let registrationAttempt: { failed: boolean; document: string; base: string; promise: Promise<SessionRenewalResult> } | undefined;
+export function recoverMissingRegistrationStatus(ports: SessionRenewalPorts = {}, explicitRetry = false): Promise<SessionRenewalResult> | null {
   const snapshot = (ports.capture || captureTerminalSessionSnapshot)();
   const c = snapshot.credentials;
   if (c.deviceTokenSource !== 'ERP_REGISTER' || c.authStatus) return null;
   const target = (ports.target || resolveSyncTarget)();
   const base = JSON.stringify([target?.baseUrl, target?.kind, target?.terminalId, snapshot.generation]);
-  if (registrationAttempt?.document === snapshot.document && registrationAttempt.base === base)
+  if (registrationAttempt?.document === snapshot.document && registrationAttempt.base === base
+    && !(explicitRetry && registrationAttempt.failed))
     return registrationAttempt.promise;
   const promise: Promise<SessionRenewalResult> = renew(ports, true, true).then(result => {
-    if (result.renewed && registrationAttempt?.promise === promise) registrationAttempt = undefined;
+    if (registrationAttempt?.promise === promise) {
+      if (result.renewed) registrationAttempt = undefined;
+      else registrationAttempt.failed = true;
+    }
     return result;
   });
-  registrationAttempt = { document: snapshot.document, base, promise };
+  registrationAttempt = { failed: false, document: snapshot.document, base, promise };
   return promise;
 }

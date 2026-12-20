@@ -116,7 +116,7 @@ export const reauthorizeTerminal = async (
   }
 
   const staleNote = options.reconcileFiscalSession || options.recoverRegistrationOnly ? '' : await reconcileStaleFiscalCheckout();
-  const recovery = recoverMissingRegistrationStatus();
+  const recovery = recoverMissingRegistrationStatus({}, options.reconcileFiscalSession === true);
   if (options.recoverRegistrationOnly && !recovery) return { ok: false, message: '' };
   const session = await (recovery || (options.reconcileFiscalSession ? renewFiscalTerminalSession() : renewTerminalSession()));
   if ((recovery || options.reconcileFiscalSession) && !session.renewed) {
