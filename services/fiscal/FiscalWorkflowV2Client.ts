@@ -79,14 +79,17 @@ export interface FiscalDiagnosticsSnapshot {
  reserveKind:'V2_ALLOCATION'|'V1_LEASE'|'NONE';reserveAvailable:boolean;reserveReason:string;
  bindingHash:string;recordBindingHash:string;transport:string;
 }
+const IDLE_PREFETCH = import.meta.env?.VITE_POS_FISCAL_IDLE_PREFETCH === 'true';
+const IDLE_PREFETCH_WINDOW_MS = 60_000;
 const LOCAL_SIGNING_PREFERENCE_QA = import.meta.env?.VITE_POS_FISCAL_LOCAL_SIGNING_QA === 'true';
 const LOCAL_SIGNING_PROBE_INTERVAL_MS = 60_000;
 const LOCAL_SIGNING_PROBE_TIMEOUT_MS = 2_000;
 
-export function createFiscalWorkflowV2Client({localSigningProbeEnabled=LOCAL_SIGNING_PREFERENCE_QA,readAuth=captureFiscalStatusBoundContext,readOfflineAuthority=readOfflineFiscalLocalAuthority,fetchImpl=fetch,prepareDispatch=(input:DispatchFiscalPreparation)=>{if(!dbAdapter.prepareDispatchFiscalCheckout)throw Error('DISPATCH_NATIVE_ATOMIC_CHECKOUT_REQUIRED');return dbAdapter.prepareDispatchFiscalCheckout(input);},store=()=>dbAdapter.fiscalWorkflowStore,readSource=async(id:string)=>await dbAdapter.getDocument<Transaction>('transactions',id)||await dbAdapter.getDocument<Transaction>('transactionHistory',id)}={}){
+export function createFiscalWorkflowV2Client({idlePrefetchEnabled=IDLE_PREFETCH,localSigningProbeEnabled=LOCAL_SIGNING_PREFERENCE_QA,readAuth=captureFiscalStatusBoundContext,readOfflineAuthority=readOfflineFiscalLocalAuthority,fetchImpl=fetch,prepareDispatch=(input:DispatchFiscalPreparation)=>{if(!dbAdapter.prepareDispatchFiscalCheckout)throw Error('DISPATCH_NATIVE_ATOMIC_CHECKOUT_REQUIRED');return dbAdapter.prepareDispatchFiscalCheckout(input);},store=()=>dbAdapter.fiscalWorkflowStore,readSource=async(id:string)=>await dbAdapter.getDocument<Transaction>('transactions',id)||await dbAdapter.getDocument<Transaction>('transactionHistory',id)}={}){
  let offlinePrefetch:Promise<void>|null=null;
  const retirements=new Map<string,Promise<FiscalRetirementRecord>>();
  const refills=new Map<string,Promise<void>>();const inFlight=new Map<string,Promise<FiscalWorkflowStateV2>>();let cursor='',generation=0;let currentAuthority:{fingerprint:string;authorityHash:string;expires:number}|null=null;
+ let recentRefill:{at:number;native:ReturnType<typeof store>}|null=null;
  let leaseClockSampleAt = -Infinity;
  let leasePreparationError:string|null=null,allocationPreparationError:string|null=null,allocationPrefetch:Promise<void>|null=null;
  let discovering:{key:string;promise:Promise<void>}|null=null;
@@ -562,7 +565,7 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
   return checkout;
  },
  enabled(){try{const auth=readAuth();auth.assertCurrent();return hasFiscalWorkflowCapability(auth.base,auth.headers);}catch{return false;}},
- invalidate(){generation++;allocationPreparationError=null;leasePreparationError=null;cursor='';currentAuthority=null;lastLocalSigningProbe=null;},
+ invalidate(){generation++;recentRefill=null;allocationPreparationError=null;leasePreparationError=null;cursor='';currentAuthority=null;lastLocalSigningProbe=null;},
  discover():Promise<void>{
   let auth:ReturnType<typeof readAuth>;try{auth=readAuth();auth.assertCurrent();}catch(error){return Promise.reject(error);}
   probeLocalSigningPreference(auth);
@@ -587,9 +590,33 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
    observeFiscalWorkflowCapability(auth.base,auth.headers,'2',now,Math.min(300000,lifetime(expires),lifetime(localExpires)));
   })().finally(()=>{if(discovering?.promise===promise)discovering=null;});discovering={key,promise};return promise;
  },
+ // Never register this optional read in refills. An immediate request must
+ // always run the real refill, even while SQLite is checking the idle pool.
+ async prefetchOnIdleSync(stillIdle:()=>boolean=()=>true):Promise<void>{
+  const recent=recentRefill,authority=currentAuthority,epoch=generation;
+  if(!idlePrefetchEnabled||!recent||!authority||!this.enabled()||!stillIdle())return this.prefetch();
+  const auth=readAuth(),native=store(),now=Date.now();
+  auth.assertCurrent();
+  if(!native?.salePermitReserveUntil||native!==recent.native||!authorityFor(auth)
+    ||now<recent.at||now-recent.at>=IDLE_PREFETCH_WINDOW_MS)return this.prefetch();
+
+  let until:number|null=null;
+  try{
+   until=await native.salePermitReserveUntil(json(scopeOf(auth.descriptor)),authority.authorityHash,
+    new Date(now+IDLE_PREFETCH_WINDOW_MS).toISOString());
+  }catch{/* Missing local evidence falls back to the normal refill. */}
+  auth.assertCurrent();
+  if(epoch!==generation||native!==store())fail('FISCAL_WORKFLOW_CONTEXT_CHANGED');
+  const checked=Date.now();
+  if(recent===recentRefill&&authority===currentAuthority&&authorityFor(auth)&&this.enabled()&&stillIdle()
+    &&checked>=now&&checked-recent.at<IDLE_PREFETCH_WINDOW_MS&&until!==null
+    &&Number.isFinite(until)&&until>checked+IDLE_PREFETCH_WINDOW_MS)return;
+  return this.prefetch();
+ },
  prefetch():Promise<void>{
   if(!this.enabled())return Promise.resolve();
   const captured=readAuth(),refillKey=authorityFingerprint(captured),epoch=generation,existing=refills.get(refillKey);if(existing)return existing;
+  recentRefill=null;
   const refill=(async()=>{
    const native=store();if(!native)return;const auth=captured,key=json(scopeOf(auth.descriptor));
    for(let attempt=0;attempt<2;attempt++){
@@ -605,7 +632,9 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
     auth.assertCurrent();if(epoch!==generation||!hasFiscalWorkflowCapability(auth.base,auth.headers))fail('FISCAL_WORKFLOW_DISABLED');
     await native.savePermits(key,operationId,data.permits);auth.assertCurrent();if(epoch!==generation)fail('FISCAL_WORKFLOW_DISABLED');
     if(data.refillRequired){currentAuthority=null;continue;}
-    currentAuthority={fingerprint:authorityFingerprint(auth),authorityHash:data.authorityHash,expires:Date.now()+300000};return;
+    currentAuthority={fingerprint:authorityFingerprint(auth),authorityHash:data.authorityHash,expires:Date.now()+300000};
+    if(idlePrefetchEnabled)recentRefill={at:Date.now(),native};
+    return;
    }
    fail('FISCAL_WORKFLOW_PERMIT_REQUIRED');
   })().finally(()=>{refills.delete(refillKey);});refills.set(refillKey,refill);return refill;

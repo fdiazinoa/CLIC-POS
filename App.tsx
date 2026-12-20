@@ -11984,12 +11984,13 @@ const AppContent: React.FC = () => {
       getEffectiveFiscalComplianceConfig(config,terminal.config).mode,getDefaultFiscalProvider(config,terminal.config)]));
   useEffect(() => {
     if (!LARGE_MASTER_SYNC_V3_CANDIDATE_ENABLED) return;
-    return attachFiscalStatusLifecycle({runAutomatic:async()=>{
+    return attachFiscalStatusLifecycle({runAutomatic:async(idleSync=false,stillIdle?:()=>boolean)=>{
       const terminal=(config.terminals || []).find(row=>row.config?.currentDeviceId===deviceId);
       if(terminal&&getEffectiveFiscalComplianceConfig(config,terminal.config).mode==='ECF'&&getDefaultFiscalProvider(config,terminal.config)==='MSELLER')
         await fiscalWorkflowV2Client.discover().catch(()=>undefined);
       void fiscalWorkflowV2Client.prepareOfflineAuthority().catch(()=>undefined);
-      await fiscalWorkflowV2Client.prefetch().catch(()=>undefined);await fiscalWorkflowV2Client.runRound();await fiscalStatusWorker.runAutomatic();},dispose:()=>{fiscalWorkflowV2Client.invalidate();fiscalStatusWorker.dispose();}},{
+      await (idleSync ? fiscalWorkflowV2Client.prefetchOnIdleSync(stillIdle) : fiscalWorkflowV2Client.prefetch()).catch(()=>undefined);
+      await fiscalWorkflowV2Client.runRound();await fiscalStatusWorker.runAutomatic();},dispose:()=>{fiscalWorkflowV2Client.invalidate();fiscalStatusWorker.dispose();}},{
       hydrated:isDataLoaded&&fiscalHistoryHydrated&&isSecurityLoaded,
       online:()=>navigator.onLine,addOnline:listener=>window.addEventListener('online',listener),removeOnline:listener=>window.removeEventListener('online',listener),
       addTransactionsUpdated:listener=>window.addEventListener('transactionsUpdated',listener),
