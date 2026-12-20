@@ -594,9 +594,14 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
  // always run the real refill, even while SQLite is checking the idle pool.
  async prefetchOnIdleSync(stillIdle:()=>boolean=()=>true):Promise<void>{
   const recent=recentRefill,authority=currentAuthority,epoch=generation;
-  if(!idlePrefetchEnabled||!recent||!authority||!this.enabled()||!stillIdle())return this.prefetch();
-  const auth=readAuth(),native=store(),now=Date.now();
-  auth.assertCurrent();
+  if(!idlePrefetchEnabled||!recent||!authority||!stillIdle())return this.prefetch();
+  let auth:ReturnType<typeof readAuth>;
+  try{
+   auth=readAuth();
+   auth.assertCurrent();
+   if(!hasFiscalWorkflowCapability(auth.base,auth.headers))return;
+  }catch{return;}
+  const native=store(),now=Date.now();
   if(!native?.salePermitReserveUntil||native!==recent.native||!authorityFor(auth)
     ||now<recent.at||now-recent.at>=IDLE_PREFETCH_WINDOW_MS)return this.prefetch();
 
@@ -608,9 +613,9 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
   auth.assertCurrent();
   if(epoch!==generation||native!==store())fail('FISCAL_WORKFLOW_CONTEXT_CHANGED');
   const checked=Date.now();
-  if(recent===recentRefill&&authority===currentAuthority&&authorityFor(auth)&&this.enabled()&&stillIdle()
-    &&checked>=now&&checked-recent.at<IDLE_PREFETCH_WINDOW_MS&&until!==null
-    &&Number.isFinite(until)&&until>checked+IDLE_PREFETCH_WINDOW_MS)return;
+  if(until===null||!Number.isFinite(until)||until<=checked+IDLE_PREFETCH_WINDOW_MS)return this.prefetch();
+  if(checked>=now&&checked-recent.at<IDLE_PREFETCH_WINDOW_MS&&recent===recentRefill
+    &&authority===currentAuthority&&authorityFor(auth)&&this.enabled()&&stillIdle())return;
   return this.prefetch();
  },
  prefetch():Promise<void>{
@@ -621,18 +626,18 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
    const native=store();if(!native)return;const auth=captured,key=json(scopeOf(auth.descriptor));
    for(let attempt=0;attempt<2;attempt++){
     const operationId=await native.refillOperation(key);auth.assertCurrent();
-    if(currentAuthority?.fingerprint===authorityFingerprint(auth))currentAuthority=null;
+    if(epoch===generation&&currentAuthority?.fingerprint===refillKey)currentAuthority=null;
     const {data}=await request('permits',{operationId,capability:'fiscalWorkflowV2'});
     if(data?.schemaVersion!==2||!Array.isArray(data.permits)||data.permits.length>16||!/^[a-f0-9]{64}$/.test(data.authorityHash)
       ||(data.refillRequired!==undefined&&typeof data.refillRequired!=='boolean')||data.refillRequired&&data.permits.length)fail();
-    if(currentAuthority?.fingerprint===authorityFingerprint(auth)&&currentAuthority.authorityHash!==data.authorityHash)currentAuthority=null;
+    if(epoch===generation&&currentAuthority?.fingerprint===refillKey&&currentAuthority.authorityHash!==data.authorityHash)currentAuthority=null;
     for(const permit of data.permits as FiscalWorkflowPermitV2[])if(permit.schemaVersion!==2||!contexts(permit.scope,scopeOf(auth.descriptor))
       ||!/^\d{9}(?:\d{2})?$/.test(permit.issuerRnc)||!Number.isFinite(Date.parse(permit.expiresAt))||Date.parse(permit.expiresAt)<=Date.now()
       ||!permit.transactionId||!permit.permitId||!permit.nonce||permit.authorityHash!==data.authorityHash||permit.state&&permit.state!=='PERMIT')fail();
     auth.assertCurrent();if(epoch!==generation||!hasFiscalWorkflowCapability(auth.base,auth.headers))fail('FISCAL_WORKFLOW_DISABLED');
     await native.savePermits(key,operationId,data.permits,idlePrefetchEnabled);auth.assertCurrent();if(epoch!==generation)fail('FISCAL_WORKFLOW_DISABLED');
     if(data.refillRequired){currentAuthority=null;continue;}
-    currentAuthority={fingerprint:authorityFingerprint(auth),authorityHash:data.authorityHash,expires:Date.now()+300000};
+    currentAuthority={fingerprint:refillKey,authorityHash:data.authorityHash,expires:Date.now()+300000};
     if(idlePrefetchEnabled)recentRefill=data.permits.length>=2?{at:Date.now(),native}:null;
     return;
    }
