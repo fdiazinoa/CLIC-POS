@@ -460,11 +460,11 @@ export default function LargeMasterSyncV3CatalogManager(props: {
       <nav className="flex items-center gap-1.5" aria-label="Páginas del catálogo">
         <button type="button" disabled={visible.status !== 'ready' || cursors.length === 1} onClick={() => {
           view.cancel(); setCursors(previous => previous.slice(0, -1));
-        }} className="inline-flex h-9 items-center rounded-lg border border-[#e8edf5] px-2.5 text-[10px] font-black text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40">Anterior</button>
+        }} className="inline-flex h-9 items-center appearance-none bg-white rounded-lg border border-[#e8edf5] px-2.5 text-[10px] font-black text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40">Anterior</button>
         <span aria-current="page" className="inline-flex h-9 min-w-[32px] items-center justify-center rounded-lg bg-[#5b21f0] px-1.5 text-[10px] font-black text-white">{cursors.length}</span>
         <button type="button" disabled={visible.status !== 'ready' || !visible.page?.nextCursor} onClick={() => {
           const cursor = visible.page?.nextCursor; if (cursor) { view.cancel(); setCursors(previous => [...previous, cursor]); }
-        }} className="inline-flex h-9 items-center rounded-lg border border-[#e8edf5] px-2.5 text-[10px] font-black text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40">Siguiente</button>
+        }} className="inline-flex h-9 items-center appearance-none bg-white rounded-lg border border-[#e8edf5] px-2.5 text-[10px] font-black text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40">Siguiente</button>
       </nav>
     </footer>
     {labelRequest?.contextKey === contextKey && <React.Suspense fallback={null}>
