@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { NativeFiscalWorkflowV2Store, FISCAL_WORKFLOW_V2_SCHEMA } from '../services/db/FiscalWorkflowV2Store';
+import { fiscalWorkflowScopeKey } from '../services/fiscal/FiscalWorkflowV2Types';
 import { captureFiscalStatusBoundContext } from '../services/fiscal/FiscalBoundContext';
 import { createFiscalWorkflowV2Client } from '../services/fiscal/FiscalWorkflowV2Client';
 import { clearFiscalWorkflowCapability } from '../services/fiscal/FiscalWorkflowV2Capability';
@@ -72,8 +73,11 @@ for(const [field,value] of [
   const projection=columns.map(col=>col===field?value:col).join(',');
   f.db.exec(`INSERT INTO pos_fiscal_permits_v2 (permit_id,transaction_id,scope_key,permit_json,expires_at,state)
     SELECT 'synthetic-other','other-id',${projection} FROM pos_fiscal_permits_v2`);
+  assert.equal(await f.native.salePermitReserveUntil(fiscalWorkflowScopeKey(scope),authorityHash,new Date(f.clock.now+60000).toISOString()),null);
+  const check=t.mock.method(f.native,'salePermitReserveUntil');
   await f.client.prefetchOnIdleSync();
   assert.equal(f.calls(),2);
+  assert.equal(check.mock.callCount(),0);
 });
 
 test('disabled optimization never inspects the local reserve',async t=>{
@@ -141,4 +145,34 @@ for(const event of ['sale','online','dispose','none'])test('idle check overlappi
     await settle();
     assert.equal(f.calls(),event==='sale'||event==='online'?2:1);
   }finally{if(event!=='dispose')cleanup();}
+});
+
+test('online batch replay preserves consumed and reserved rows and detects conflicts across scopes',async t=>{
+  const {db,native,client,calls}=await fixture(t);
+  db.exec("UPDATE pos_fiscal_permits_v2 SET state=CASE WHEN rowid=1 THEN 'CONSUMED' ELSE 'RESERVED' END");
+  await client.prefetchOnIdleSync();
+  assert.equal(calls(),2);
+  assert.deepEqual(db.prepare('SELECT state FROM pos_fiscal_permits_v2 ORDER BY rowid').all().map(r=>r.state),['CONSUMED','RESERVED']);
+  const saved=JSON.parse(String(db.prepare('SELECT permit_json FROM pos_fiscal_permits_v2 WHERE rowid=1').get()!.permit_json));
+  const other='other-scope', op=await native.refillOperation(other);
+  await assert.rejects(native.savePermits(other,op,[{...saved,scope:{...scope,terminalId:'other'}}],true));
+  assert.equal(await native.refillOperation(other),op);
+  await native.savePermits(other,op,[{...saved,state:'CONSUMED'}],true);
+  assert.equal(db.prepare('SELECT state FROM pos_fiscal_permits_v2 WHERE rowid=1').get()!.state,'CONSUMED');
+});
+
+test('batch lookup validates operation and rolls back in-batch conflicts before a safe retry',async t=>{
+  const {db,native}=await fixture(t);
+  const key=fiscalWorkflowScopeKey(scope),op=await native.refillOperation(key);
+  const row=JSON.parse(String(db.prepare('SELECT permit_json FROM pos_fiscal_permits_v2 WHERE rowid=1').get()!.permit_json));
+  const next={...row,permitId:'third',transactionId:'third-sale'};
+  const size=()=>db.prepare('SELECT count(*) n FROM pos_fiscal_permits_v2').get()!.n;
+  await assert.rejects(native.savePermits(key,'wrong',[next],true));
+  await assert.rejects(native.savePermits(key,op,Array(17).fill(next),true));
+  await assert.rejects(native.savePermits(key,op,[next,{...next,nonce:'conflict'}],true));
+  assert.equal(size(),2);
+  assert.equal(await native.refillOperation(key),op);
+  await native.savePermits(key,op,[next,next],true);
+  assert.equal(size(),3);
+  assert.equal(db.prepare('SELECT count(*) n FROM pos_fiscal_refill_v2').get()!.n,0);
 });
