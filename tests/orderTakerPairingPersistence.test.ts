@@ -3,7 +3,8 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { getInitialConfig } from '../constants';
-import { DeviceRole } from '../types';
+import { requiresKioskStockAvailability } from '../utils/kioskProductStockPolicy';
+import { DeviceRole, type Product } from '../types';
 import { applyTerminalConfigSnapshot } from '../utils/terminalConfigSnapshot';
 
 const appSource = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
@@ -72,6 +73,11 @@ test('la vinculación cliente conserva id local y modo ORDER_TAKER', () => {
 test('la toma de pedidos tolera snapshots Master sin features opcionales', () => {
   assert.match(posInterfaceSource, /config\.features\?\.stockTracking \?\? false/);
   assert.doesNotMatch(posInterfaceSource, /config\.features\.stockTracking/);
-  assert.match(kioskBrowserSource, /config\.features\?\.stockTracking \?\? false/);
+  assert.match(kioskBrowserSource, /requiresKioskStockAvailability\(product, \{\s*stockTracking: config\.features\?\.stockTracking,/);
+  const product = {} as Product;
+  assert.equal(requiresKioskStockAvailability(product, {}), false);
+  assert.equal(requiresKioskStockAvailability(product, { stockTracking: true }), true);
+  assert.equal(requiresKioskStockAvailability({ operationalFlags: { trackInventory: true } } as Product, {}), true);
+  assert.equal(requiresKioskStockAvailability({ operationalFlags: { trackInventory: false } } as Product, { stockTracking: true }), false);
   assert.doesNotMatch(kioskBrowserSource, /config\.features\.stockTracking/);
 });

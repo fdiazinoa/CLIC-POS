@@ -23,7 +23,7 @@ import {fiscalStatusSourceChecksum} from './FiscalStatusProof';
 import {sha256Utf8} from '../sync/LargeMasterSyncV3Client';
 import {readOfflineFiscalLocalAuthority,offlineFiscalSessionState} from './OfflineFiscalLeaseContext';
 import {recordCheckoutTrace} from '../audit/CheckoutTrace';
-import {notifyOfflineFiscalReserveDegraded} from './OfflineFiscalReconciliation';
+import {captureReserveFailure} from './OfflineFiscalReconciliation';
 import {absoluteFiscalRecoveryIdentity,isAbsoluteFiscalRecoveryScope} from './AbsoluteFiscalRecoveryIdentity';
 import type {AbsoluteFiscalRecoveryCandidate} from '../db/AbsoluteFiscalRecoveryStore';
 import {validateOfflineFiscalLease,validateOfflineFiscalPermit,type OfflineFiscalLease,type TableFiscalSaleContext} from './OfflineFiscalLease';
@@ -79,14 +79,27 @@ export interface FiscalDiagnosticsSnapshot {
  reserveKind:'V2_ALLOCATION'|'V1_LEASE'|'NONE';reserveAvailable:boolean;reserveReason:string;
  bindingHash:string;recordBindingHash:string;transport:string;
 }
+const IDLE_PREFETCH = import.meta.env?.VITE_POS_FISCAL_IDLE_PREFETCH === 'true';
+const IDLE_PREFETCH_WINDOW_MS = 60_000;
 const LOCAL_SIGNING_PREFERENCE_QA = import.meta.env?.VITE_POS_FISCAL_LOCAL_SIGNING_QA === 'true';
 const LOCAL_SIGNING_PROBE_INTERVAL_MS = 60_000;
 const LOCAL_SIGNING_PROBE_TIMEOUT_MS = 2_000;
 
-export function createFiscalWorkflowV2Client({localSigningProbeEnabled=LOCAL_SIGNING_PREFERENCE_QA,readAuth=captureFiscalStatusBoundContext,readOfflineAuthority=readOfflineFiscalLocalAuthority,fetchImpl=fetch,prepareDispatch=(input:DispatchFiscalPreparation)=>{if(!dbAdapter.prepareDispatchFiscalCheckout)throw Error('DISPATCH_NATIVE_ATOMIC_CHECKOUT_REQUIRED');return dbAdapter.prepareDispatchFiscalCheckout(input);},store=()=>dbAdapter.fiscalWorkflowStore,readSource=async(id:string)=>await dbAdapter.getDocument<Transaction>('transactions',id)||await dbAdapter.getDocument<Transaction>('transactionHistory',id)}={}){
+// Keep the original ERP error for callers. Only the retry scheduler needs
+// to distinguish an unlabelled HTTP rejection from a transport outage.
+const permanentRejections = new WeakSet<Error>();
+const retryableHttpErrors = new WeakSet<Error>();
+const retryCause = (code: string, error: unknown) =>
+ error instanceof Error && retryableHttpErrors.has(error) ? 'OFFLINE_FISCAL_NETWORK_ERROR' :
+ error instanceof Error && permanentRejections.has(error) ? 'FISCAL_REQUEST_REJECTED' :
+ error instanceof TypeError && /failed to fetch|networkerror|network request failed|load failed/i.test(error.message)
+  ? 'OFFLINE_FISCAL_NETWORK_ERROR' : code;
+
+export function createFiscalWorkflowV2Client({idlePrefetchEnabled=IDLE_PREFETCH,localSigningProbeEnabled=LOCAL_SIGNING_PREFERENCE_QA,readAuth=captureFiscalStatusBoundContext,readOfflineAuthority=readOfflineFiscalLocalAuthority,fetchImpl=fetch,prepareDispatch=(input:DispatchFiscalPreparation)=>{if(!dbAdapter.prepareDispatchFiscalCheckout)throw Error('DISPATCH_NATIVE_ATOMIC_CHECKOUT_REQUIRED');return dbAdapter.prepareDispatchFiscalCheckout(input);},store=()=>dbAdapter.fiscalWorkflowStore,readSource=async(id:string)=>await dbAdapter.getDocument<Transaction>('transactions',id)||await dbAdapter.getDocument<Transaction>('transactionHistory',id)}={}){
  let offlinePrefetch:Promise<void>|null=null;
  const retirements=new Map<string,Promise<FiscalRetirementRecord>>();
  const refills=new Map<string,Promise<void>>();const inFlight=new Map<string,Promise<FiscalWorkflowStateV2>>();let cursor='',generation=0;let currentAuthority:{fingerprint:string;authorityHash:string;expires:number}|null=null;
+ let recentRefill:{at:number;native:ReturnType<typeof store>}|null=null;
  let leaseClockSampleAt = -Infinity;
  let leasePreparationError:string|null=null,allocationPreparationError:string|null=null,allocationPrefetch:Promise<void>|null=null;
  let discovering:{key:string;promise:Promise<void>}|null=null;
@@ -114,7 +127,17 @@ const ALLOCATION_TIMEOUT_MS = 25_000;
 
 const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,timeoutMs=8000)=>{
   const auth=readAuth();auth.assertCurrent();const controller=new AbortController(),abort=()=>controller.abort();signal?.addEventListener('abort',abort,{once:true});const timer=setTimeout(abort,timeoutMs);
-  try{const response=await fetchImpl(`${auth.base}/fiscal/workflow/v2/${path}`,{method:body?'POST':'GET',headers:{...auth.headers,'x-pos-capabilities':'largeMasterSyncV3 fiscalReturnConsumerFinalE32',Accept:'application/json',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{}),credentials:'omit',cache:'no-store',redirect:'error',signal:controller.signal});const data=await response.json();auth.assertCurrent();if(!response.ok)fail(typeof data?.code==='string'?data.code:'FISCAL_WORKFLOW_UNAVAILABLE');if(JSON.stringify(data).length>600000)fail();return {data,auth};}finally{clearTimeout(timer);signal?.removeEventListener('abort',abort);}
+  try{const response=await fetchImpl(`${auth.base}/fiscal/workflow/v2/${path}`,{method:body?'POST':'GET',headers:{...auth.headers,'x-pos-capabilities':'largeMasterSyncV3 fiscalReturnConsumerFinalE32',Accept:'application/json',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{}),credentials:'omit',cache:'no-store',redirect:'error',signal:controller.signal});let data;
+   try { data = await response.json(); }
+   catch (error) {
+    if(error instanceof Error && !response.ok && ([408,429].includes(response.status) || response.status >= 500)) retryableHttpErrors.add(error);
+    throw error;
+   }
+   auth.assertCurrent();if(!response.ok){
+    const error = Error(typeof data?.code==='string'?data.code:'FISCAL_WORKFLOW_UNAVAILABLE');
+    if(response.status>=400 && response.status<500 && ![408,429].includes(response.status)) permanentRejections.add(error);
+    throw error;
+   }if(JSON.stringify(data).length>600000)fail();return {data,auth};}finally{clearTimeout(timer);signal?.removeEventListener('abort',abort);}
  };
  let lastLocalSigningProbe: {binding: string; at: number} | null = null;
  const probeLocalSigningPreference = (auth: ReturnType<typeof readAuth>) => {
@@ -194,12 +217,13 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
  },
  clockNotice(){return fiscalClockNotice(allocationPreparationError,leasePreparationError);},
  async prepareOfflineAuthority():Promise<void>{
-  await this.prefetchOfflineAllocation().catch(()=>undefined);
+  const notifyFailure = captureReserveFailure();
+  await this.prefetchOfflineAllocation(notifyFailure).catch(()=>undefined);
   if(allocationPreparationError?.startsWith('OFFLINE_FISCAL_CLOCK_'))return;
   try{if(await store()?.offlineAllocation?.(await readOfflineAuthority()))return;}catch{/* V1 still checks its own unchanged authority. */}
-  await this.prefetchOfflineLease();
+  await this.prefetchOfflineLease(notifyFailure);
  },
- async prefetchOfflineAllocation():Promise<void>{
+ async prefetchOfflineAllocation(notifyFailure = captureReserveFailure()):Promise<void>{
   if(allocationPrefetch)return allocationPrefetch;
   let repeatedAuthorityChange=false;
   allocationPrefetch=(async()=>{const native=store();if(!native?.saveAllocation)return;const local=await readOfflineAuthority(),epoch=generation,captured=readAuth();captured.assertCurrent();
@@ -233,7 +257,7 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
    await native.saveAllocation(data.authorization as OfflineFiscalAllocation,local,data.serverTime);await native.savePermits(operationKey,operationId,[]);allocationPreparationError=null;
    if(typeof window!=='undefined')window.dispatchEvent(new CustomEvent('offlineFiscalReserveUpdated'));
   })().catch(async error=>{allocationPreparationError=error instanceof Error&&/^[A-Z0-9_]+$/.test(error.message)?error.message:error instanceof Error&&error.name==='AbortError'?'OFFLINE_FISCAL_PREPARATION_TIMEOUT':'OFFLINE_FISCAL_PREPARATION_FAILED';if(typeof console!=='undefined')console.warn('[fiscal] offline allocation preparation failed',preparationDiagnostic(error));const code=allocationPreparationError;
-   if(repeatedAuthorityChange||/^(FISCAL_ALLOCATION_(MASTER_REQUIRED|RANGE_REQUIRED)|FISCAL_WORKFLOW_(SCOPE_CHANGED|DEVICE_CHANGED|ERP_ACTIVE_REQUIRED|ASSIGNMENT_REQUIRED|ISSUER_SCOPE_REQUIRED))$/.test(code))await withdrawErpAuthority('allocation',code);else notifyOfflineFiscalReserveDegraded(code);throw error;}).finally(()=>{allocationPrefetch=null;});return allocationPrefetch;
+   if(repeatedAuthorityChange||/^(FISCAL_ALLOCATION_(MASTER_REQUIRED|RANGE_REQUIRED)|FISCAL_WORKFLOW_(SCOPE_CHANGED|DEVICE_CHANGED|ERP_ACTIVE_REQUIRED|ASSIGNMENT_REQUIRED|ISSUER_SCOPE_REQUIRED))$/.test(code))await withdrawErpAuthority('allocation',code);else notifyFailure(retryCause(code,error));throw error;}).finally(()=>{allocationPrefetch=null;});return allocationPrefetch;
  },
  async allocationDraft(checkout:FiscalWorkflowCheckoutV2){const native=store();if(!native?.allocationDraft)fail('OFFLINE_FISCAL_NATIVE_REQUIRED');const draft=await native!.allocationDraft!(checkout);if(!checkout.allocation||![0,1,2].includes(draft.fiscalEnvironment)||checkout.allocation.environment!==undefined&&checkout.allocation.environment!==draft.fiscalEnvironment)fail('OFFLINE_FISCAL_SOURCE_AUTHORITY_CHANGED');checkout.allocation.environment=draft.fiscalEnvironment;return draft;},
  async offlineStatus():Promise<{remaining:number;validUntil:string|null;remainingByType?:Record<string,number>}|null>{try{const native=store(),local=await readOfflineAuthority(),allocation=await native?.allocationAvailability?.(local);if(allocation)return {remaining:Object.values(allocation.remaining).reduce((sum,n)=>sum+n,0),validUntil:null,remainingByType:allocation.remaining};if(!native?.offlineLease||!native.offlineLeasePermitCount)return null;const lease=await native.offlineLease(await readOfflineAuthority());return lease?{remaining:await native.offlineLeasePermitCount(lease.leaseId,true),validUntil:lease.validUntil}:null;}catch{return null;}},
@@ -461,7 +485,7 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
   return out;
  },
  async offlineReady():Promise<boolean>{const readiness=await this.offlineReadiness();if(readiness.reason==='READY_ALLOCATION')return true;try{const native=store();if(!native?.offlineLease)return false;const authority=await readOfflineAuthority();if(await native.offlineLease(authority))return true;const current=await native.currentCheckout(fiscalWorkflowScopeKey(authority.scope));return Boolean(current?.phase==='EFFECT_POSSIBLE'&&current.permit?.leaseId&&await bindingCompatible(native,current.offlineBindingHash,authority)&&Number.isFinite(Date.parse(current.offlineEffectAt||''))&&Date.parse(current.offlineEffectAt!)<Date.parse(current.permit.expiresAt));}catch{return false;}},
- prefetchOfflineLease():Promise<void>{
+ prefetchOfflineLease(notifyFailure = captureReserveFailure()):Promise<void>{
   if(offlinePrefetch)return offlinePrefetch;
   offlinePrefetch=(async()=>{
    const native=store();if(!native?.saveOfflineLeasePage||!native.offlineLease||!native.offlineLeasePermitCount)return;
@@ -525,7 +549,7 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
   })().catch(async error=>{leasePreparationError=error instanceof Error&&/^[A-Z0-9_]+$/.test(error.message)?error.message:error instanceof Error&&error.name==='AbortError'?'OFFLINE_FISCAL_PREPARATION_TIMEOUT':'OFFLINE_FISCAL_PREPARATION_FAILED';if(typeof console!=='undefined')console.warn('[fiscal] offline lease preparation failed',preparationDiagnostic(error));const code=leasePreparationError;
    // Explicit ERP lease withdrawal is authoritative and durable; anything else is quarantined in memory
    // and reconciled online without destroying a reserve whose fiscal identity did not change.
-   if(/^(FISCAL_OFFLINE_(LEASE_REVOKED|BINDING_CHANGED|AUTHORITY_CHANGED|MASTER_REQUIRED)|OFFLINE_FISCAL_LEASE_REVOKED)$/.test(code))await withdrawErpAuthority('lease',code);else notifyOfflineFiscalReserveDegraded(code);throw error;}).finally(()=>{offlinePrefetch=null;});return offlinePrefetch;
+   if(/^(FISCAL_OFFLINE_(LEASE_REVOKED|BINDING_CHANGED|AUTHORITY_CHANGED|MASTER_REQUIRED)|OFFLINE_FISCAL_LEASE_REVOKED)$/.test(code))await withdrawErpAuthority('lease',code);else notifyFailure(retryCause(code,error));throw error;}).finally(()=>{offlinePrefetch=null;});return offlinePrefetch;
  },
  async reserveReturnCheckout(cartIdentity:string,operationId:string):Promise<FiscalWorkflowCheckoutV2>{
   const native=store();
@@ -562,7 +586,7 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
   return checkout;
  },
  enabled(){try{const auth=readAuth();auth.assertCurrent();return hasFiscalWorkflowCapability(auth.base,auth.headers);}catch{return false;}},
- invalidate(){generation++;allocationPreparationError=null;leasePreparationError=null;cursor='';currentAuthority=null;lastLocalSigningProbe=null;},
+ invalidate(){generation++;recentRefill=null;allocationPreparationError=null;leasePreparationError=null;cursor='';currentAuthority=null;lastLocalSigningProbe=null;},
  discover():Promise<void>{
   let auth:ReturnType<typeof readAuth>;try{auth=readAuth();auth.assertCurrent();}catch(error){return Promise.reject(error);}
   probeLocalSigningPreference(auth);
@@ -587,25 +611,56 @@ const request=async(path:string,body?:Record<string,any>,signal?:AbortSignal,tim
    observeFiscalWorkflowCapability(auth.base,auth.headers,'2',now,Math.min(300000,lifetime(expires),lifetime(localExpires)));
   })().finally(()=>{if(discovering?.promise===promise)discovering=null;});discovering={key,promise};return promise;
  },
+ // Never register this optional read in refills. An immediate request must
+ // always run the real refill, even while SQLite is checking the idle pool.
+ async prefetchOnIdleSync(stillIdle:()=>boolean=()=>true):Promise<void>{
+  const recent=recentRefill,authority=currentAuthority,epoch=generation;
+  if(!idlePrefetchEnabled||!recent||!authority||!stillIdle())return this.prefetch();
+  let auth:ReturnType<typeof readAuth>;
+  try{
+   auth=readAuth();
+   auth.assertCurrent();
+   if(!hasFiscalWorkflowCapability(auth.base,auth.headers))return;
+  }catch{return;}
+  const native=store(),now=Date.now();
+  if(!native?.salePermitReserveUntil||native!==recent.native||!authorityFor(auth)
+    ||now<recent.at||now-recent.at>=IDLE_PREFETCH_WINDOW_MS)return this.prefetch();
+
+  let until:number|null=null;
+  try{
+   until=await native.salePermitReserveUntil(json(scopeOf(auth.descriptor)),authority.authorityHash,
+    new Date(now+IDLE_PREFETCH_WINDOW_MS).toISOString());
+  }catch{/* Missing local evidence falls back to the normal refill. */}
+  auth.assertCurrent();
+  if(epoch!==generation||native!==store())fail('FISCAL_WORKFLOW_CONTEXT_CHANGED');
+  const checked=Date.now();
+  if(until===null||!Number.isFinite(until)||until<=checked+IDLE_PREFETCH_WINDOW_MS)return this.prefetch();
+  if(checked>=now&&checked-recent.at<IDLE_PREFETCH_WINDOW_MS&&recent===recentRefill
+    &&authority===currentAuthority&&authorityFor(auth)&&this.enabled()&&stillIdle())return;
+  return this.prefetch();
+ },
  prefetch():Promise<void>{
   if(!this.enabled())return Promise.resolve();
   const captured=readAuth(),refillKey=authorityFingerprint(captured),epoch=generation,existing=refills.get(refillKey);if(existing)return existing;
+  recentRefill=null;
   const refill=(async()=>{
    const native=store();if(!native)return;const auth=captured,key=json(scopeOf(auth.descriptor));
    for(let attempt=0;attempt<2;attempt++){
     const operationId=await native.refillOperation(key);auth.assertCurrent();
-    if(currentAuthority?.fingerprint===authorityFingerprint(auth))currentAuthority=null;
+    if(epoch===generation&&currentAuthority?.fingerprint===refillKey)currentAuthority=null;
     const {data}=await request('permits',{operationId,capability:'fiscalWorkflowV2'});
     if(data?.schemaVersion!==2||!Array.isArray(data.permits)||data.permits.length>16||!/^[a-f0-9]{64}$/.test(data.authorityHash)
       ||(data.refillRequired!==undefined&&typeof data.refillRequired!=='boolean')||data.refillRequired&&data.permits.length)fail();
-    if(currentAuthority?.fingerprint===authorityFingerprint(auth)&&currentAuthority.authorityHash!==data.authorityHash)currentAuthority=null;
+    if(epoch===generation&&currentAuthority?.fingerprint===refillKey&&currentAuthority.authorityHash!==data.authorityHash)currentAuthority=null;
     for(const permit of data.permits as FiscalWorkflowPermitV2[])if(permit.schemaVersion!==2||!contexts(permit.scope,scopeOf(auth.descriptor))
       ||!/^\d{9}(?:\d{2})?$/.test(permit.issuerRnc)||!Number.isFinite(Date.parse(permit.expiresAt))||Date.parse(permit.expiresAt)<=Date.now()
       ||!permit.transactionId||!permit.permitId||!permit.nonce||permit.authorityHash!==data.authorityHash||permit.state&&permit.state!=='PERMIT')fail();
     auth.assertCurrent();if(epoch!==generation||!hasFiscalWorkflowCapability(auth.base,auth.headers))fail('FISCAL_WORKFLOW_DISABLED');
-    await native.savePermits(key,operationId,data.permits);auth.assertCurrent();if(epoch!==generation)fail('FISCAL_WORKFLOW_DISABLED');
+    await native.savePermits(key,operationId,data.permits,idlePrefetchEnabled);auth.assertCurrent();if(epoch!==generation)fail('FISCAL_WORKFLOW_DISABLED');
     if(data.refillRequired){currentAuthority=null;continue;}
-    currentAuthority={fingerprint:authorityFingerprint(auth),authorityHash:data.authorityHash,expires:Date.now()+300000};return;
+    currentAuthority={fingerprint:refillKey,authorityHash:data.authorityHash,expires:Date.now()+300000};
+    if(idlePrefetchEnabled)recentRefill=data.permits.length>=2?{at:Date.now(),native}:null;
+    return;
    }
    fail('FISCAL_WORKFLOW_PERMIT_REQUIRED');
   })().finally(()=>{refills.delete(refillKey);});refills.set(refillKey,refill);return refill;

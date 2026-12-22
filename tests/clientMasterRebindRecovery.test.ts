@@ -111,9 +111,15 @@ test('guard central impide publicar config global desde CLIENT y ORDER_TAKER', (
   assert.equal(canPublishGlobalConfigMutation(storage('SERVER_LOCAL') as Storage), true);
   const app = readFileSync(new URL('../App.tsx', import.meta.url), 'utf8');
   const units = readFileSync(new URL('../components/UnitSelector.tsx', import.meta.url), 'utf8');
-  assert.match(app, /const syncConfigToLocalServer[\s\S]*if \(!canPublishGlobalConfigMutation\(\)\)/);
+  assert.match(app, /const syncConfigToLocalServer[\s\S]*?if \(!canPublishGlobalConfigMutation\(\)\) \{[^}]*return;\s*\}\s*const serverUrl = buildConfigSyncUrl\(\)/);
   assert.match(app, /window\.addEventListener\('configUpdated'[\s\S]*syncConfigToLocalServer/);
-  assert.match(app, /const handleConfigUpdate[\s\S]*syncConfigToLocalServer\(newConfig\)/);
+  const start = app.indexOf('const handleConfigUpdate =');
+  const end = app.indexOf('const handleUsersUpdate =', start);
+  assert.ok(start >= 0 && end > start);
+  const update = app.slice(start, end);
+  assert.match(update, /const erpManagedLoyalty = isErpManagedLoyaltyRuntime\(\);\s*const configToSave = erpManagedLoyalty\s*\? await saveLocalConfigPreservingErpLoyalty\(dbAdapter, localUpdate\)\s*: localUpdate;/);
+  assert.match(update, /const configForServices = erpManagedLoyalty \? configToSave : newConfig;[\s\S]*await syncConfigToLocalServer\(configForServices\);/);
+  assert.equal(update.match(/syncConfigToLocalServer\(/g)?.length, 1);
   assert.match(app, /if \(configSyncUrl && canPublishGlobalConfigMutation\(\)\)/);
   assert.match(units, /if \(!canPublishGlobalConfigMutation\(\)\)[\s\S]*return;[\s\S]*resolveValidatedOperationalApiUrl\('\/api\/config'\)/);
 });

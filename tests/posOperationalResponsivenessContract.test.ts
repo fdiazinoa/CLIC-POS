@@ -62,7 +62,7 @@ test('the table map overlays a retained memoized POS instead of remounting it', 
   const layoutStart = appSource.indexOf('const renderWithLayout');
   const layoutSource = appSource.slice(layoutStart, appSource.indexOf('if (!isDataLoaded)', layoutStart));
 
-  assert.match(appSource, /const MemoizedPOSInterface = React\.memo\(POSInterface\)/);
+  assert.match(appSource, /const MemoizedPOSInterface = React\.memo<React\.ComponentProps<typeof LargeMasterSyncV3OperationalPOS>>\(\s*LARGE_MASTER_SYNC_V3_CANDIDATE_ENABLED \? LargeMasterSyncV3OperationalPOS : POSInterface,\s*\)/);
   assert.match(appSource, /data-pos-persistent-host="true"/);
   assert.match(layoutSource, /currentView === 'POS' \|\| currentView === 'TABLE_MAP'/);
   assert.match(layoutSource, /\{renderView\('POS'\)\}/);
@@ -76,7 +76,9 @@ test('the table map overlays a retained memoized POS instead of remounting it', 
   assert.doesNotMatch(persistentHostSource, /setAttribute\('inert'|removeAttribute\('inert'/);
   assert.match(persistentHostSource, /host\.setAttribute\('aria-hidden', 'true'\)/);
   assert.match(persistentHostSource, /host\.removeAttribute\('aria-hidden'\)/);
-  assert.match(persistentHostSource, /<MemoizedPOSInterface \{\.\.\.stableProps\} \/>/);
+  const mounts = persistentHostSource.match(/<MemoizedPOSInterface\b[^>]*\/>/g) ?? [];
+  assert.equal(mounts.length, 2);
+  for (const mount of mounts) assert.match(mount, /<MemoizedPOSInterface \{\.\.\.stableProps\} settingsSuspended=\{settingsSuspended\} \/>/);
   assert.match(persistentHostSource, /latestPropsRef\.current = incomingProps/);
   assert.match(persistentHostSource, /callbackProxiesRef\.current\.set\(key, proxy\)/);
   assert.match(persistentHostSource, /contain: 'layout style'/);
@@ -125,7 +127,9 @@ test('a queued table tap cannot activate the catalog after navigation', () => {
   const handlerSource = posSource.slice(handlerStart, handlerEnd);
 
   assert.match(posSource, /suppressProductInputUntilMs\?: number/);
-  assert.match(handlerSource, /if \(Date\.now\(\) < suppressProductInputUntilMs\) return;/);
+  assert.ok(handlerStart >= 0 && handlerEnd > handlerStart);
+  assert.match(handlerSource, /if \(Date\.now\(\) < suppressProductInputUntilMs \|\| v3Operational\?\.canAddCatalogItem\?\.\(\) === false\) return;/);
+  assert.ok(handlerSource.indexOf('Date.now() < suppressProductInputUntilMs') < handlerSource.indexOf('addToCart('));
 });
 
 test('opening a table hydrates the retained POS before removing the map overlay', () => {

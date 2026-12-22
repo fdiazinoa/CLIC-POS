@@ -1,5 +1,29 @@
 @tailwind base;
 @tailwind components;
+
+/* Android WebView 83 needs plain selectors. Keep native select arrows and
+   leave blocked search results on their amber warning surface. */
+@layer components {
+  .pos-light-controls button,
+  .supermarket-ticket-search button {
+    -webkit-appearance: none;
+    appearance: none;
+  }
+
+  .pos-light-controls button,
+  .pos-light-controls select,
+  .pos-light-controls input,
+  .supermarket-ticket-search > button,
+  .supermarket-ticket-search .cursor-pointer {
+    background-color: #fff;
+  }
+
+  .pos-light-controls button:disabled,
+  .pos-light-controls select:disabled {
+    opacity: 0.6;
+  }
+}
+
 @tailwind utilities;
 
 /* Android WebView: avoid repainting the map's large translucent blur layers. */
