@@ -1,6 +1,6 @@
 import type { Transaction } from '../../types';
 import type { ReturnAttempt } from './FiscalReturnV1';
-import { RETURN_PROFILE, assertReturnSnapshotDigest, isConsumerFinalE32Return, returnContract, returnJSON, sameReturn } from './FiscalReturnV1';
+import { RETURN_PROFILE, assertReturnSnapshotDigest, isConsumerFinalE32Return, returnContract, returnWireTransaction, returnJSON, sameReturn } from './FiscalReturnV1';
 import { financialIdentity } from '../db/LargeMasterSyncV3FinancialRetention';
 import { fiscalStatusSourceChecksum } from './FiscalStatusProof';
 import { sha256Utf8 } from '../sync/LargeMasterSyncV3Client';
@@ -9,6 +9,11 @@ export async function verifyReturnStatus(source: Transaction, state: any, a: Ret
     try {
         if (!a?.preparation || !a.localCommittedAt || !['SEALED', 'COMMITTED'].includes(a.phase) || !state || state.schemaVersion !== 2 || state.source !== 'ERP_POS_FISCAL_WORKFLOW_V2' || state.sourceKind !== 'RETURN_SOURCE_V1' || state.transactionId !== source.id || state.transactionId !== a.checkout?.transactionId || !sameReturn(state.scope, a.scope) || state.environment !== a.preparation.environment || state.issuerRnc !== a.preparation.issuerRnc || state.operationKind !== 'RETURN' || !sameReturn(state.originalReference, a.preparation.originalReference) || state.canCorrect !== false || !Number.isSafeInteger(state.observationVersion) || state.observationVersion < 0)
             return false;
+        const wire = returnWireTransaction(source);
+        if (wire !== source || a.committedSource?.items.some(line => line.inventoryPresentation !== undefined)) {
+            if (a.phase !== 'COMMITTED' || !a.committedSource || !a.source ||
+                financialIdentity(source) !== financialIdentity(a.committedSource) || !sameReturn(source.items, a.source.items)) return false;
+        }
         const expected = { profile: RETURN_PROFILE, preparationId: a.preparation.preparationId };
         for (const [key, value] of Object.entries(expected))
             if (state[key] !== undefined && !sameReturn(state[key], value))
@@ -24,7 +29,7 @@ export async function verifyReturnStatus(source: Transaction, state: any, a: Ret
         if (state.mode !== 'WORKFLOW' || state.workflowId !== a.checkout.checkoutId || state.permitId !== null || state.ncf !== source.ncf || state.ncfType !== 'E34' || state.total !== source.total || state.currency !== 'DOP' || state.exchangeRate !== 1 || !sameReturn(state.buyer, source.customerSnapshot) || state.saleEventId !== a.financialEventId || !Number.isFinite(Date.parse(state.observedAt)) || !Number.isSafeInteger(state.draftRevision) || state.draftRevision < 0 || !['PENDING', 'ACCEPTED', 'ACCEPTED_CONDITIONAL', 'REJECTED'].includes(state.decision))
             return false;
         const envelope = state.originalSourceEnvelope, contract = envelope?.fiscalReturnContract;
-        if (!sameReturn(contract, returnContract(a)) || financialIdentity(envelope?.transaction) !== financialIdentity(source) || await fiscalStatusSourceChecksum(source) !== state.checksumV1 || !sameReturn(envelope.inventoryMovementIds, a.preparation.inventoryMovementIds))
+        if (!sameReturn(contract, returnContract(a)) || financialIdentity(envelope?.transaction) !== financialIdentity(wire) || await fiscalStatusSourceChecksum(wire) !== state.checksumV1 || !sameReturn(envelope.inventoryMovementIds, a.preparation.inventoryMovementIds))
             return false;
         if (await sha256Utf8(returnJSON({ schemaVersion: 2, source: 'POS_ORIGINAL_ENVELOPE_V2', scope: state.scope, saleEventId: state.saleEventId, payload: envelope })) !== state.originalDigestV2)
             return false;

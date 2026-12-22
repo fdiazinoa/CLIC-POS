@@ -510,8 +510,12 @@ export class LargeMasterSyncV3OperationalSession {
     if (!lines.length) throw new LargeMasterSyncV3Error('SYNC_V3_CART_EMPTY');
     let presentationProof: Awaited<ReturnType<LargeMasterSyncV3OperationalSession['presentationProof']>>;
     if (!fiscalDeliveryOnly && lines.some(line => line.inventoryPresentation !== undefined)) {
-      if (intent === 'REFUND') throw Error('INVENTORY_PRESENTATION_SOURCE_REQUIRED_NOT_YET_SUPPORTED');
-      presentationProof = await prepare('ADD_PRESENTATION_PROOF', () => this.presentationProof(config, lines));
+      if (intent === 'REFUND') {
+        // sourceFor verifies the retained ticket and ERP snapshot instead of repricing a return.
+        if (!reference?.sealedReturnPreparation) throw Error('INVENTORY_PRESENTATION_SOURCE_REQUIRED_NOT_YET_SUPPORTED');
+      } else {
+        presentationProof = await prepare('ADD_PRESENTATION_PROOF', () => this.presentationProof(config, lines));
+      }
     }
     const authority = lines[0].v3SaleAuthority;
     const refund = intent === 'REFUND';

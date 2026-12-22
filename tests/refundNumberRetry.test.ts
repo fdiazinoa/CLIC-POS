@@ -130,7 +130,7 @@ test('exact prepared financial document survives a failed commit/reopen and gene
 test('actual App refund callback reuses both numbers and the exact document after draft-save or financial-commit failure',async()=>{
  const {readFileSync}=await import('node:fs');const {transform}=await import('esbuild');
  const app=readFileSync(new URL('../App.tsx',import.meta.url),'utf8');
- const callback=app.slice(app.indexOf('  const handleProcessRefund = async ('),app.indexOf('  const renderView =',app.indexOf('  const handleProcessRefund = async (')));
+ const callback=app.slice(app.indexOf('  const handleProcessRefund = async ('),app.indexOf('  const renderRosterRecovery =',app.indexOf('  const handleProcessRefund = async (')));
  const compiled=await transform(`${callback}\nmodule.exports=handleProcessRefund;`,{loader:'ts',format:'cjs',target:'es2022'});
  const clone=<T>(v:T):T=>JSON.parse(JSON.stringify(v));
  for(const failure of ['draft','commit']){
@@ -221,7 +221,7 @@ test('actual App callback recovers a committed partial refund before stale-sourc
  const {refundRetryScopeKey}=await import('../services/fiscal/RefundRetryIdentity');
  const f=await nativeFixture();t.after(()=>f.db.close());
  const app=readFileSync(new URL('../App.tsx',import.meta.url),'utf8');const start=app.indexOf('  const handleProcessRefund = async (');
- const code=await transform(app.slice(start,app.indexOf('  const renderView =',start))+'\nmodule.exports=handleProcessRefund;',{loader:'ts',format:'cjs',target:'es2022'});
+ const code=await transform(app.slice(start,app.indexOf('  const renderRosterRecovery =',start))+'\nmodule.exports=handleProcessRefund;',{loader:'ts',format:'cjs',target:'es2022'});
  const terminal={id:'local',config:{erpTerminalId:'erp',currentDeviceId:'device',erpBinding:{tenantId:'tenant',companyId:'company',storeId:'store'}}};
  const scope={terminalId:'local',erpTerminalId:'erp',deviceId:'device',binding:terminal.config.erpBinding,erpBase:'https://erp.invalid/api/sync'};
  const tx={id:'refund',originalTransactionId:'sale',documentType:'REFUND',items:[],total:10,payments:[],displayId:'NC-7',ncf:'E340000000007'} as unknown as Transaction;
