@@ -1,8 +1,22 @@
 # Informes POS en ticket térmico
 
-Acceso: **Ajustes → Informes POS**, junto a **Sistema y Auditoría**. Requiere
-`REPORTS_VIEW_SALES`; el historial y la reimpresión Z requieren además
-`POS_CLOSE_Z`. Consultar e imprimir no ejecuta cierres ni modifica documentos.
+**Ajustes → Informes POS** requiere `REPORTS_VIEW_SALES`. Para consultar
+el historial Z también se necesita `POS_CLOSE_Z`. La reimpresión exige ambos
+permisos y `POS_REPEAT_Z_REPORT`. El rol vigente con `ALL` incluye estos tres
+permisos. Consultar e imprimir no ejecuta cierres ni modifica documentos.
+
+## Anexos opcionales del cierre Z
+
+En **Terminal → Sesión y Z** se activan por separado el resumen por vendedor
+y las ventas por hora, artículo, departamento, sección del catálogo y marca.
+Los seis empiezan desactivados. Cada anexo requiere el permiso explícito
+`POS_Z_VIEW_*` correspondiente en el rol POS vigente, incluso si incluye `ALL`.
+La casilla **Imprimir** permite incluirlo en la impresión y la reimpresión.
+El cierre ciego oculta los anexos antes de confirmar.
+
+Solo se muestran anexos de la terminal activa. El historial necesita los
+tickets archivados del cierre completo. Si faltan datos, el anexo se indica
+como no disponible. Los anexos no se incluyen en el correo.
 
 ## Informes y criterios
 
@@ -30,7 +44,7 @@ Acceso: **Ajustes → Informes POS**, junto a **Sistema y Auditoría**. Requiere
   como una segunda devolución.
 - **Movimientos de efectivo**: entradas, salidas, motivo, usuario y balance por
   moneda. Ese balance no representa el efectivo esperado de caja.
-- **Historial Z**: vista previa y reimpresión del documento guardado completo,
+- **Historial Z**: vista previa y reimpresión del documento según los permisos vigentes,
   mediante la ruta de impresión existente, sin crear otro cierre.
 
 Fechas locales inclusivas (hoy, ayer o rango) y filtro de caja que reconoce ID

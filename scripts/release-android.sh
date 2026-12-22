@@ -17,12 +17,31 @@ V3_CANARY_ENABLED="${VITE_LARGE_MASTER_SYNC_V3_CANARY-false}"
 SIGNED_V3_CANARY_OPT_IN="${CLIC_POS_SIGNED_V3_CANARY-false}"
 V3_CANDIDATE_ENABLED="${VITE_LARGE_MASTER_SYNC_V3_CANDIDATE-false}"
 SIGNED_V3_CANDIDATE_OPT_IN="${CLIC_POS_SIGNED_V3_CANDIDATE-false}"
+V3_STABLE_ENABLED="${VITE_LARGE_MASTER_SYNC_V3_STABLE-false}"
+SIGNED_V3_STABLE_OPT_IN="${CLIC_POS_SIGNED_V3_STABLE-false}"
 PLAIN_VERSION_NAME="${CLIC_POS_RELEASE_PLAIN_VERSION_NAME-false}"
 
 fail() {
   echo "ERROR: $*" >&2
   exit 1
 }
+
+for stable_flag in "${V3_STABLE_ENABLED}" "${SIGNED_V3_STABLE_OPT_IN}"; do
+  [[ "${stable_flag}" == "true" || "${stable_flag}" == "false" ]] || fail "Bandera estable inválida."
+done
+[[ "${V3_STABLE_ENABLED}" == "${SIGNED_V3_STABLE_OPT_IN}" ]] || fail "V3 estable requiere ambas banderas coincidentes."
+export VITE_LARGE_MASTER_SYNC_V3_STABLE="${V3_STABLE_ENABLED}"
+export CLIC_POS_SIGNED_V3_STABLE="${SIGNED_V3_STABLE_OPT_IN}"
+if [[ "${V3_STABLE_ENABLED}" == "true" ]]; then
+  [[ "${V3_CANARY_ENABLED}" == "false" && "${V3_CANDIDATE_ENABLED}" == "false" ]] || fail "V3 estable excluye candidato y canario."
+  [[ "${VITE_POS_FISCAL_IDLE_PREFETCH-}" == "true" ]] || fail "V3 estable requiere VITE_POS_FISCAL_IDLE_PREFETCH=true explícito."
+  for diagnostic in CLIC_POS_DIAGNOSTICS CLIC_POS_WEBVIEW_PROFILE CLIC_POS_TABLE_LATENCY_QA \
+    CLIC_POS_BROAD_DIAGNOSTICS CLIC_POS_SCANNER_FOCUS_DIAGNOSTICS CLIC_POS_DEBUG_SYNC CLIC_POS_QA_DCPTEST \
+    VITE_POS_FISCAL_LOCAL_SIGNING_QA VITE_POS_FISCAL_LOCAL_PRINT_QA VITE_POS_SETTINGS_RETURN_TRACE VITE_TABLE_LATENCY_QA; do
+    [[ "${!diagnostic-false}" == "false" ]] || fail "V3 estable excluye ${diagnostic}."
+    export "${diagnostic}=false"
+  done
+fi
 
 for canary_flag in "${V3_CANARY_ENABLED}" "${SIGNED_V3_CANARY_OPT_IN}"; do
   [[ "${canary_flag}" == "true" || "${canary_flag}" == "false" ]] \
@@ -55,6 +74,10 @@ if [[ "${PLAIN_VERSION_NAME}" == "true" && "${V3_CANDIDATE_ENABLED}" != "true" ]
 fi
 export CLIC_POS_RELEASE_PLAIN_VERSION_NAME="${PLAIN_VERSION_NAME}"
 # Explicit false overrides Vite dotenv files as well as caller environment.
+if [[ "${VITE_LARGE_MASTER_SYNC_V3_STABLE-false}" == "true" ]]; then
+  [[ "${VITE_POS_OPEN_DAY_ENABLED-true}" == "true" ]] || fail "V3 estable requiere recuperación de jornada."
+  export VITE_POS_OPEN_DAY_ENABLED=true
+fi
 export VITE_LARGE_MASTER_SYNC_V3_CANARY="${V3_CANARY_ENABLED}"
 export VITE_LARGE_MASTER_SYNC_V3_CANDIDATE="${V3_CANDIDATE_ENABLED}"
 export CLIC_POS_SIGNED_V3_CANARY="${SIGNED_V3_CANARY_OPT_IN}"
@@ -62,12 +85,14 @@ export CLIC_POS_SIGNED_V3_CANDIDATE="${SIGNED_V3_CANDIDATE_OPT_IN}"
 # Validate the explicit caller value before touching the signing worktree. Vite
 # dotenv fallback is not acceptable provenance for an operational V3 candidate.
 V3_DOWNLOAD_ORIGIN=""
-if [[ "${V3_CANDIDATE_ENABLED}" == "true" ]]; then
+if [[ "${V3_CANDIDATE_ENABLED}" == "true" || "${V3_STABLE_ENABLED}" == "true" ]]; then
   V3_DOWNLOAD_ORIGIN="$(node --input-type=module <<'NODE'
 const value = process.env.VITE_LARGE_MASTER_SYNC_V3_BASE_URL;
 try {
   if (!value?.trim()) throw new Error();
   const url = new URL(value.trim());
+  if (process.env.VITE_LARGE_MASTER_SYNC_V3_STABLE === 'true' &&
+    (!/^https:\/\/[^/?#@\\\s]+\/?$/i.test(value) || url.protocol !== 'https:')) throw new Error();
   const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
   if ((url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback))
     || url.username || url.password || url.search || url.hash || url.pathname !== '/') throw new Error();
@@ -350,6 +375,7 @@ info "VersionName siguiente: ${VERSION_NAME}"
 info "HTTP LAN Master/Cliente: ${LAN_HTTP_ENABLED}"
 info "Canario V3 firmado, sin ventas: ${V3_CANARY_ENABLED}"
 info "Candidato V3 operativo no promovible: ${V3_CANDIDATE_ENABLED}"
+info "V3 estable: ${V3_STABLE_ENABLED}"
 info "Worktree de firma: ${CANONICAL_BUILD_WORKTREE}"
 
 # Build in the canonical checkout; signing material stays in its original location.
@@ -376,44 +402,86 @@ info "Ejecutando npm run build"
 info "Ejecutando npx cap sync android"
 (cd "${BUILD_WORKTREE}" && npx cap sync android)
 
+STABLE_MARKER="${BUILD_WORKTREE}/android/app/src/main/assets/clic-pos-stable.json"
+[[ ! -e "${STABLE_MARKER}" && ! -L "${STABLE_MARKER}" ]] || fail "Ya existe un marcador de release estable."
 info "Verificando assets Capacitor antes de firmar"
 ASSET_REPORT="$(mktemp /private/tmp/clicpos-packaged-assets-XXXXXX)"
-node --input-type=module - "${BUILD_WORKTREE}" "${ASSET_REPORT}" "${SOURCE_COMMIT}" <<'NODE'
+node --input-type=module - "${BUILD_WORKTREE}" "${ASSET_REPORT}" "${SOURCE_COMMIT}" "${NEXT_VERSION_CODE}" "${ARTIFACT_VERSION_NAME}" <<'NODE'
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-const [root, report, sourceCommit] = process.argv.slice(2);
+const [root, report, sourceCommit, code, versionName] = process.argv.slice(2);
 const dist = path.join(root, 'dist');
 const packaged = path.join(root, 'android/app/src/main/assets/public');
-const hashes = {};
+const hashes = Object.create(null);
+const stableV3 = process.env.VITE_LARGE_MASTER_SYNC_V3_STABLE === 'true';
+const signedV3StableOptIn = process.env.CLIC_POS_SIGNED_V3_STABLE === 'true';
+const idlePrefetch = process.env.VITE_POS_FISCAL_IDLE_PREFETCH === 'true';
 const operationalV3Candidate = process.env.VITE_LARGE_MASTER_SYNC_V3_CANDIDATE === 'true';
-const downloadOrigin = operationalV3Candidate ? process.env.VITE_LARGE_MASTER_SYNC_V3_BASE_URL : null;
+const downloadOrigin = stableV3 || operationalV3Candidate ? process.env.VITE_LARGE_MASTER_SYNC_V3_BASE_URL : null;
 const downloadOriginAssets = [];
+const stableModeAssets = [];
+let openDayPackaged = false;
 const walk = (dir, relative = '') => {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const name = path.join(relative, entry.name);
     if (entry.isDirectory()) walk(path.join(dir, entry.name), name);
     else {
+      if (stableV3 && (!entry.isFile() || !fs.lstatSync(path.join(packaged, name)).isFile())) throw new Error('Asset irregular');
       const original = fs.readFileSync(path.join(dist, name));
       const copy = fs.readFileSync(path.join(packaged, name));
       if (!original.equals(copy)) throw new Error(`Asset distinto: ${name}`);
+      if (name.startsWith('assets/') && name.endsWith('.js') && copy.includes('clic-pos:open-day:v1')) {
+        openDayPackaged = true;
+      }
       hashes[name] = crypto.createHash('sha256').update(copy).digest('hex');
-      if (operationalV3Candidate && name.endsWith('.js') && downloadOrigin
+      if (stableV3 && name.startsWith('assets/') && name.endsWith('.js') && copy.includes(JSON.stringify('clic-pos:stable-v3:idle-prefetch:v1'))) {
+        stableModeAssets.push(name);
+      }
+      if ((operationalV3Candidate || (stableV3 && name.startsWith('assets/'))) && name.endsWith('.js') && downloadOrigin
         && copy.toString('utf8').includes(JSON.stringify(downloadOrigin))) downloadOriginAssets.push(name);
     }
   }
 };
 walk(dist);
+if (process.env.VITE_LARGE_MASTER_SYNC_V3_STABLE === 'true' && !openDayPackaged) {
+  throw new Error('Falta recuperación de jornada en el JavaScript del APK estable');
+}
 if (!Object.keys(hashes).length) throw new Error('dist está vacío');
-if (operationalV3Candidate && !downloadOriginAssets.length) {
+if ((stableV3 || operationalV3Candidate) && !downloadOriginAssets.length) {
   throw new Error('El origen V3 validado no está presente en los assets JavaScript empaquetados');
+}
+if (stableV3) {
+  if (!Object.hasOwn(hashes, 'index.html')) throw new Error('Falta index.html en el paquete estable');
+  if (!stableModeAssets.length) throw new Error('El paquete JavaScript no acredita V3 estable con 2C');
+  if (!signedV3StableOptIn || !idlePrefetch || operationalV3Candidate ||
+      process.env.VITE_LARGE_MASTER_SYNC_V3_CANARY === 'true' || !/^[0-9a-f]{40}$/.test(sourceCommit) ||
+      !/^[1-9][0-9]*$/.test(code) || !/^\d+\.\d+\.\d+$/.test(versionName)) throw new Error('Identidad estable inválida');
+  for (const name of fs.readdirSync(packaged, {recursive:true})) {
+    const file = path.join(packaged, name);
+    const stat = fs.lstatSync(file);
+    if (stat.isDirectory()) continue;
+    if (!stat.isFile()) throw new Error('Asset empaquetado irregular');
+    if (Object.hasOwn(hashes, name)) continue;
+    if (!['cordova.js','cordova_plugins.js'].includes(name) || stat.size) throw new Error('Asset adicional inesperado');
+    hashes[name] = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  }
 }
 fs.mkdirSync(path.dirname(report), { recursive: true });
 fs.writeFileSync(report, JSON.stringify({ sourceCommit, assetsVerified: true, hashes,
-  downloadOrigin, downloadOriginAssets, downloadOriginVerified: operationalV3Candidate ? true : null }, null, 2));
+  stableV3, signedV3StableOptIn, idlePrefetch, stableModeAssets,
+  downloadOrigin, downloadOriginAssets, downloadOriginVerified: stableV3 || operationalV3Candidate ? true : null }, null, 2));
+if (stableV3) {
+  const marker = {buildMode:'stable-v3',sourceCommit,versionCode:Number(code),versionName,
+    packageName:'com.clicpos.app',stableV3,signedV3StableOptIn,idlePrefetch,downloadOrigin,hashes};
+  fs.writeFileSync(path.join(packaged,'..','clic-pos-stable.json'), JSON.stringify(marker), {flag:'wx'});
+}
 console.log(`Assets verificados: ${Object.keys(hashes).length}`);
 NODE
 
+if [[ "${V3_STABLE_ENABLED}" == "true" ]]; then
+  trap 'rm -f -- "${STABLE_MARKER}"' EXIT
+fi
 # Gradle owns the canonical output directory. Historical deliverables remain in
 # RELEASE_HISTORY_DIR; only the APK produced by this run stays in app/build.
 info "Ejecutando ./gradlew assembleRelease"
@@ -435,17 +503,20 @@ node --input-type=module - "${METADATA_SRC}" "${SOURCE_COMMIT}" <<'NODE'
 import fs from 'node:fs';
 const [file, sourceCommit] = process.argv.slice(2);
 const metadata = JSON.parse(fs.readFileSync(file, 'utf8'));
+const stableV3 = process.env.VITE_LARGE_MASTER_SYNC_V3_STABLE === 'true';
+const signedV3StableOptIn = process.env.CLIC_POS_SIGNED_V3_STABLE === 'true';
+const idlePrefetch = process.env.VITE_POS_FISCAL_IDLE_PREFETCH === 'true';
 const operationalV3Candidate = process.env.VITE_LARGE_MASTER_SYNC_V3_CANDIDATE === 'true';
 const signedV3Canary = process.env.VITE_LARGE_MASTER_SYNC_V3_CANARY === 'true';
 Object.assign(metadata, {
-  sourceCommit, operationalV3Candidate, signedV3Canary,
+  sourceCommit, operationalV3Candidate, signedV3Canary, stableV3, signedV3StableOptIn, idlePrefetch,
   plainVersionName: process.env.CLIC_POS_RELEASE_PLAIN_VERSION_NAME === 'true',
-  downloadOrigin: operationalV3Candidate ? process.env.VITE_LARGE_MASTER_SYNC_V3_BASE_URL : null,
+  downloadOrigin: stableV3 || operationalV3Candidate ? process.env.VITE_LARGE_MASTER_SYNC_V3_BASE_URL : null,
   signedV3CandidateOptIn: process.env.CLIC_POS_SIGNED_V3_CANDIDATE === 'true',
   signedV3CanaryOptIn: process.env.CLIC_POS_SIGNED_V3_CANARY === 'true',
   nonpromotable: operationalV3Candidate || signedV3Canary,
   canaryNonPromotable: signedV3Canary, salesEnabled: !signedV3Canary,
-  buildMode: operationalV3Candidate ? 'operational-v3-candidate' : signedV3Canary ? 'laboratory-v3-canary' : 'normal-v2',
+  buildMode: stableV3 ? 'stable-v3' : operationalV3Candidate ? 'operational-v3-candidate' : signedV3Canary ? 'laboratory-v3-canary' : 'normal-v2',
 });
 fs.writeFileSync(file, `${JSON.stringify(metadata, null, 2)}\n`);
 NODE
@@ -474,6 +545,7 @@ rm "${RELEASE_GATE_REPORT}"
 
 cat > "${REPORT_DEST}" <<EOF
 versionCode=${NEXT_VERSION_CODE}
+openDayEnabled=${VITE_POS_OPEN_DAY_ENABLED-false}
 versionName=${ARTIFACT_VERSION_NAME}
 functionalBaselineVersion=${SOURCE_VERSION_NAME}
 diagnosticBuild=${CLIC_POS_DIAGNOSTICS:-false}
@@ -481,13 +553,16 @@ webviewProfileQa=${CLIC_POS_WEBVIEW_PROFILE:-false}
 signedV3Canary=${V3_CANARY_ENABLED}
 signedV3CanaryOptIn=${SIGNED_V3_CANARY_OPT_IN}
 canaryNonPromotable=${V3_CANARY_ENABLED}
+stableV3=${V3_STABLE_ENABLED}
+signedV3StableOptIn=${SIGNED_V3_STABLE_OPT_IN}
+idlePrefetch=${VITE_POS_FISCAL_IDLE_PREFETCH-false}
 operationalV3Candidate=${V3_CANDIDATE_ENABLED}
 plainVersionName=${PLAIN_VERSION_NAME}
 downloadOrigin=${V3_DOWNLOAD_ORIGIN}
-downloadOriginVerified=$([[ "${V3_CANDIDATE_ENABLED}" == "true" ]] && echo true || echo not-applicable)
+downloadOriginVerified=$([[ "${V3_CANDIDATE_ENABLED}" == "true" || "${V3_STABLE_ENABLED}" == "true" ]] && echo true || echo not-applicable)
 signedV3CandidateOptIn=${SIGNED_V3_CANDIDATE_OPT_IN}
 nonpromotable=${NONPROMOTABLE}
-buildMode=$([[ "${V3_CANDIDATE_ENABLED}" == "true" ]] && echo operational-v3-candidate || { [[ "${V3_CANARY_ENABLED}" == "true" ]] && echo laboratory-v3-canary || echo normal-v2; })
+buildMode=$([[ "${V3_STABLE_ENABLED}" == "true" ]] && echo stable-v3 || { [[ "${V3_CANDIDATE_ENABLED}" == "true" ]] && echo operational-v3-candidate || { [[ "${V3_CANARY_ENABLED}" == "true" ]] && echo laboratory-v3-canary || echo normal-v2; }; })
 salesEnabled=$([[ "${V3_CANARY_ENABLED}" == "true" ]] && echo false || echo true)
 sourceRef=${SOURCE_REF}
 sourceBranch=${SOURCE_BRANCH}

@@ -1,4 +1,5 @@
 import { needsTerminalReauthorization, reauthorizeTerminal, reconcileStaleFiscalCheckout } from './TerminalReauthorizationService';
+import { readTerminalCredentialsSync } from './TerminalCredentialStore';
 import { recordCheckoutTrace } from '../audit/CheckoutTrace';
 
 export type BootReconciliationResult = { notes: string[]; reauthorized: boolean };
@@ -26,7 +27,13 @@ export const runBootReconciliation = async (): Promise<BootReconciliationResult>
   } catch { /* native return store is optional */ }
   try {
     const state = needsTerminalReauthorization();
-    if (state.required) {
+    const credentials = readTerminalCredentialsSync();
+    if (credentials.deviceTokenSource === 'ERP_REGISTER' && !credentials.authStatus && credentials.deviceToken && credentials.syncToken) {
+      // Missing status alone never authorizes a new register or a device-token rotation.
+      const result = await reauthorizeTerminal({ recoverRegistrationOnly: true });
+      reauthorized = result.ok;
+      if (result.message) notes.push(result.message);
+    } else if (state.required) {
       const result = await reauthorizeTerminal();
       reauthorized = result.ok;
       notes.push(result.deferred

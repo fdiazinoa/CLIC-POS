@@ -1,5 +1,6 @@
 import type { CartItem } from '../../types';
 import { presentationBaseQuantity, presentationFormatSnapshot, presentationUnitPrice, type InventoryPresentation, type InventoryPresentationMaster } from './contract';
+import { convertV3TariffPrice } from '../sync/LargeMasterSyncV3TariffFx';
 
 export type PresentationReconcileResult =
   | { status: 'unchanged' }
@@ -35,9 +36,14 @@ export const reconcilePresentationLine = (
     tariffId,
     masterRevision: master.masterRevision,
   };
-  const current = presentationUnitPrice(format, tariffId, master);
+  const sourceCommercialPrice = presentationUnitPrice(format, tariffId, master);
+  const quote = line.tariffConversion;
+  const current = quote ? convertV3TariffPrice(sourceCommercialPrice, quote) : sourceCommercialPrice;
   const agreed = Number(line.originalPrice ?? line.price);
-  const repriced = Number.isFinite(agreed) && agreed !== current ? { previous: agreed, current } : null;
+  const repriced = Number.isFinite(agreed) && (agreed !== current || quote && (
+    quote.sourceCommercialPrice !== sourceCommercialPrice
+    || quote.sourceUnitPrice !== Number(master.basePrices.find(row => row.tariffId === tariffId)!.price)
+  )) ? { previous: agreed, current } : null;
   if (repriced) return { status: 'unavailable', reason: 'PRICE_CHANGED' };
   return { status: 'reconciled', line: { ...line, inventoryPresentation: next }, repriced: null };
 };

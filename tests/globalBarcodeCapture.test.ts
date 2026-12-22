@@ -9,9 +9,13 @@ function harness(t: TestContext) {
     const listeners = new Map<string, Set<(event: any) => void>>();
     let blocked = false;
     let tableModal = false;
+    let acknowledgeModal = false;
+    let acknowledgements = 0;
+    const ackButton = { click() { acknowledgements++; acknowledgeModal = false; } };
     const win = {
-        document: { querySelector: (selector: string) => selector.includes('data-table-map-persistent-host')
-            ? (tableModal ? {} : null) : (blocked || tableModal ? {} : null) },
+        document: { querySelector: (selector: string) => selector === '[data-pos-scan-ack]'
+            ? (acknowledgeModal ? ackButton : null) : selector.includes('data-table-map-persistent-host')
+            ? (tableModal ? {} : null) : (blocked || tableModal || acknowledgeModal ? {} : null) },
         addEventListener(name: string, fn: any) {
             if (!listeners.has(name)) listeners.set(name, new Set());
             listeners.get(name)!.add(fn);
@@ -46,8 +50,40 @@ function harness(t: TestContext) {
     };
     const quiet = { ...search, dataset: { barcodeScannerTarget: 'true', posScannerReceiver: 'true' }, inputMode: 'none', value: '' };
     return { scans, body, search, quiet, key, input, burst, send, cleanup,
+        openAcknowledgement: () => { acknowledgeModal = true; }, countAcknowledgements: () => acknowledgements,
         block: (value = true) => { blocked = value; }, modal: (value = true) => { tableModal = value; } };
 }
+
+test('unknown barcode pauses scanning and a scanner suffix cannot dismiss the warning', t => {
+    const h = harness(t);
+    h.burst('7201030');
+    h.key('Enter');
+    h.openAcknowledgement();
+    h.burst('120');
+    assert.equal(h.key('Enter').immediateStopped, true);
+    assert.equal(h.key('Enter', h.body, { repeat: true }).prevented, true);
+    assert.equal(h.countAcknowledgements(), 0);
+    assert.deepEqual(h.scans, ['7201030']);
+
+    assert.equal(h.key('NumpadEnter').prevented, true);
+    assert.equal(h.countAcknowledgements(), 1);
+    h.burst('555555');
+    h.key('Enter');
+    assert.deepEqual(h.scans, ['7201030', '555555']);
+});
+
+test('a late suffix from an idle scan cannot acknowledge its own warning', t => {
+    const h = harness(t);
+    h.burst('987654', h.search);
+    t.mock.timers.tick(300);
+    assert.deepEqual(h.scans, ['987654']);
+    h.openAcknowledgement();
+    h.send('focusin');
+    h.key('Enter');
+    assert.equal(h.countAcknowledgements(), 0);
+    h.key('Enter');
+    assert.equal(h.countAcknowledgements(), 1);
+});
 
 for (const suffix of ['Enter', 'NumpadEnter', 'Tab', 'idle']) {
     for (const focused of [false, true]) {
@@ -298,9 +334,11 @@ test('IME-only character continuation on marked quiet receiver emits once with s
 test('POS marks manual inputs and quiet receiver, blocks modal capture and preserves return quantity', () => {
     const pos = readFileSync(new URL('../components/POSInterface.tsx', import.meta.url), 'utf8');
     assert.equal(pos.match(/data-barcode-scanner-target="true"/g)?.length, 3);
-    assert.match(pos, /handleRetailSearchSubmit[^\n]*=>\s*{\s*if \(presentationPicker\.getSnapshot\(\)\) return;/);
+    assert.match(pos, /handleRetailSearchSubmit[^\n]*=>\s*{\s*if \(missingScanLock\.current \|\| presentationPicker\.getSnapshot\(\)\) return;/);
     assert.match(pos, /handleCentralBarcodeScan[\s\S]{0,350}presentationPicker\.getSnapshot\(\)/);
     assert.match(pos, /data-pos-scanner-enabled=\{!isAnyModalOpen/);
+    assert.match(pos, /role="alertdialog" aria-modal="true" aria-label="Código no encontrado"/);
+    assert.match(pos, /data-pos-scan-ack onClick=\{acknowledgeMissingScan\}/);
     assert.match(pos, /attachSalesScannerFocus\(window, \(\) => presentationPicker\.getSnapshot\(\) \? null : salesScannerReceiverRef\.current\)/);
     const process = pos.slice(pos.indexOf('const performBarcode ='), pos.indexOf('const processBarcode ='));
     const wrapper = pos.slice(pos.indexOf('const processBarcode ='), pos.indexOf('const isAnyModalOpen'));

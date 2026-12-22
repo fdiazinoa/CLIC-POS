@@ -3,7 +3,7 @@ import { BaselineReferenceRowTooLargeError, REFERENCE_AUDIT_PAGE_BYTES } from '.
 import { runBaselineReferenceExport } from '../services/diagnostics/SaveBaselineReferenceInventory';
 import PendingOperationsRecoveryPanel from './PendingOperationsRecoveryPanel';
 import React, { useState, useEffect } from 'react';
-import { RefreshCw, CheckCircle2, AlertCircle, Clock, UploadCloud, DownloadCloud, Database, Server, ArrowRight, ShieldCheck, X, Wifi, WifiOff, Globe, Monitor, Laptop, Search, Filter, RotateCcw, Code, Copy, Check } from 'lucide-react';
+import { RefreshCw, CheckCircle2, AlertCircle, Clock, UploadCloud, DownloadCloud, Database, Server, ArrowRight, ShieldCheck, X, Wifi, WifiOff, Globe, Monitor, Laptop, Search, RotateCcw, Code, Copy, Check } from 'lucide-react';
 import { syncManager } from '../services/sync/SyncManager';
 import { permissionService } from '../services/sync/PermissionService';
 import { backgroundSyncManager } from '../services/sync/BackgroundSyncManager';
@@ -18,6 +18,15 @@ import { syncTriggerCoordinator } from '../services/sync/SyncTriggerCoordinator'
 import { CATALOG_CONFLICT_PERMISSIONS, catalogEditQueue, hasCatalogConflictPermission, resolveCatalogConflict, shouldShowCatalogEditInSyncMonitor } from '../services/sync/catalogEdits';
 import { waitForBackgroundSyncWindow, yieldBackgroundSyncChunk } from '../utils/backgroundSyncScheduler';
 import { formatManualSyncFailure, type ManualSyncStage } from '../utils/manualSyncDiagnostic';
+
+const collectionLabels: Record<string, string> = {
+    transactions: 'Transacciones', reservations: 'Reservas', inventoryLedger: 'Movimientos de inventario',
+    zReports: 'Cierres Z', cashMovements: 'Movimientos de caja', customerMutations: 'Cambios de clientes',
+    posUserMutations: 'Cambios de usuarios', catalogEdits: 'Cambios del catálogo',
+    wallet_transactions: 'Monedero', loyalty_events: 'Fidelidad',
+    products: 'Artículos', customers: 'Clientes', suppliers: 'Proveedores', users: 'Usuarios',
+    warehouses: 'Almacenes', paymentMethods: 'Formas de pago', internalSequences: 'Secuencias', productStocks: 'Existencias',
+};
 
 const catalogFieldLabels: Record<string, string> = {
     tax_ids: 'Impuestos',
@@ -993,19 +1002,6 @@ const SyncSettings: React.FC<SyncSettingsProps> = ({ config, currentUser, roles,
         }
     };
 
-    const getCollectionLabel = (collection: string) => {
-        const labels: { [key: string]: string } = {
-            products: 'Catálogo de Productos',
-            customers: 'Base de Clientes',
-            suppliers: 'Proveedores',
-            internalSequences: 'Secuencias de Documentos',
-            zReports: 'Reportes Z (Cierres)',
-            transactions: 'Transacciones',
-            inventoryLedger: 'Movimientos de Inventario'
-        };
-        return labels[collection] || collection;
-    };
-
     // Sync Progress State
     const [showProgressModal, setShowProgressModal] = useState(false);
     const [syncModules, setSyncModules] = useState<any[]>([]);
@@ -1048,147 +1044,98 @@ const SyncSettings: React.FC<SyncSettingsProps> = ({ config, currentUser, roles,
         }
     };
 
+
+    const connected = connectionStatus?.isOnline && (isMaster || connectionStatus.isAuthenticated);
+    const connectionLabel = !connectionStatus ? 'Comprobando conexión…'
+        : connected ? (isMaster ? 'Servidor activo' : 'Conectada a la maestra')
+        : 'Sin conexión';
+
     return (
-        <div className="flex flex-col h-full min-h-0 min-w-0 bg-gray-50 animate-in fade-in slide-in-from-right-10 duration-300 relative">
+        <div className="flex flex-col h-full min-h-0 min-w-0 bg-white text-slate-900 relative">
             <SyncProgressModal
                 isOpen={showProgressModal}
                 onClose={() => window.location.reload()}
                 modules={syncModules}
             />
 
-            {/* Header */}
-            <div className="bg-white px-4 py-4 sm:px-8 sm:py-6 border-b border-gray-200 flex justify-between items-center shrink-0">
-                <div className="flex-1">
-                    <div className="flex flex-wrap items-center gap-3">
-                        <h1 className="text-lg sm:text-2xl font-black text-gray-800 flex items-center gap-2">
-                            <RefreshCw className={`text-blue-600 ${isSyncing ? 'animate-spin' : ''}`} /> Centro de Sincronización
-                        </h1>
-                        {/* Connection Status Badge */}
-                        {connectionStatus && (
-                            <div className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold ${(isMaster && connectionStatus.isOnline) || (connectionStatus.isOnline && connectionStatus.isAuthenticated)
-                                ? 'bg-emerald-100 text-emerald-700'
-                                : 'bg-red-100 text-red-700'
-                                }`}>
-                                {(isMaster && connectionStatus.isOnline) || (connectionStatus.isOnline && connectionStatus.isAuthenticated) ? (
-                                    <><Wifi size={14} /> {isMaster ? 'Servidor Activo' : 'Conectado'}</>
-                                ) : (
-                                    <><WifiOff size={14} /> Desconectado</>
-                                )}
-                            </div>
-                        )}
-                    </div>
-                    <p className="text-sm text-gray-500">Estado de la red local y replicación de datos.</p>
-                </div>
-                <button onClick={onClose} className="p-2 hover:bg-gray-100 rounded-full text-gray-400 transition-colors"><X size={24} /></button>
-            </div>
 
-            <div className="flex-1 min-h-0 min-w-0 overflow-y-auto p-3 sm:p-8">
-                <div className="max-w-5xl mx-auto space-y-8">
-                    <PendingOperationsRecoveryPanel />
-
-                    {/* Status Card */}
-                    <div className="bg-white rounded-3xl p-3 sm:p-8 shadow-sm border border-gray-100">
-                        <div className="flex flex-col items-stretch gap-4 mb-8">
-                            <div className="flex items-center gap-4">
-                                <div className={`p-4 rounded-2xl ${isMaster ? 'bg-purple-100 text-purple-600' : 'bg-blue-100 text-blue-600'}`}>
-                                    {isMaster ? <Server size={32} /> : <Database size={32} />}
-                                </div>
-                                <div>
-                                    <h2 className="text-xl font-black text-gray-800">
-                                        {isMaster ? 'Terminal Master (Servidor)' : 'Terminal Esclava (Cliente)'}
-                                    </h2>
-                                    <p className="text-sm text-gray-500">
-                                        {isMaster
-                                            ? 'Esta terminal es la fuente de verdad. Los cambios se envían a las demás cajas.'
-                                            : 'Esta terminal recibe actualizaciones del Master. Los cambios locales pueden sobrescribirse.'}
-                                    </p>
-                                </div>
-                            </div>
-
-                            <button
-                                onClick={handleSync}
-                                disabled={isSyncing}
-                                className={`shrink-0 justify-center px-8 py-4 rounded-2xl font-black text-white shadow-lg flex items-center gap-3 transition-all active:scale-95 ${isMaster
-                                    ? 'bg-purple-600 hover:bg-purple-700 shadow-purple-200'
-                                    : 'bg-blue-600 hover:bg-blue-700 shadow-blue-200'
-                                    }`}
-                            >
-                                {isSyncing ? (
-                                    <>
-                                        <RefreshCw className="animate-spin" /> Procesando...
-                                    </>
-                                ) : (
-                                    <>
-                                        {isMaster ? <UploadCloud /> : <DownloadCloud />}
-                                        {isMaster ? 'Sincronizar Todo' : 'Sincronizar Ahora'}
-                                    </>
-                                )}
-                            </button>
-
-                            {syncFeedback ? (
-                                <p
-                                    role="status"
-                                    className={`whitespace-pre-wrap break-words text-xs font-bold ${syncFeedback.type === 'error' ? 'text-red-600' : 'text-emerald-600'}`}
-                                >
-                                    {syncFeedback.message}
-                                </p>
-                            ) : null}
-
-                            <button
-                                onClick={handleForcePull}
-                                disabled={isSyncing}
-                                className={`mt-3 w-full py-2 text-xs font-bold rounded-lg flex items-center justify-center gap-2 border transition-colors ${isMaster
-                                    ? 'text-purple-600 bg-purple-50 hover:bg-purple-100 border-purple-200'
-                                    : 'text-red-600 bg-red-50 hover:bg-red-100 border-red-200'}`}
-                            >
-                                <DownloadCloud size={14} />
-                                {isMaster ? 'Restaurar Respaldo del Servidor' : 'Forzar Descarga Completa (Reset)'}
-                            </button>
+            <header className="shrink-0 border-b border-slate-200 bg-white">
+                <div className="mx-auto flex max-w-7xl items-center px-3 py-3 sm:px-6 sm:py-4">
+                    <span className="mr-3 hidden h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-violet-100 text-violet-700 sm:flex">
+                        <RefreshCw size={23} className={isSyncing ? 'animate-spin' : ''} />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                        <h1 className="text-base font-black leading-tight tracking-tight sm:text-xl">Centro de sincronización</h1>
+                        <div className="mt-1 flex flex-wrap items-center text-xs font-semibold text-slate-600">
+                            <span className="mr-2 inline-flex items-center">
+                                {isMaster ? <Server size={14} className="mr-1" /> : <Monitor size={14} className="mr-1" />}
+                                {isMaster ? 'Caja maestra' : 'Caja cliente'}
+                            </span>
+                            <span role="status" className={`inline-flex items-center rounded-full px-2 py-1 text-xs font-bold ${!connectionStatus ? 'text-slate-500' : connected ? 'bg-emerald-50 text-emerald-800' : 'bg-red-50 text-red-700'}`}>
+                                {connectionStatus && (connected ? <Wifi className="mr-1" size={14} /> : <WifiOff className="mr-1" size={14} />)}
+                                {connectionLabel}
+                            </span>
+                            {lastSyncTime && <span className="ml-2 hidden lg:inline">Última sincronización manual · {lastSyncTime.toLocaleTimeString()}</span>}
                         </div>
+                    </div>
+                    <button type="button" onClick={handleSync} disabled={isSyncing}
+                        className="ml-2 inline-flex h-11 shrink-0 appearance-none items-center justify-center rounded-xl bg-violet-700 px-3 text-sm font-bold text-white shadow-sm hover:bg-violet-800 disabled:opacity-60 sm:px-5">
+                        <RefreshCw size={17} className={`mr-2 hidden sm:block ${isSyncing ? 'animate-spin' : ''}`} />
+                        {isSyncing ? 'Procesando…' : 'Sincronizar'}
+                    </button>
+                    <button type="button" onClick={onClose} aria-label="Cerrar centro de sincronización"
+                        className="ml-2 flex h-11 w-11 shrink-0 appearance-none items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-violet-50"><X size={20} /></button>
+                </div>
+            </header>
 
-                        {/* Tab Navigation */}
-                        <div className="flex flex-wrap gap-2 p-1 bg-gray-100 rounded-2xl mb-8">
+            <div className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+                <div className="mx-auto max-w-7xl px-3 pb-6 sm:px-6">
+                    <PendingOperationsRecoveryPanel />
+                    {syncFeedback && (
+                        <p role="status" className={`mt-3 whitespace-pre-wrap break-words rounded-xl px-4 py-3 text-sm font-semibold ${syncFeedback.type === 'error' ? 'bg-red-50 text-red-800' : 'bg-emerald-50 text-emerald-800'}`}>
+                            {syncFeedback.message}
+                        </p>
+                    )}
+                    <div>
+                        <nav aria-label="Secciones de sincronización" className="mb-4 grid grid-cols-3 border-b border-slate-200 sm:flex">
                             {[
-                                { id: 'MONITOR', label: 'Monitor de Datos', icon: Database },
+                                { id: 'MONITOR', label: 'Monitor', icon: Database },
                                 { id: 'TERMINALS', label: 'Terminales', icon: Monitor, hidden: !isMaster },
-                                { id: 'CONFIG', label: 'Configuración', icon: Globe, hidden: isMaster },
-                                { id: 'HELP', label: 'Ayuda y Soporte', icon: ShieldCheck },
+                                { id: 'CONFIG', label: 'Conexión', icon: Globe, hidden: isMaster },
+                                { id: 'HELP', label: 'Ayuda', icon: ShieldCheck },
                             ].filter(t => !t.hidden).map(tab => (
-                                <button
-                                    key={tab.id}
+                                <button key={tab.id} type="button" aria-pressed={activeTab === tab.id}
                                     onClick={() => setActiveTab(tab.id as any)}
-                                    className={`flex-1 flex items-center justify-center gap-2 py-3 rounded-xl font-bold text-sm transition-all ${activeTab === tab.id
-                                        ? 'bg-white text-blue-600 shadow-sm'
-                                        : 'text-gray-500 hover:text-gray-700 hover:bg-white/50'
-                                        }`}
-                                >
-                                    <tab.icon size={18} />
+                                    className={`flex h-12 appearance-none items-center justify-center border-b-2 bg-white text-xs font-bold sm:px-6 sm:text-sm ${activeTab === tab.id
+                                        ? 'border-violet-700 text-violet-700'
+                                        : 'border-transparent text-slate-600 hover:text-violet-700'}`}>
+                                    <tab.icon size={17} className="mr-2 hidden sm:block" />
                                     {tab.label}
                                 </button>
                             ))}
-                        </div>
+                        </nav>
 
                         {activeTab === 'CONFIG' && !isMaster && (
                             <div className="mt-6 p-6 bg-blue-50 border border-blue-200 rounded-2xl">
-                                <h3 className="font-black text-blue-900 mb-3 flex items-center gap-2">
+                                <h3 className="font-black text-blue-900 mb-3 flex items-center justify-center space-x-2">
                                     <Globe size={18} /> Configuración de Conexión
                                 </h3>
                                 <p className="text-sm text-blue-700 mb-4">
-                                    Ingresa la URL del Master terminal. Asegúrate de usar el puerto <strong>3001</strong> (backend).<br />
-                                    Ejemplo: <code className="bg-blue-100 px-2 py-0.5 rounded">https://192.168.1.100:3001</code>
+                                    Ingresa la dirección de la caja maestra con el puerto <strong>3001</strong>.<br />
+                                    Ejemplo: <code className="break-all bg-blue-100 px-2 py-0.5 rounded">https://192.168.1.100:3001</code>
                                 </p>
-                                <div className="flex gap-3">
+                                <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_auto_auto]">
                                     <input
                                         type="text"
                                         value={masterUrl}
                                         onChange={(e) => setMasterUrl(e.target.value)}
                                         placeholder="https://192.168.1.100:3001"
-                                        className="flex-1 px-4 py-3 rounded-xl border-2 border-blue-200 focus:border-blue-500 focus:outline-none font-mono text-sm"
+                                        className="w-full min-w-0 bg-white px-4 py-3 rounded-xl border-2 border-blue-200 focus:border-blue-500 focus:outline-none font-mono text-sm"
                                     />
                                     <button
                                         onClick={handleTestConnection}
                                         disabled={isTestingConnection || !masterUrl}
-                                        className="px-6 py-3 bg-blue-600 hover:bg-blue-700 disabled:bg-gray-300 text-white rounded-xl font-bold transition-colors flex items-center gap-2"
+                                        className="px-4 py-3 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-xl font-bold transition-colors flex items-center justify-center space-x-2"
                                     >
                                         {isTestingConnection ? (
                                             <><RefreshCw className="animate-spin" size={16} /> Probando...</>
@@ -1209,14 +1156,14 @@ const SyncSettings: React.FC<SyncSettingsProps> = ({ config, currentUser, roles,
                                             }
                                         }}
                                         disabled={!masterUrl}
-                                        className="px-6 py-3 bg-emerald-600 hover:bg-emerald-700 disabled:bg-gray-300 text-white rounded-xl font-bold transition-colors flex items-center gap-2"
+                                        className="px-4 py-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-xl font-bold transition-colors flex items-center justify-center space-x-2"
                                     >
                                         <CheckCircle2 size={16} /> Guardar
                                     </button>
 
                                 </div>
                                 {connectionStatus?.masterUrl && (
-                                    <p className="text-xs text-blue-600 mt-2">
+                                    <p className="break-all text-xs text-blue-600 mt-2">
                                         ✓ Configurado: {connectionStatus.masterUrl}
                                     </p>
                                 )}
@@ -1231,143 +1178,160 @@ const SyncSettings: React.FC<SyncSettingsProps> = ({ config, currentUser, roles,
                         )}
 
                         {activeTab === 'MONITOR' && (
-                            <div className="space-y-6 animate-in slide-in-from-bottom-4 duration-300">
-                                <div className="rounded-2xl border border-slate-200 bg-slate-50 p-5 shadow-sm">
-                                    <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-                                        <div>
-                                            <h3 className="text-sm font-black uppercase tracking-widest text-slate-700">
-                                                Estado de sincronización
-                                            </h3>
-                                            <p className="mt-1 text-sm font-semibold text-slate-500">
-                                                El canal decide si el POS envia a cloud staging, ERP activo o Master local.
-                                            </p>
-                                        </div>
-                                        <button
-                                            onClick={handleSendCloudSnapshot}
-                                            disabled={isSendingSnapshot || syncTarget.kind !== 'POS_CLOUD_STAGING'}
-                                            className="inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-3 text-xs font-black uppercase tracking-widest text-white shadow-sm transition-all hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
-                                        >
-                                            <UploadCloud size={16} className={isSendingSnapshot ? 'animate-pulse' : ''} />
-                                            Enviar snapshot maestros
-                                        </button>
-                                    </div>
 
-                                    <div className="mt-5 grid grid-cols-2 gap-3 md:grid-cols-4">
-                                        {[
-                                            ['Producto contratado', syncProfile.contractedProduct],
-                                            ['Runtime POS', syncProfile.posRuntime],
-                                            ['Canal cloud', syncTarget.kind],
-                                            ['Fuente maestros', syncTarget.dataMaster],
-                                            ['Cliente ve ERP', syncTarget.customerErpAccess ? 'SI' : 'NO'],
-                                            ['Cloud staging', syncProfile.cloudStagingReady || syncTarget.kind === 'POS_CLOUD_STAGING' ? 'LISTO' : 'NO'],
-                                            ['ERP ventas', syncProfile.erpReadyForSales ? 'LISTO' : 'NO'],
-                                            ['Ultimo snapshot', localStorage.getItem('clic_pos_cloud_staging_last_snapshot_at') || 'N/D'],
-                                        ].map(([label, value]) => (
-                                            <div key={label} className="rounded-xl border border-slate-200 bg-white p-3">
-                                                <div className="text-[10px] font-black uppercase tracking-widest text-slate-400">{label}</div>
-                                                <div className="mt-1 break-words text-sm font-black text-slate-800">{value}</div>
+                            <div className="space-y-4">
+                                <details className="rounded-xl border border-slate-200 bg-white">
+                                    <summary className="cursor-pointer px-4 py-3 text-sm font-bold text-slate-700 hover:text-violet-700">
+                                        Diagnóstico y recuperación
+                                        <span className="ml-2 hidden font-normal text-slate-500 md:inline">Canal, datos locales y configuración</span>
+                                        {configPushRetryResult?.type === 'error' && <span className="ml-2 text-red-700">Revisar configuración</span>}
+                                    </summary>
+                                    <div className="space-y-4 border-t border-slate-200 p-3 sm:p-4">
+                                        <div className="rounded-2xl border border-slate-200 bg-slate-50 p-5 shadow-sm">
+                                            <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+                                                <div>
+                                                    <h3 className="text-sm font-black uppercase tracking-widest text-slate-700">
+                                                        Ruta de sincronización
+                                                    </h3>
+                                                    <p className="mt-1 text-sm font-semibold text-slate-500">
+                                                        Destino configurado para los envíos de esta caja. Los recuentos corresponden a los datos locales.
+                                                    </p>
+                                                </div>
+                                                <button
+                                                    onClick={handleSendCloudSnapshot}
+                                                    disabled={isSendingSnapshot || syncTarget.kind !== 'POS_CLOUD_STAGING'}
+                                                    className="inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-3 text-xs font-black uppercase tracking-widest text-white shadow-sm transition-all hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+                                                >
+                                                    <UploadCloud size={16} className={isSendingSnapshot ? 'animate-pulse' : ''} />
+                                                    Enviar snapshot maestros
+                                                </button>
                                             </div>
-                                        ))}
-                                    </div>
 
-                                    <div className="mt-4 grid grid-cols-4 gap-2 md:grid-cols-8">
-                                        {Object.entries(diagnosticCounts).map(([collection, count]) => (
-                                            <div key={collection} className="rounded-lg bg-white px-3 py-2 text-center ring-1 ring-slate-100">
-                                                <div className="text-[9px] font-black uppercase tracking-widest text-slate-400">{collection}</div>
-                                                <div className="text-lg font-black text-slate-900">{count}</div>
+                                            <div className="mt-5 grid grid-cols-2 gap-3 md:grid-cols-4">
+                                                {[
+                                                    ['Producto contratado', syncProfile.contractedProduct],
+                                                    ['Rol de caja', syncProfile.posRuntime],
+                                                    ['Canal cloud', syncTarget.kind],
+                                                    ['Fuente maestros', syncTarget.dataMaster],
+                                                    ['Cliente ve ERP', syncTarget.customerErpAccess ? 'SI' : 'NO'],
+                                                    ['Cloud staging', syncProfile.cloudStagingReady || syncTarget.kind === 'POS_CLOUD_STAGING' ? 'LISTO' : 'NO'],
+                                                    ['ERP ventas', syncProfile.erpReadyForSales ? 'LISTO' : 'NO'],
+                                                    ['Última copia', localStorage.getItem('clic_pos_cloud_staging_last_snapshot_at') || 'N/D'],
+                                                ].map(([label, value]) => (
+                                                    <div key={label} className="rounded-xl border border-slate-200 bg-white p-3">
+                                                        <div className="text-[10px] font-black uppercase tracking-widest text-slate-400">{label}</div>
+                                                        <div className="mt-1 break-words text-sm font-black text-slate-800">{value}</div>
+                                                    </div>
+                                                ))}
                                             </div>
-                                        ))}
-                                    </div>
-                                </div>
 
-                                <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-                                    <h3 className="font-bold">Inventario de referencias locales V3</h3>
-                                    <p className="mt-2 text-sm">Recorre las referencias V3 y relaciones declaradas de todas las tablas de SQLite, sin modificar datos, vinculación ni protección. El archivo JSONL se escribe por partes. No realices cobros durante la lectura. Puedes cancelar y la protección permanece activa. El ticket en memoria queda fuera; no ejecuta migraciones ni envía información al servidor.</p>
-                                    <button type="button" disabled={isExportingReferences || isSyncing} onClick={() => void handleExportReferences()} className="mt-3 rounded-xl bg-blue-600 px-4 py-3 font-bold text-white disabled:opacity-50">
-                                        {isExportingReferences ? 'Generando inventario local…' : 'Exportar inventario local V3 (solo lectura)'}
-                                    </button>
-                                    {isExportingReferences && <button type="button" onClick={() => referenceExportController.current?.abort()} className="ml-3 rounded border px-4 py-3">Cancelar exportación</button>}
-                                    {referenceExportMessage && <p role="status" className="mt-3 break-words text-sm">{referenceExportMessage}</p>}
-                                    {referenceExportJson && <>
-                                        <div className="mt-3 flex gap-3">
-                                            <button type="button" onClick={() => void handleCopyReferenceJson()} className="rounded border px-4 py-2">Copiar vista parcial</button>
-
-                                        </div>
-                                        <p className="mt-2 text-sm">Vista parcial limitada. Para el inventario completo, transfiere el archivo JSONL indicado al finalizar.</p>
-                                        <textarea aria-label="Vista parcial de referencias locales V3" readOnly value={referenceExportJson} onFocus={event => event.currentTarget.select()} className="mt-3 h-64 w-full rounded border p-3 font-mono text-xs" />
-                                    </>}
-                                </div>
-
-                                <div className="rounded-2xl border border-blue-200 bg-white p-5 shadow-sm">
-                                    <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
-                                        <div>
-                                            <h3 className="text-sm font-black uppercase tracking-widest text-slate-700">
-                                                Configuración recibida del ERP
-                                            </h3>
-                                            <p className="mt-1 text-sm font-semibold text-slate-500">
-                                                Estado local confirmado después del último CONFIG_PUSH_V2.
-                                            </p>
-                                        </div>
-                                        <button
-                                            onClick={handleRetryConfigPush}
-                                            disabled={isRetryingConfigPush}
-                                            className="inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-3 text-xs font-black uppercase tracking-widest text-white shadow-sm transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
-                                        >
-                                            <RotateCcw size={15} className={isRetryingConfigPush ? 'animate-spin' : ''} />
-                                            Reintentar sincronización de configuración
-                                        </button>
-                                    </div>
-                                    <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                                        {[
-                                            ['Moneda base', configPushDiagnostics?.baseCurrency || 'N/D'],
-                                            ['Monedas habilitadas', configPushDiagnostics?.enabledCurrencies.join(', ') || 'N/D'],
-                                            ['Versión terminal_config', configPushDiagnostics?.configVersion || 'N/D'],
-                                            ['Última aplicación', configPushDiagnostics?.appliedAt
-                                                ? new Date(configPushDiagnostics.appliedAt).toLocaleString()
-                                                : 'N/D'],
-                                        ].map(([label, value]) => (
-                                            <div key={label} className="rounded-xl border border-slate-200 bg-slate-50 p-3">
-                                                <div className="text-[10px] font-black uppercase tracking-widest text-slate-400">{label}</div>
-                                                <div className="mt-1 break-words text-sm font-black text-slate-800">{value}</div>
+                                            <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-8">
+                                                {Object.entries(diagnosticCounts).map(([collection, count]) => (
+                                                    <div key={collection} className="rounded-lg bg-white px-3 py-2 text-center ring-1 ring-slate-100">
+                                                        <div className="break-words text-xs font-semibold text-slate-600">{collectionLabels[collection] || collection}</div>
+                                                        <div className="text-lg font-black text-slate-900">{count}</div>
+                                                    </div>
+                                                ))}
                                             </div>
-                                        ))}
-                                    </div>
-                                    <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
-                                        <div className="text-[10px] font-black uppercase tracking-widest text-slate-400">
-                                            Último hash CONFIG_PUSH_V2
                                         </div>
-                                        <div className="mt-1 break-all font-mono text-xs font-bold text-slate-700">
-                                            {configPushDiagnostics?.versionHash || 'N/D'}
-                                        </div>
-                                    </div>
-                                    {configPushRetryResult && (
-                                        <div className={`mt-3 rounded-xl border px-4 py-3 text-sm font-bold ${
-                                            configPushRetryResult.type === 'success'
-                                                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                                                : 'border-red-200 bg-red-50 text-red-800'
-                                        }`}>
-                                            {configPushRetryResult.message}
-                                        </div>
-                                    )}
-                                </div>
 
+                                        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+                                            <h3 className="font-bold">Inventario de referencias locales V3</h3>
+                                            <p className="mt-2 text-sm">Recorre las referencias V3 y relaciones declaradas de todas las tablas de SQLite, sin modificar datos, vinculación ni protección. El archivo JSONL se escribe por partes. No realices cobros durante la lectura. Puedes cancelar y la protección permanece activa. El ticket en memoria queda fuera; no ejecuta migraciones ni envía información al servidor.</p>
+                                            <button type="button" disabled={isExportingReferences || isSyncing} onClick={() => void handleExportReferences()} className="mt-3 rounded-xl bg-blue-600 px-4 py-3 font-bold text-white disabled:opacity-50">
+                                                {isExportingReferences ? 'Generando inventario local…' : 'Exportar inventario local V3 (solo lectura)'}
+                                            </button>
+                                            {isExportingReferences && <button type="button" onClick={() => referenceExportController.current?.abort()} className="ml-3 appearance-none bg-white rounded border px-4 py-3">Cancelar exportación</button>}
+                                            {referenceExportMessage && <p role="status" className="mt-3 break-words text-sm">{referenceExportMessage}</p>}
+                                            {referenceExportJson && <>
+                                                <div className="mt-3 flex gap-3">
+                                                    <button type="button" onClick={() => void handleCopyReferenceJson()} className="appearance-none bg-white rounded border px-4 py-2">Copiar vista parcial</button>
+
+                                                </div>
+                                                <p className="mt-2 text-sm">Vista parcial limitada. Para el inventario completo, transfiere el archivo JSONL indicado al finalizar.</p>
+                                                <textarea aria-label="Vista parcial de referencias locales V3" readOnly value={referenceExportJson} onFocus={event => event.currentTarget.select()} className="mt-3 h-64 w-full rounded border p-3 font-mono text-xs" />
+                                            </>}
+                                        </div>
+
+                                        <div className="rounded-2xl border border-blue-200 bg-white p-5 shadow-sm">
+                                            <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
+                                                <div>
+                                                    <h3 className="text-sm font-black uppercase tracking-widest text-slate-700">
+                                                        Configuración recibida del ERP
+                                                    </h3>
+                                                    <p className="mt-1 text-sm font-semibold text-slate-500">
+                                                        Estado local confirmado después del último CONFIG_PUSH_V2.
+                                                    </p>
+                                                </div>
+                                                <button
+                                                    onClick={handleRetryConfigPush}
+                                                    disabled={isRetryingConfigPush}
+                                                    className="inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-3 text-xs font-black uppercase tracking-widest text-white shadow-sm transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                                                >
+                                                    <RotateCcw size={15} className={isRetryingConfigPush ? 'animate-spin' : ''} />
+                                                    Reintentar sincronización de configuración
+                                                </button>
+                                            </div>
+                                            <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                                                {[
+                                                    ['Moneda base', configPushDiagnostics?.baseCurrency || 'N/D'],
+                                                    ['Monedas habilitadas', configPushDiagnostics?.enabledCurrencies.join(', ') || 'N/D'],
+                                                    ['Versión terminal_config', configPushDiagnostics?.configVersion || 'N/D'],
+                                                    ['Última aplicación', configPushDiagnostics?.appliedAt
+                                                        ? new Date(configPushDiagnostics.appliedAt).toLocaleString()
+                                                        : 'N/D'],
+                                                ].map(([label, value]) => (
+                                                    <div key={label} className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                                                        <div className="text-[10px] font-black uppercase tracking-widest text-slate-400">{label}</div>
+                                                        <div className="mt-1 break-words text-sm font-black text-slate-800">{value}</div>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                            <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                                                <div className="text-[10px] font-black uppercase tracking-widest text-slate-400">
+                                                    Último hash CONFIG_PUSH_V2
+                                                </div>
+                                                <div className="mt-1 break-all font-mono text-xs font-bold text-slate-700">
+                                                    {configPushDiagnostics?.versionHash || 'N/D'}
+                                                </div>
+                                            </div>
+                                            {configPushRetryResult && (
+                                                <div className={`mt-3 rounded-xl border px-4 py-3 text-sm font-bold ${
+                                                    configPushRetryResult.type === 'success'
+                                                        ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                                                        : 'border-red-200 bg-red-50 text-red-800'
+                                                }`}>
+                                                    {configPushRetryResult.message}
+                                                </div>
+                                            )}
+                                        </div>
+
+                                        <div className="rounded-xl border border-amber-200 p-4">
+                                            <h3 className="font-bold text-slate-900">Recuperación de datos</h3>
+                                            <p className="mt-1 text-sm text-slate-600">Reinicia la sincronización y vuelve a descargar todos los datos del servidor. Los cambios locales pueden sobrescribirse.</p>
+                                            <button type="button" onClick={handleForcePull} disabled={isSyncing}
+                                                className="mt-3 inline-flex min-h-[44px] appearance-none items-center rounded-xl border border-amber-300 bg-white px-4 py-2 text-sm font-bold text-amber-900 disabled:opacity-50">
+                                                <DownloadCloud size={16} className="mr-2" />
+                                                {isMaster ? 'Restaurar respaldo del servidor' : 'Forzar descarga completa'}
+                                            </button>
+                                        </div>
+                                    </div>
+                                </details>
                                 {isMaster && erpForwardStatus && (
-                                    <div className={`rounded-2xl border p-4 shadow-sm ${erpForwardStatus.pending > 0 || localBlockedCount > 0 ? 'bg-amber-50 border-amber-200' : 'bg-emerald-50 border-emerald-200'}`}>
-                                        <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+                                    <div className={`rounded-2xl border p-4 shadow-sm ${erpForwardStatus.pending !== 0 || localBlockedCount > 0 || erpForwardStatus.lastError ? 'bg-amber-50 border-amber-200' : 'bg-emerald-50 border-emerald-200'}`}>
+                                        <div className="grid gap-3 md:grid-cols-[minmax(0,1fr)_auto] md:items-center">
                                             <div>
-                                                <h3 className={`text-sm font-black uppercase tracking-widest ${erpForwardStatus.pending > 0 || localBlockedCount > 0 ? 'text-amber-800' : 'text-emerald-800'}`}>
-                                                    Cola de envío ERP
+                                                <h3 className={`text-sm font-black uppercase tracking-widest ${erpForwardStatus.pending !== 0 || localBlockedCount > 0 || erpForwardStatus.lastError ? 'text-amber-800' : 'text-emerald-800'}`}>
+                                                    Envíos al ERP
                                                 </h3>
-                                                <p className={`mt-1 text-sm font-bold ${erpForwardStatus.pending > 0 || localBlockedCount > 0 ? 'text-amber-700' : 'text-emerald-700'}`}>
-                                                    {localBlockedCount > 0
-                                                        ? `${localBlockedCount} documento(s) bloqueado(s); requieren revisión o reintento manual`
-                                                        : erpForwardStatus.pending > 0
-                                                        ? `${erpForwardStatus.pending} documento(s) esperando envío al ERP`
-                                                        : 'Sin documentos pendientes hacia ERP'}
+                                                <p className={`mt-1 text-sm font-bold ${erpForwardStatus.pending !== 0 || localBlockedCount > 0 || erpForwardStatus.lastError ? 'text-amber-700' : 'text-emerald-700'}`}>
+                                                    {erpForwardStatus.pending > 0
+                                                        ? `Pendientes de envío · ${erpForwardStatus.pending}`
+                                                        : erpForwardStatus.pending === 0 ? 'Sin envíos pendientes' : 'Consultando cola…'}
                                                 </p>
                                                 {erpForwardStatus.lastError && (
-                                                    <p className="mt-2 max-w-3xl truncate text-xs font-mono text-red-700" title={erpForwardStatus.lastError}>
-                                                        Último error: {erpForwardStatus.lastError}
+                                                    <p className="mt-2 max-w-3xl break-words text-xs font-mono text-red-700" title={erpForwardStatus.lastError}>
+                                                        Último error registrado · {erpForwardStatus.lastError}
                                                     </p>
                                                 )}
                                             </div>
@@ -1394,53 +1358,51 @@ const SyncSettings: React.FC<SyncSettingsProps> = ({ config, currentUser, roles,
                                         }}
                                         className="w-full rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-left text-sm font-bold text-red-700 hover:bg-red-100"
                                     >
-                                        Ver {localBlockedCount} documento(s) con error o bloqueo
+                                        {localBlockedCount} documento(s) bloqueado(s) o con error · Revisar
                                     </button>
                                 )}
 
-                                {/* Filter Bar */}
-                                <div className="flex flex-wrap items-center gap-4 bg-white p-4 rounded-2xl border border-gray-100 shadow-sm">
-                                    <div className="flex-1 min-w-[200px] relative">
-                                        <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" size={18} />
-                                        <input
-                                            type="text"
-                                            placeholder="Buscar por ID o NCF..."
-                                            value={searchTerm}
-                                            onChange={(e) => setSearchTerm(e.target.value)}
-                                            className="w-full pl-10 pr-4 py-2 bg-gray-50 border-none rounded-xl text-sm focus:ring-2 focus:ring-blue-500 transition-all font-medium"
-                                        />
+                                <div className="flex flex-wrap items-center justify-between">
+                                    <div className="mr-3 flex items-center">
+                                        <h2 className="text-lg font-black tracking-tight">Documentos</h2>
+                                        {!isLoadingAudit && !auditLoadError && (
+                                            <span className="ml-2 rounded-full bg-violet-50 px-2 py-1 text-xs font-bold text-violet-800" aria-label="Resultados del filtro">{auditTotal}</span>
+                                        )}
                                     </div>
-                                    <div className="flex items-center gap-2">
-                                        <Filter size={16} className="text-gray-400" />
-                                        <select
-                                            value={statusFilter}
-                                            onChange={(e) => setStatusFilter(e.target.value as any)}
-                                            className="bg-gray-50 border-none rounded-xl text-sm py-2 px-4 focus:ring-2 focus:ring-blue-500 font-bold text-gray-600"
-                                        >
-                                            <option value="ALL">Todos los Estados</option>
-                                            <option value="PENDING">Pendientes ☁️</option>
-                                            <option value="ERROR">Errores ❌</option>
-                                        </select>
+                                    <div role="group" aria-label="Filtrar documentos por estado" className="my-1 grid grid-cols-3 gap-1 rounded-xl border border-slate-200 bg-white p-1">
+                                        {([
+                                            { id: 'ALL', label: 'Todos' },
+                                            { id: 'PENDING', label: 'Pendientes' },
+                                            { id: 'ERROR', label: 'Errores' },
+                                        ] as const).map(filter => (
+                                            <button key={filter.id} type="button" aria-pressed={statusFilter === filter.id}
+                                                onClick={() => setStatusFilter(filter.id)}
+                                                className={`h-10 appearance-none rounded-lg px-2 text-xs font-bold sm:px-4 sm:text-sm ${statusFilter === filter.id
+                                                    ? 'bg-violet-700 text-white'
+                                                    : 'bg-white text-slate-600 hover:bg-violet-50'}`}>
+                                                {filter.label}
+                                            </button>
+                                        ))}
                                     </div>
-                                    <div className="flex items-center gap-2">
-                                        <Monitor size={16} className="text-gray-400" />
-                                        <select
-                                            value={terminalFilter}
-                                            onChange={(e) => setTerminalFilter(e.target.value)}
-                                            className="bg-gray-50 border-none rounded-xl text-sm py-2 px-4 focus:ring-2 focus:ring-blue-500 font-bold text-gray-600"
-                                        >
-                                            <option value="ALL">Todas las Terminales</option>
-                                            {connectedTerminals.map(t => (
-                                                <option key={t.terminalId} value={t.terminalId}>{t.terminalId}</option>
-                                            ))}
-                                        </select>
+                                </div>
+                                <div className="grid grid-cols-[minmax(0,1fr)_44px] gap-2 sm:grid-cols-[minmax(0,1fr)_200px_44px]">
+                                    <div className="relative col-span-2 sm:col-span-1">
+                                        <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" size={18} />
+                                        <input type="text" aria-label="Buscar por ID o NCF" placeholder="Buscar por ID o NCF…"
+                                            value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)}
+                                            className="h-11 w-full rounded-xl border border-slate-200 bg-white pl-10 pr-4 text-sm focus:ring-2 focus:ring-violet-500" />
                                     </div>
-                                    <button
-                                        onClick={handleRefreshAudit}
-                                        className="p-2 hover:bg-gray-100 rounded-xl text-blue-600 transition-all"
-                                        title="Refrescar lista"
-                                    >
-                                        <RotateCcw size={20} className={isRefreshingAudit ? 'animate-spin' : ''} />
+                                    <select aria-label="Filtrar por terminal" value={terminalFilter}
+                                        onChange={(e) => setTerminalFilter(e.target.value)}
+                                        className="h-11 min-w-0 rounded-xl border border-slate-200 bg-white px-3 text-sm font-semibold text-slate-700">
+                                        <option value="ALL">Todas las terminales</option>
+                                        {connectedTerminals.map(t => (
+                                            <option key={t.terminalId} value={t.terminalId}>{t.terminalId}</option>
+                                        ))}
+                                    </select>
+                                    <button type="button" onClick={handleRefreshAudit} aria-label="Actualizar lista de documentos" title="Actualizar lista de documentos"
+                                        className="flex h-11 appearance-none items-center justify-center rounded-xl border border-slate-200 bg-white text-violet-700 hover:bg-violet-50">
+                                        <RotateCcw size={18} className={isRefreshingAudit ? 'animate-spin' : ''} />
                                     </button>
                                 </div>
 
@@ -1452,14 +1414,14 @@ const SyncSettings: React.FC<SyncSettingsProps> = ({ config, currentUser, roles,
 
                                 {/* Audit Table */}
                                 <div className="audit-table-container overflow-auto rounded-2xl border border-gray-100 bg-white shadow-sm max-h-[600px]">
-                                    <table className="w-full border-collapse">
-                                        <thead className="bg-gray-50 border-b border-gray-100">
+                                    <table className="w-full min-w-[720px] border-collapse">
+                                        <thead className="bg-slate-50 border-b border-slate-200">
                                             <tr>
                                                 <th className="text-left py-4 px-6 text-xs font-bold text-gray-400 uppercase">Documento</th>
                                                 <th className="text-center py-4 px-6 text-xs font-bold text-gray-400 uppercase">Terminal</th>
                                                 <th className="text-center py-4 px-6 text-xs font-bold text-gray-400 uppercase">Tipo</th>
                                                 <th className="text-center py-4 px-6 text-xs font-bold text-gray-400 uppercase">Fecha Local</th>
-                                                <th className="text-center py-4 px-6 text-xs font-bold text-gray-400 uppercase">Estado Nube</th>
+                                                <th className="text-center py-4 px-6 text-xs font-bold text-gray-400 uppercase">Estado</th>
                                                 <th className="sticky right-0 z-10 bg-gray-50 text-right py-4 px-3 text-xs font-bold text-gray-400 uppercase">Acciones</th>
                                             </tr>
                                         </thead>
@@ -1479,9 +1441,12 @@ const SyncSettings: React.FC<SyncSettingsProps> = ({ config, currentUser, roles,
                                                 return (
                                                 <tr key={rowKey} className="hover:bg-gray-50/50 transition-colors">
                                                     <td className="py-4 px-6">
-                                                        <div className="font-bold text-gray-700 font-mono text-sm">{item.id}</div>
-                                                        <div className="mt-0.5 text-[9px] font-black uppercase tracking-wider text-slate-400">
-                                                            {item.collection}
+                                                        <div className="min-w-[110px] max-w-[240px] break-all font-bold text-gray-700 font-mono text-sm">{item.id}</div>
+                                                        <div className="mt-1 text-xs font-semibold text-slate-500">
+                                                            {collectionLabels[item.collection] || item.collection}
+                                                        </div>
+                                                        <div className={`mt-1 text-xs font-bold sm:hidden ${item.status === 'SYNCED' ? 'text-emerald-700' : item.status === 'ERROR' ? 'text-red-700' : 'text-amber-800'}`}>
+                                                            {item.status === 'SYNCED' ? 'Sincronizado' : item.status === 'ERROR' ? 'Error' : 'Pendiente'}
                                                         </div>
                                                         {item.movementCount > 1 && (
                                                             <div className="text-[10px] text-slate-400 font-bold mt-0.5">
@@ -1499,7 +1464,7 @@ const SyncSettings: React.FC<SyncSettingsProps> = ({ config, currentUser, roles,
                                                     </td>
                                                     <td className="py-4 px-6 text-center">
                                                         <div className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-gray-100 text-gray-600 font-bold text-xs">
-                                                            <Monitor size={12} /> {item.terminalLabel || item.terminalId}
+                                                            <Monitor className="mr-1" size={12} /> {item.terminalLabel || item.terminalId}
                                                         </div>
                                                     </td>
                                                     <td className="py-4 px-6 text-center">
@@ -1523,36 +1488,36 @@ const SyncSettings: React.FC<SyncSettingsProps> = ({ config, currentUser, roles,
                                                         <div className="flex items-center justify-center gap-2">
                                                             {item.status === 'SYNCED' ? (
                                                                 <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-emerald-100 text-emerald-700 text-[10px] font-black uppercase">
-                                                                    <CheckCircle2 size={12} /> Sincronizado
+                                                                    <CheckCircle2 className="mr-1" size={12} /> Sincronizado
                                                                 </span>
                                                             ) : item.status === 'ERROR' ? (
                                                                 <span
                                                                     className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-red-100 text-red-700 text-[10px] font-black uppercase cursor-help"
                                                                     title={item.error || 'Error desconocido'}
                                                                 >
-                                                                    <AlertCircle size={12} /> Error
+                                                                    <AlertCircle className="mr-1" size={12} /> Error
                                                                 </span>
                                                             ) : (
-                                                                <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-gray-100 text-gray-500 text-[10px] font-black uppercase">
-                                                                    <Clock size={12} /> Pendiente
+                                                                <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-amber-50 text-amber-800 text-[10px] font-black uppercase">
+                                                                    <Clock className="mr-1" size={12} /> Pendiente
                                                                 </span>
                                                             )}
                                                         </div>
                                                     </td>
                                                     <td className="sticky right-0 bg-white py-4 px-3 text-right border-l border-gray-100">
-                                                        <div className="flex flex-col sm:flex-row items-stretch justify-end gap-2">
+                                                        <div className="flex flex-col items-stretch justify-end space-y-2 lg:flex-row lg:space-x-2 lg:space-y-0">
                                                             <button
                                                                 onClick={() => setSelectedJson(item.raw)}
-                                                                className="inline-flex items-center gap-1.5 rounded-lg border border-blue-700 bg-blue-600 px-3 py-2 text-[10px] font-black uppercase tracking-wider text-white shadow-sm transition-all hover:bg-blue-700"
+                                                                className="inline-flex items-center justify-center rounded-lg border border-blue-700 bg-blue-600 px-3 py-2 text-[10px] font-black uppercase tracking-wider text-white shadow-sm transition-all hover:bg-blue-700"
                                                                 title="Ver JSON"
                                                             >
-                                                                <Code size={14} /> JSON
+                                                                <Code className="mr-1.5" size={14} /> JSON
                                                             </button>
                                                             {item.status !== 'SYNCED' && (!isCatalogDocument || (!isCatalogConflict && canRetryCatalogConflicts)) && (
                                                                 <button
                                                                     onClick={() => handleRetryDocument(item)}
                                                                     disabled={retryingDocumentKey !== null}
-                                                                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-[10px] font-black uppercase tracking-wider shadow-sm transition-all ${
+                                                                    className={`inline-flex items-center justify-center rounded-lg border px-3 py-2 text-[10px] font-black uppercase tracking-wider shadow-sm transition-all ${
                                                                         isRetryingThisDocument
                                                                             ? 'border-slate-300 bg-slate-200 text-slate-500'
                                                                             : item.status === 'ERROR'
@@ -1561,7 +1526,7 @@ const SyncSettings: React.FC<SyncSettingsProps> = ({ config, currentUser, roles,
                                                                     }`}
                                                                     title="Reintentar envío"
                                                                 >
-                                                                    <RotateCcw size={14} className={isRetryingThisDocument ? 'animate-spin' : ''} />
+                                                                    <RotateCcw size={14} className={isRetryingThisDocument ? 'mr-1.5 animate-spin' : 'mr-1.5'} />
                                                                     {isRetryingThisDocument ? 'Enviando...' : 'Reenviar'}
                                                                 </button>
                                                             )}
@@ -1632,14 +1597,14 @@ const SyncSettings: React.FC<SyncSettingsProps> = ({ config, currentUser, roles,
                                             {/* Density Selector */}
                                             <div className="flex items-center gap-2">
                                                 <span className="text-xs font-black text-gray-400 uppercase tracking-widest">Filas:</span>
-                                                <div className="flex bg-gray-100 p-1 rounded-xl gap-1">
+                                                <div className="flex rounded-xl border border-slate-200 bg-white p-1">
                                                     {[10, 25, 50].map(val => (
                                                         <button
                                                             key={val}
                                                             onClick={() => setRowsPerPage(val)}
                                                             className={`px-3 py-1 rounded-lg text-xs font-black transition-all ${rowsPerPage === val
-                                                                ? 'bg-white text-blue-600 shadow-sm'
-                                                                : 'text-gray-400 hover:text-gray-600'}`}
+                                                                ? 'bg-violet-700 text-white'
+                                                                : 'bg-white text-gray-500 hover:text-gray-700'}`}
                                                         >
                                                             {val}
                                                         </button>
@@ -1660,7 +1625,7 @@ const SyncSettings: React.FC<SyncSettingsProps> = ({ config, currentUser, roles,
                                                     <ArrowRight size={18} className="rotate-180 group-active:-translate-x-1 transition-transform" />
                                                 </button>
 
-                                                <div className="px-4 py-2 bg-gray-50 rounded-xl text-xs font-black text-gray-500 uppercase tracking-widest border border-gray-100 italic">
+                                                <div className="px-3 py-2 text-xs font-bold text-slate-600">
                                                     Página <span className="text-blue-600 font-bold">{currentPage}</span> de <span className="text-gray-800 font-bold">{totalPages || 1}</span>
                                                 </div>
 
@@ -1827,20 +1792,20 @@ const SyncSettings: React.FC<SyncSettingsProps> = ({ config, currentUser, roles,
                                 {/* Help Section */}
                                 <div className="bg-blue-50 rounded-2xl p-6 border border-blue-100">
                                     <h3 className="font-bold text-blue-800 mb-2 flex items-center gap-2">
-                                        <ShieldCheck size={18} /> Integridad de Datos
+                                        <ShieldCheck className="mr-2" size={18} /> Cómo sincronizar
                                     </h3>
                                     <p className="text-sm text-blue-600 leading-relaxed">
-                                        El sistema utiliza un mecanismo de "fuente única de verdad". La terminal Master es la autoridad.
-                                        Si nota discrepancias, utilice "Forzar Subida" en el Master y luego "Sincronizar Ahora" en las esclavas.
+                                        Abre el monitor y revisa los documentos pendientes. Pulsa <strong>Sincronizar</strong> una vez.
+                                        Espera el resultado antes de volver a intentarlo.
                                     </p>
                                 </div>
                                 <div className="bg-orange-50 rounded-2xl p-6 border border-orange-100">
                                     <h3 className="font-bold text-orange-800 mb-2 flex items-center gap-2">
-                                        <AlertCircle size={18} /> Solución de Problemas
+                                        <AlertCircle className="mr-2" size={18} /> Si hay errores
                                     </h3>
                                     <p className="text-sm text-orange-600 leading-relaxed">
-                                        Si las series de facturas no coinciden, asegúrese de que la terminal Master haya completado una subida exitosa.
-                                        Verifique que ambas terminales estén en la misma red si usa sincronización local.
+                                        Comprueba la conexión. Si usas una red local, verifica que las cajas estén en la misma red.
+                                        Si el error persiste, localiza el documento en <strong>Errores</strong> y comunica su identificador a soporte.
                                     </p>
                                 </div>
                             </div>
