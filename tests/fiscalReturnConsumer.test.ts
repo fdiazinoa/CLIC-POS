@@ -494,12 +494,12 @@ test('file reopen after lost prepare response retains command bytes and payment-
     assert.equal(tx.id, before.checkout.transactionId);
     assert.equal(server.preparations.size, 1);
 });
-for (const consumerFinalE32 of [false, true]) test(`native status and print proof for a ${consumerFinalE32 ? 'buyerless' : 'buyer-identified'} E34`, async (t) => {
+for (const [consumerFinalE32, presentationFactor] of [[false, undefined], [true, undefined], [true, 12]] as const) test(`native status and print proof for a ${consumerFinalE32 ? 'buyerless' : 'buyer-identified'} E34 (factor ${presentationFactor ?? "ordinary"})`, async (t) => {
     const { verifyReturnStatus, returnStatusMessage } = await import('../services/fiscal/FiscalReturnStatus');
     const { returnContract, returnJSON } = await import('../services/fiscal/FiscalReturnV1');
     const { sha256Utf8 } = await import('../services/sync/LargeMasterSyncV3Client');
     const { fiscalStatusSourceChecksum } = await import('../services/fiscal/FiscalStatusProof');
-    const f = await returnFixture(undefined, true, undefined, null, consumerFinalE32);
+    const f = await returnFixture(undefined, true, undefined, null, consumerFinalE32, { presentationFactor });
     t.after(() => f.cleanup());
     const tx = await f.run();
     const a = (await f.adapter.fiscalReturnStore.byTransaction(tx.id))!;
@@ -509,9 +509,19 @@ for (const consumerFinalE32 of [false, true]) test(`native status and print proo
     assert.match(returnStatusMessage(pending), /sincronización/);
     await f.adapter.fiscalWorkflowStore.saveState(tx, pending, null);
     const envelope = JSON.parse((f.db.prepare("SELECT payload_json FROM sync_outbox_v2 WHERE event_type='SALES_CREDIT_NOTE_POSTED'").get() as any).payload_json);
-    const workflow: any = { ...pending, mode: 'WORKFLOW', profile: undefined, preparationId: undefined, workflowId: a.checkout!.checkoutId, permitId: null, ncf: tx.ncf, ncfType: 'E34', currency: 'DOP', exchangeRate: 1, total: tx.total, buyer: tx.customerSnapshot, draftRevision: 0, saleEventId: a.financialEventId, originalSourceEnvelope: envelope, checksumV1: await fiscalStatusSourceChecksum(tx), observedAt: new Date().toISOString(), state: 'OUTCOME_UNKNOWN' };
+    const workflow: any = { ...pending, mode: 'WORKFLOW', profile: undefined, preparationId: undefined, workflowId: a.checkout!.checkoutId, permitId: null, ncf: tx.ncf, ncfType: 'E34', currency: 'DOP', exchangeRate: 1, total: tx.total, buyer: tx.customerSnapshot, draftRevision: 0, saleEventId: a.financialEventId, originalSourceEnvelope: envelope, checksumV1: await fiscalStatusSourceChecksum(presentationFactor ? envelope.transaction : tx), observedAt: new Date().toISOString(), state: 'OUTCOME_UNKNOWN' };
     workflow.originalDigestV2 = await sha256Utf8(returnJSON({ schemaVersion: 2, source: 'POS_ORIGINAL_ENVELOPE_V2', scope: workflow.scope, saleEventId: workflow.saleEventId, payload: envelope }));
     assert.equal(await verifyReturnStatus(tx, workflow, a, pending), true);
+    if (presentationFactor) {
+        assert.equal(Object.hasOwn(envelope.transaction.items[0], 'inventoryPresentation'), false);
+        assert.equal(tx.items[0].inventoryPresentation?.baseQuantity, presentationFactor);
+        const forged = structuredClone(tx);
+        forged.items[0].inventoryPresentation!.baseQuantity++;
+        assert.equal(await verifyReturnStatus(forged, workflow, a), false);
+        delete forged.items[0].inventoryPresentation;
+        assert.equal(await verifyReturnStatus(forged, workflow, a), false);
+        assert.equal(await verifyReturnStatus(tx, { ...workflow, checksumV1: await fiscalStatusSourceChecksum(tx) }, a), false);
+    }
     await f.adapter.fiscalWorkflowStore.saveState(tx, workflow, 0);
     assert.match(returnStatusMessage(workflow), /Sólo se consultará/);
     for (const changed of [{ ...workflow, sourceKind: 'ORDINARY_SOURCE_V2' }, { ...workflow, originalReference: { ...p.originalReference, ncf: 'E320000000099' } }, { ...workflow, preparationId: 'foreign' }, { ...workflow, profile: 'WRONG' }, { ...workflow, decision: 'ACCEPTED', state: 'ACCEPTED' }, { ...workflow, originalSourceEnvelope: { ...envelope, fiscalReturnContract: { ...returnContract(a), localCommittedAt: new Date(0).toISOString() } } }]) {

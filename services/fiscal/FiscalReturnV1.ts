@@ -257,6 +257,15 @@ export function buildReturnSource(a: ReturnAttempt, original: Transaction, serie
         fiscalPrintProof: undefined, fiscalQrUrl: undefined, fiscalSecurityCode: undefined, fiscalSignedAt: undefined, fiscalProviderStatus: undefined,
         fiscalSubmissionScope: undefined, fiscalLookupApproval: undefined, syncStatus: 'PENDING' } as Transaction;
 }
+/** RETURN_V1 carries stock through the sealed snapshot and movement IDs.
+ * The inventory presentation extension is only negotiated for sales. Keep the
+ * descriptor on the local transaction and project the same wire copy for status. */
+export function returnWireTransaction(source: Transaction): Transaction {
+    if (!source.items.some(line => line.inventoryPresentation !== undefined)) return source;
+    returnNeed(source.documentType === 'REFUND' && source.ncfType === 'E34' && source.inventoryPresentationContract === undefined);
+    return { ...source, items: source.items.map(({ inventoryPresentation: _presentation, ...item }) => item) };
+}
+
 export function returnContract(a: ReturnAttempt): ReturnContract { return { schemaVersion: 1, profile: RETURN_PROFILE, preparationId: a.preparation!.preparationId, returnSnapshotDigest: a.preparation!.returnSnapshotDigest, originalReference: a.preparation!.originalReference, localCommittedAt: a.localCommittedAt! }; }
 /** This is authenticated identity metadata, not RETURN admission authority. */
 export function validOrdinaryReturnReference(source: Transaction, state: import('./FiscalWorkflowV2Types').FiscalWorkflowStateV2): boolean {

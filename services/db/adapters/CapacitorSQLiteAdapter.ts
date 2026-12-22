@@ -2015,7 +2015,9 @@ export class CapacitorSQLiteAdapter implements DatabaseAdapter {
         const demands = new Map<string, { baseline: string; productId: string; warehouseId: string; quantity: number; quantityScale?:4|6; exactQuantity?:string; nonFormatWriter?:boolean }>();
         for (const mutation of documents) {
             const document = mutation.document as any;
-            if(mutation.collectionName==='transactions'&&mutation.requireAbsent)await assertPresentationCommit(document,mutation.inventoryPresentationPrecondition,async<T>(sql:string,values:(string|number|null)[])=>(await read(sql,values)).values as T[] || [],mutation.v3StockRequirements||[]);
+            // Only the exact E34 mutation validated by consumeNativeFiscalReturn has sealed stock proof.
+            if (mutation.collectionName === 'transactions' && mutation.requireAbsent &&
+                (mutation !== verifiedFiscalReturnSource || mutation.inventoryPresentationPrecondition)) await assertPresentationCommit(document,mutation.inventoryPresentationPrecondition,async<T>(sql:string,values:(string|number|null)[])=>(await read(sql,values)).values as T[] || [],mutation.v3StockRequirements||[]);
             if(mutation.collectionName==='inventoryLedger'&&!document.articleFormatEventId
               &&(Number(document.qtyIn || 0)!==0||Number(document.qtyOut || 0)!==0)) {
               await assertNoReconciledOrdinaryWriter(async<T>(sql:string,values:(string|number|null)[])=>(await read(sql,values)).values as T[] || [],document.warehouseId);
