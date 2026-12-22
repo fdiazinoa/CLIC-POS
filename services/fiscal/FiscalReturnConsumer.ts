@@ -169,7 +169,21 @@ export function createFiscalReturnConsumer(ports: ConsumerPorts) {
             if (pending)
                 return pending;
             const work = (async () => {
-                let c = await ports.transport.capability();
+                auth.assertCurrent();
+                const admission = ports.transport.capability();
+                let deadline = 0;
+                const consultOriginal = async () => {
+                    auth.assertCurrent();
+                    deadline ||= Date.now() + RETURN_ORIGINAL_STATUS_BUDGET_MS;
+                    return ports.workflow.consult(original.id, undefined,
+                        Math.max(1, Math.min(RETURN_ORIGINAL_STATUS_TIMEOUT_MS, deadline - Date.now())));
+                };
+                // Overlap only the first status read. Capture rejection immediately so admission
+                // failures take precedence and no retry or reservation can precede authorization.
+                const firstStatus = !active && !a.checkout ? consultOriginal().then(
+                    parent => ({ parent }), (error: unknown) => ({ error })
+                ) : undefined;
+                let c = await admission;
                 auth.assertCurrent();
                 assertReturnAdmission(c, scope);
                 const selection=a.commandBytes?JSON.parse(a.commandBytes).settlement:a.settlementSelection||(!isLegacy&&c.settlement?.enabled?requestedSelection:undefined);
@@ -178,14 +192,14 @@ export function createFiscalReturnConsumer(ports: ConsumerPorts) {
                 if(selection&&!a.settlementSelection)a=await store!.save(a,{...a,settlementSelection:selection});
                 const requested=selection?[]:legacyRequested||await legacyPayments();
                 if (!a.checkout) {
-                    const deadline = Date.now() + RETURN_ORIGINAL_STATUS_BUDGET_MS;
-                    const consultOriginal = () => ports.workflow.consult(original.id, undefined,
-                        Math.max(1, Math.min(RETURN_ORIGINAL_STATUS_TIMEOUT_MS, deadline - Date.now())));
                     let retriedTransport = false;
-                    const readStatus = async () => {
+                    const readStatus = async (initial?: typeof firstStatus) => {
+                        const result = initial && await initial;
                         auth.assertCurrent();
                         try {
-                            return await consultOriginal();
+                            if (!result) return await consultOriginal();
+                            if ('error' in result) throw result.error;
+                            return result.parent;
                         } catch (error) {
                             if (retriedTransport || Date.now() >= deadline || !retryableOriginalStatusError(error)) throw error;
                             retriedTransport = true;
@@ -194,7 +208,7 @@ export function createFiscalReturnConsumer(ports: ConsumerPorts) {
                         }
                     };
                     // Only repeat status GETs before reserving a number or preparing the return.
-                    let parent = await readStatus();
+                    let parent = await readStatus(firstStatus);
                     for (let refresh = 0; refresh < RETURN_ORIGINAL_STATUS_REFRESHES
                         && originalReferenceStillPending(parent) && deadline - Date.now() > RETURN_ORIGINAL_STATUS_POLL_MS; refresh++) {
                         await new Promise(resolve => setTimeout(resolve, RETURN_ORIGINAL_STATUS_POLL_MS));
