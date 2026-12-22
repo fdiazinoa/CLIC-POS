@@ -786,3 +786,37 @@ test('non-SALE ordinary reference semantics remain unchanged by SALE metadata re
         assert.deepEqual(await f.adapter.fiscalWorkflowStore.readState(f.original.id), state);
     }
 });
+
+test('new E34 starts original status while admission is pending and shares both reads across double taps', async (t) => {
+    const f = await returnFixture();
+    t.after(() => f.cleanup());
+    let reads = 0, admissions = 0;
+    f.setBeforeAdmission(async () => {
+        if (++admissions !== 1) return;
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(reads, 1);
+        assert.equal(f.prepareCalls.length, 0);
+        assert.equal((f.db.prepare('SELECT count(*) n FROM pos_fiscal_pending_numbers_v2').get() as any).n, 0);
+    });
+    f.setConsult(async () => { reads++; return f.parent; });
+    const [first, second] = await Promise.all([f.run(), f.run()]);
+    assert.equal(first.id, second.id);
+    assert.equal(reads, 1);
+    assert.equal(admissions, 2);
+    assert.equal(f.prepareCalls.length, 1);
+    assert.equal(f.documents('inventoryLedger').length, 1);
+});
+
+test('denied admission wins over early status failure and never retries, reserves or posts', async (t) => {
+    const f = await returnFixture();
+    t.after(() => f.cleanup());
+    let reads = 0;
+    f.setBeforeAdmission(async () => { await new Promise<void>(resolve => setImmediate(resolve)); });
+    f.setCapability({ enabled: false });
+    f.setConsult(async () => { reads++; throw new TypeError('status unavailable'); });
+    await assert.rejects(f.run(), /FISCAL_RETURN_AUTHORITY_REQUIRED/);
+    assert.equal(reads, 1);
+    assert.equal(f.prepareCalls.length, 0);
+    assert.equal((f.db.prepare('SELECT count(*) n FROM pos_fiscal_pending_numbers_v2').get() as any).n, 0);
+    assert.equal(f.documents('inventoryLedger').length, 0);
+});
