@@ -53,7 +53,7 @@ function fixture(isReturnMode: boolean, articleFormatsEnabled: boolean, isMobile
   const pending: Promise<unknown>[]=[];
   const effect = (name:string) => (value:unknown) => effects.push({name,value});
   const latestAddCart={current:cart};
-  const common: Record<string,any> = {dispatchProjection:{mode:dispatchMode},assertInventoryPresentationReturnAllowed,createUuid,formatRuntime:null,isReturnMode,articleFormatsEnabled,isMobile,defaultSalesWarehouseId:'fixture-wh',activeTariffId:'retail',
+  const common: Record<string,any> = {isMobileViewport:isMobile,knownSearchPresentations:{current:{itemIds:new Set()}},presentationPreparationRef:{current:null},dispatchLocalAuthority:false,dispatchProjection:{mode:dispatchMode},assertInventoryPresentationReturnAllowed,createUuid,formatRuntime:null,isReturnMode,articleFormatsEnabled,isMobile,defaultSalesWarehouseId:'fixture-wh',activeTariffId:'retail',
     setErrorToast:effect('error'),setSelectedProductForVariants:effect('variants'),setFormatSelection:effect('formats'),setPendingProductToAdd:effect('pending'),
     setShowMobileConfigModal:effect('mobile'),setProductForScale:effect('scale'),setPendingTrackingProduct:effect('tracking'),setLastAddedCartId:effect('highlight'),
     assertOriginalSaleForFormatReturn,legacyMergeCandidate,addFormatLine,toBaseQuantity,crypto:{randomUUID:() => 'fixture-format-line'},cart,
@@ -62,7 +62,7 @@ function fixture(isReturnMode: boolean, articleFormatsEnabled: boolean, isMobile
       effects.push({name:'cart',value:true});cart=typeof update==='function'?update(cart):update;latestAddCart.current=cart;
     },
     v3Operational:undefined,addContext:{current:undefined},uiLifetime:{current:{capture:()=>()=>true}},latestAddCart,
-    activeAddTraceRef:{current:null},beginPosInteraction:()=>({stages:{}}),expectInteractionRender:()=>{},markInteractionStateUpdate:()=>{},
+    measureInteractionStage:(_:unknown,_s:string,_e:string,fn:()=>unknown)=>fn(),finishInteraction:()=>{},pendingAddCommit:{current:null},expectInteractionDestination:()=>{},activeAddTraceRef:{current:null},beginPosInteraction:()=>({stages:{}}),expectInteractionRender:()=>{},markInteractionStateUpdate:()=>{},
     markInteractionStage:(trace:any,stage:string)=>{trace.stages[stage]=1;},blockRecoveredUberOrderMutation:()=>false,
     authorizeSubtotalizedEdit:async()=>true,ensureSalesWithOpenZPermission:()=>true,resolveVariantSalesPrice,
     productLineIdentityKey:(p:Product,price:number)=>`${p.id}:${price}`,buildModifierSignature:(modifiers:string[]=[])=>[...modifiers].sort().join('|'),
@@ -107,7 +107,7 @@ test('direct negative formatted entry and tracking resume cannot bypass original
 test('legacy grid and variant returns remain base Unit x1 and variant quantity is negative',async () => {
   for (const entry of ['grid','variant']) {
     const f=fixture(true,false),p=product(false);
-    if (entry === 'grid') productionHandler('handleProductClick',f.common)(p);
+    if (entry === 'grid') await productionHandler('handleProductClick',f.common)(p);
     else productionProp('ProductVariantSelector','onConfirm',f.common)(p,['Red'],12,{sku:'red-SKU',barcode:[],attributeValues:{Color:'Red'}});
     await f.flush();
     assert.equal(f.cart.length,1,entry+': '+JSON.stringify(f.effects));assert.equal(f.cart[0].quantity,-1);
@@ -154,6 +154,6 @@ test('actual variant confirmation and both scanner paths preserve ERP_ID while r
 
 test('the real add-to-cart producer gives a fresh UUID to the next warehouse-dispatch sale of the same item',async()=>{
  const f=fixture(false,false,false,'WAREHOUSE_DISPATCH');const product={id:'ordinary-same-sku',name:'Synthetic',price:100,type:'PRODUCT',isInventoriable:true,taxable:false,appliedTaxIds:[]} as Product;
- assert.equal(await f.common.performAddToCart(product),true);const first=f.cart[0].cartId;assert.match(first,/^[a-f0-9-]{36}$/);
- f.common.onUpdateCart(()=>[]);assert.equal(await f.common.performAddToCart(product),true);const next=f.cart[0].cartId;assert.match(next,/^[a-f0-9-]{36}$/);assert.notEqual(next,first);assert.equal(f.cart[0].id,product.id);
+ assert.equal(await f.common.addToCart(product),true);const first=f.cart[0].cartId;assert.match(first,/^[a-f0-9-]{36}$/);
+ f.common.onUpdateCart(()=>[]);assert.equal(await f.common.addToCart(product),true);const next=f.cart[0].cartId;assert.match(next,/^[a-f0-9-]{36}$/);assert.notEqual(next,first);assert.equal(f.cart[0].id,product.id);
 });
