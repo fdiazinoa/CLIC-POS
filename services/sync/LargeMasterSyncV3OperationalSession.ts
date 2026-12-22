@@ -513,8 +513,12 @@ export class LargeMasterSyncV3OperationalSession {
     if (!lines.length) throw new LargeMasterSyncV3Error('SYNC_V3_CART_EMPTY');
     let presentationProof: Awaited<ReturnType<LargeMasterSyncV3OperationalSession['presentationProof']>>;
     if (!fiscalDeliveryOnly && lines.some(line => line.inventoryPresentation !== undefined)) {
-      if (intent === 'REFUND') throw Error('INVENTORY_PRESENTATION_SOURCE_REQUIRED_NOT_YET_SUPPORTED');
-      presentationProof = await prepare('ADD_PRESENTATION_PROOF', () => this.presentationProof(config, lines));
+      if (intent === 'REFUND') {
+        // sourceFor verifies the retained ticket and ERP snapshot instead of repricing a return.
+        if (!reference?.sealedReturnPreparation) throw Error('INVENTORY_PRESENTATION_SOURCE_REQUIRED_NOT_YET_SUPPORTED');
+      } else {
+        presentationProof = await prepare('ADD_PRESENTATION_PROOF', () => this.presentationProof(config, lines));
+      }
     }
     const authority = lines[0].v3SaleAuthority;
     const refund = intent === 'REFUND';
@@ -634,8 +638,8 @@ export class LargeMasterSyncV3OperationalSession {
           if (!format) throw Error('INVENTORY_PRESENTATION_CATALOG_PRICE_CHANGED');
           expectedConversion = { ...expectedConversion, sourceCommercialPrice: presentationUnitPrice(format, tariffId, master) };
         }
-      } else if (fiscalDeliveryOnly && line.inventoryPresentation && expectedConversion && line.tariffConversion) {
-        // Delivery uses the already committed commercial amount; its draft proof was checked by the writer.
+      } else if ((fiscalDeliveryOnly || (refund && sealedReturnPreparation)) && line.inventoryPresentation && expectedConversion && line.tariffConversion) {
+        // The original sale fixed the commercial amount for delivery and sealed reversals.
         expectedConversion = { ...expectedConversion, sourceCommercialPrice: line.tariffConversion.sourceCommercialPrice };
       }
       if (expectedConversion && configuredFiscalBaseCurrency(config) !== 'DOP') throw Error('SYNC_V3_TARIFF_FX_BASE_REQUIRED');

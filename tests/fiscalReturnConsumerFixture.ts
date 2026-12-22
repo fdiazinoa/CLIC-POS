@@ -17,7 +17,7 @@ import type { ReturnCommand, ReturnPreparation, ReturnCapability } from '../serv
 import type { Transaction } from '../types';
 export async function returnFixture(database?: any, seed = true, server?: {
     preparations: Map<string, ReturnPreparation>;
-}, external?: any, consumerFinalE32 = false, options: { useHttpPreparation?: boolean; fiscalClockOffsetMs?: number; sourceLineDiscount?: number } = {}) {
+}, external?: any, consumerFinalE32 = false, options: { useHttpPreparation?: boolean; fiscalClockOffsetMs?: number; sourceLineDiscount?: number; presentationFactor?: number } = {}) {
     const serverNow = () => Date.now() + (options.fiscalClockOffsetMs ?? 0);
     const f = await nativeFixture(database, seed), scope = external?.scope || { tenantId: id(1), companyId: id(2), storeId: id(3), terminalId: id(4), deviceId: id(50) };
     const credentials = { ...scope, erpTenantId: scope.tenantId, erpTerminalId: scope.terminalId, deviceToken: 'synthetic', authStatus: 'BOUND' };
@@ -42,6 +42,15 @@ export async function returnFixture(database?: any, seed = true, server?: {
         original = { id: id(201), displayId: 'SALE-1', date: new Date().toISOString(), terminalId: scope.terminalId, documentType: 'TICKET', status: 'COMPLETED', ncfType: 'E32', ncf: 'E320000000001', currency: 'DOP', exchangeRate: 1, isTaxIncluded: true,
             v3Binding: stamp.binding, v3InventoryBaseline: JSON.stringify([stamp.binding, stamp.syncId, stamp.syncVersion, stamp.inventoryVersion, stamp.inventoryCursor]), v3WarehouseId: id(5), fiscalMode: 'ECF', fiscalProvider: 'MSELLER', total: 10, netAmount: 8.47, taxAmount: 1.53, discountAmount: 0, pendingBalance: 0, relatedTransactions: [], customerSnapshot: consumerFinalE32 ? null : { taxId: '101010102', name: 'Synthetic buyer' }, userId: 'user', userName: 'User',
             items: [{ category: 'Synthetic', images: [], attributes: [], variants: [], tariffs: [], id: id(7), cartId: 'line', name: 'Synthetic', type: 'PRODUCT', quantity: 1, price: 10, isInventoriable: true, taxable: true, taxRate: .18, appliedTaxIds: ['TX'], netAmount: 8.47, taxAmount: 1.53, totalAmount: 10, cost: 35, v3SaleAuthority: stamp }], payments: [{ id: id(202), method: 'CASH', methodId: 'cash', amount: 10, timestamp: new Date().toISOString() }] } as unknown as Transaction;
+        if (options.presentationFactor) {
+            const factor = options.presentationFactor;
+            original.inventoryPresentationContract = 1;
+            original.items[0].inventoryPresentation = {
+                schemaVersion: 1, itemId: id(7), variantId: null, tariffId: stamp.tariffId, masterRevision: 'a'.repeat(64),
+                format: { schemaVersion: 1, id: id(51), name: 'Pack', abbreviation: 'PK', factor, barcode: '123', variantId: null },
+                baseQuantity: factor, commercialQuantity: 1,
+            };
+        }
         if (options.sourceLineDiscount !== undefined) original.items[0].discountAmount = options.sourceLineDiscount;
         if (external) {
             original = structuredClone(external.source.transaction);
@@ -96,7 +105,7 @@ export async function returnFixture(database?: any, seed = true, server?: {
             if (prior + q > 1)
                 throw Error('FISCAL_RETURN_QUANTITY_EXCEEDED');
             const round = (v: number) => Math.round(v * 100) / 100, net = round(8.47 * (prior + q)) - round(8.47 * prior), total = round(10 * q), tax = round(total - net);
-            const l = { cartId: 'line', itemId: id(7), unitPrice: 10, quantity: q, originalQuantity: 1, stockDisposition: 'RESTOCK', netAmount: net, taxAmount: tax, totalAmount: total, discountAmount: 0, originalItem: original.items[0], sourceFiscalSnapshot: { appliedTaxIds: ['TX'] }, inventoryEntries: [{ itemId: id(7), quantity: q, unitCost: 35 }] };
+            const l = { cartId: 'line', itemId: id(7), unitPrice: 10, quantity: q, originalQuantity: 1, stockDisposition: 'RESTOCK', netAmount: net, taxAmount: tax, totalAmount: total, discountAmount: 0, originalItem: original.items[0], sourceFiscalSnapshot: { appliedTaxIds: ['TX'] }, inventoryEntries: [{ itemId: id(7), quantity: q * (options.presentationFactor ?? 1), unitCost: 35 }] };
             const snapshot = { schemaVersion: 1, profile: RETURN_PROFILE, loyaltyDisposition: 'NO_EFFECT_VERIFIED', loyaltyProofDigest: 'd'.repeat(64), originalReference: c.originalReference, originalDate: original.date, originalDisplayId: original.displayId, buyer: original.customerSnapshot, ...(consumerFinalE32 ? { consumerFinalE32: true } : {}), currency: 'DOP', exchangeRate: 1, lines: [l], netAmount: net, taxAmount: tax, vatAmount: tax, total, discountAmount: 0, sourceServiceChargeAmount: 0, paidAmount: total, pendingBalance: 0, sourceCustomerId: null, modificationCode: q === 1 ? 1 : 3, warehouseId: id(5), taxBreakdown: [{ id: 'TX', name: 'ITBIS', type: 'VAT', rate: .18, amount: tax, taxableBase: net, total }], paymentCommands: c.payments.map(x => ({ ...x, method: 'CASH' })) };
             p = { schemaVersion: 1, profile: RETURN_PROFILE, preparationId: crypto.randomUUID(), operationId: c.operationId, checkoutId: c.checkoutId, transactionId: c.transactionId, financialEventId: c.financialEventId, inventoryMovementIds: c.inventoryMovementIds, authorizationId: c.authorizationId, authorityHash: c.authorityHash, scope, environment: 0, issuerRnc: '101010101', originalReference: c.originalReference, originalProofDigest: 'e'.repeat(64), returnSnapshot: snapshot, returnSnapshotDigest: await returnDigest(snapshot), reservationState: 'PREPARED', preparedAt: new Date(serverNow()).toISOString(), expiresAt: new Date(serverNow() + 600000).toISOString() };
             p.returnSnapshotDigestScheme = RETURN_DIGEST_WIRE_SCHEME;

@@ -2297,9 +2297,12 @@ const AuthorizedTicketHistory: React.FC<TicketHistoryProps & {historyAccess:Reac
       const permission=historyAccess.current;if(!permission.view)throw new Error('No tienes permiso para ver el historial de tickets.');
       originalTx = await readRefundOriginal(originalTx);
       if(historyAccess.current!==permission||!historyAccess.current.view)throw new Error('No tienes permiso para ver el historial de tickets.');
-      assertInventoryPresentationReturnAllowed(originalTx);
       const terminalConfig = config.terminals?.find(t => t.id === activeTerminalId)?.config;
       const fiscalMode = getEffectiveFiscalComplianceConfig(config, terminalConfig).mode;
+      // Only a local ordinary ECF original can reach the sealed RETURN_V1 writer.
+      if (fiscalMode !== 'ECF' || originalTx.erpRefundSource || (originalTx as any).articleFormatWire) {
+         assertInventoryPresentationReturnAllowed(originalTx);
+      }
       // RETURN/E34 must obtain ERP preparation before any external banking effect.
       // The consumer retains unsupported gateway operations without refunding the bank first.
       if (fiscalMode === 'ECF' && (originalTx as any).articleFormatWire?.schema_version !== 2) {

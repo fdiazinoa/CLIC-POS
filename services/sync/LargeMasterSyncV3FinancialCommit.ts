@@ -1,7 +1,7 @@
 import type { FiscalWorkflowCheckoutV2 } from '../fiscal/FiscalWorkflowV2Types';
 import { recordCheckoutDiagnostic } from '../CheckoutDiagnostics';
 import {assertAtomicLegacySaleNumbering,hasAtomicLegacySaleNumbering,withoutAtomicSaleNumbers} from '../fiscal/AtomicLegacySaleNumbering';
-import {returnContract,returnNeed,type ReturnAttempt} from '../fiscal/FiscalReturnV1';
+import {returnContract,returnNeed,returnWireTransaction,type ReturnAttempt} from '../fiscal/FiscalReturnV1';
 import {hasOfflineFiscalHeader} from '../fiscal/OfflineFiscalCharge';
 import {captureTrackingSourceMetadata} from '../tracking/TrackingSourceMetadata';
 import {isOfflineTableFiscalTransaction,assertTableFiscalSaleContext} from '../fiscal/OfflineTableFiscalCheckout';
@@ -318,7 +318,7 @@ export const persistV3FinancialBatch = (entries: FinancialEntry[], config: Busin
     }
     documents.push(
       { collectionName: 'transactions', document: document as any, requireAbsent: true,
-        ...(transaction.items.some(line=>line.inventoryPresentation!==undefined)?{inventoryPresentationPrecondition:await session.presentationProof(projected,transaction.items)}:{}),
+        ...(!(options.refund && returnAttempt?.phase === 'SEALED') && transaction.items.some(line=>line.inventoryPresentation!==undefined)?{inventoryPresentationPrecondition:await session.presentationProof(projected,transaction.items)}:{}),
         ...(retained ? { v3ExpectedRetainedDocument: { collection: retained.collection, id: retained.id, expected: retained.expected } } : {}),
         v3StockRequirements: dispatch ? [] : await session.stockRequirements(projected, transaction.items, warehouseId, options.refund ? 'REFUND' : 'SALE') },
       { collectionName: 'transactionHistory', document: document as any, requireAbsent: true,
@@ -384,7 +384,7 @@ export const persistV3FinancialBatch = (entries: FinancialEntry[], config: Busin
         }
         events.push({ eventId: returnAttempt?.financialEventId || createUuid(), eventType: 'SALES_CREDIT_NOTE_POSTED', aggregateType: 'TRANSACTION',
             aggregateId: document.id, schemaVersion: 1,
-            payload: buildSalePostedPayload(document, { ...fiscalSourceMetadata, ...(returnAttempt?{fiscalReturnContract:returnContract(returnAttempt),tenant_id:returnAttempt.scope.tenantId,company_id:returnAttempt.scope.companyId,store_id:returnAttempt.scope.storeId,terminal_id:returnAttempt.scope.terminalId,device_id:returnAttempt.scope.deviceId}:{}), ...(fiscalWorkflowBirth?{fiscalWorkflowBirth}:{}), inventoryMovementIds: ledger.map(row => row.id), paymentIntentIds,
+            payload: buildSalePostedPayload(returnAttempt ? returnWireTransaction(document) : document, { ...fiscalSourceMetadata, ...(returnAttempt?{fiscalReturnContract:returnContract(returnAttempt),tenant_id:returnAttempt.scope.tenantId,company_id:returnAttempt.scope.companyId,store_id:returnAttempt.scope.storeId,terminal_id:returnAttempt.scope.terminalId,device_id:returnAttempt.scope.deviceId}:{}), ...(fiscalWorkflowBirth?{fiscalWorkflowBirth}:{}), inventoryMovementIds: ledger.map(row => row.id), paymentIntentIds,
               // Goes straight to the ERP journal NOTA; it is audit evidence, never financial identity.
               ...(options.taxClassificationNotice?.length ? { v3TaxClassificationNotice: options.taxClassificationNotice } : {}) }), createdAt: document.date });
         const paymentPosted = buildPaymentPostedPayload(document, { ...fiscalSourceMetadata, ...(returnAttempt?{fiscalReturnContract:returnContract(returnAttempt),tenant_id:returnAttempt.scope.tenantId,company_id:returnAttempt.scope.companyId,store_id:returnAttempt.scope.storeId,terminal_id:returnAttempt.scope.terminalId,device_id:returnAttempt.scope.deviceId}:{}), paymentIntentIds });

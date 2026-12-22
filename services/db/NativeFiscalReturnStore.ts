@@ -1,7 +1,7 @@
 import { fiscalNow } from './FiscalClock';
 import type { Transaction } from '../../types';
 import { createUuid } from '../../utils/uuid';
-import { assertReturnPreparation, assertReturnAdmission, buildReturnSource, returnContract, returnFiscalTime, returnJSON, sameReturn, returnNeed, type ReturnAttempt } from '../fiscal/FiscalReturnV1';
+import { assertReturnPreparation, assertReturnAdmission, buildReturnSource, returnWireTransaction, returnContract, returnFiscalTime, returnJSON, sameReturn, returnNeed, type ReturnAttempt } from '../fiscal/FiscalReturnV1';
 import { fiscalWorkflowScopeKey, type FiscalWorkflowCheckoutV2, type FiscalWorkflowScope } from '../fiscal/FiscalWorkflowV2Types';
 import type { DurableDocumentMutation, FinancialCommitInput } from './DatabaseAdapter';
 import { planFinancialNumbers } from './FinancialNumberReservation';
@@ -230,6 +230,7 @@ export async function consumeNativeFiscalReturn(sql: SQL, input: FinancialCommit
     const nc = events.find(e => e.eventType === 'SALES_CREDIT_NOTE_POSTED');
     returnNeed(nc?.eventId === a.financialEventId && sameReturn(nc.payload.fiscalReturnContract, returnContract(a)) && nc.payload.fiscalWorkflowBirth?.checkoutId === a.checkout!.checkoutId && sameReturn(nc.payload.inventoryMovementIds, p.inventoryMovementIds), 'FISCAL_RETURN_EVENT_MISMATCH');
     returnNeed(!events.some(e=>e.eventType==='WALLET_MOVEMENT_POSTED'),'FISCAL_RETURN_PAYMENT_INVALID');
+    returnNeed(sameReturn(nc?.payload.transaction, returnWireTransaction(source.document as Transaction)), 'FISCAL_RETURN_EVENT_MISMATCH');
     const payment = events.find(e => e.eventType === 'PAYMENT_POSTED');
     returnNeed(p.returnSnapshot.paymentCommands.length ? payment?.eventId === a.paymentEventId && sameReturn(payment.payload.fiscalReturnContract, returnContract(a)) && sameReturn(payment.payload.payments, p.returnSnapshot.paymentCommands) : !payment, 'FISCAL_RETURN_PAYMENT_INVALID');
     const ledger = input.documents.filter(d => d.collectionName === 'inventoryLedger');
