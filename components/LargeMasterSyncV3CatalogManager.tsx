@@ -194,7 +194,7 @@ export function V3CatalogPageView({ state, config, pricing }: {
                           else if (event.key === 'Home') focusAt(0);
                           else if (event.key === 'End') focusAt(page.rows.length - 1);
                         }}
-                        className="block w-full text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5b21f0]">
+                        className="block w-full appearance-none bg-transparent text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#5b21f0]">
                         <span className="block truncate text-[11.5px] font-extrabold tracking-[-0.01em] text-slate-900">{row.name}</span>
                         <span className="mt-0.5 block truncate text-[8.8px] font-semibold text-slate-400">
                           {row.sku || row.id}{row.barcode ? ` · ${row.barcode}` : ''} · {row.posCategoryLabel?.trim() ? `POS: ${row.posCategoryLabel.trim()}` : row.categoryId?.trim() || 'Sin categoría'}

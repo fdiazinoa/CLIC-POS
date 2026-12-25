@@ -143,7 +143,7 @@ function WebArticleFormatSelector(props: Props) {
     aria-modal="true"
     aria-label="Presentación de venta"
   >
-    <div className={`bg-white rounded-2xl p-6 w-full max-w-lg ${props.localPanel ? '[contain:paint] outline outline-2 outline-slate-500' : ''}`}>
+    <div className={`pos-light-controls bg-white rounded-2xl p-6 w-full max-w-lg ${props.localPanel ? '[contain:paint] outline outline-2 outline-slate-500' : ''}`}>
       <div className="flex justify-between items-center mb-4"><h2 className="font-bold text-lg">{props.itemName} · Presentación</h2>
         <button onClick={props.onClose} aria-label="Cerrar">✕</button></div>
       {formats.length === 0 && <p>No hay presentaciones habilitadas para esta variante.</p>}
