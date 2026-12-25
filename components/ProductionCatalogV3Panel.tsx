@@ -80,7 +80,7 @@ export default function ProductionCatalogV3Panel({ areas, actorId, contextKey = 
   };
   const disabled=!capable || !actorId || !areaId || !page || busy;
   const reset=()=>{staleRetries.current=0;invalidate();setCursors([null]);};
-  return <section aria-label="Artículos de producción V3" className="mb-6 rounded-2xl border border-slate-200 bg-white p-4">
+  return <section aria-label="Artículos de producción V3" className="pos-light-controls mb-6 rounded-2xl border border-slate-200 bg-white p-4">
     <h3 className="font-black">Artículos del centro · Catálogo ERP V3</h3>
     <p className="text-sm">Las asignaciones se confirman cuando el catálogo actualizado del ERP llega a esta caja.</p>
     <div className="my-3 flex flex-wrap gap-3">
