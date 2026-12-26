@@ -1,3 +1,5 @@
+import {LARGE_MASTER_SYNC_V3_SCHEMA_SQL} from '../services/db/LargeMasterSyncV3Schema';
+import {COMPANY_DISPATCH_ESCROW_SCHEMA} from '../services/db/CompanyDispatchEscrowStore';
 import {FINANCIAL_COUNTER_UPSERT_SQL} from '../services/db/FinancialNumberReservation';
 import {ARTICLE_FORMAT_RETAINED_UPSERT_SQL} from '../services/db/ArticleFormatFinancialRetention';
 import {V3_FINANCIAL_RETAINED_UPSERT_SQL} from '../services/db/LargeMasterSyncV3FinancialRetention';
@@ -17,7 +19,7 @@ const id=(n:number)=>`1abcdef0-abcd-4abc-8def-${String(n).padStart(12,'0')}`;
 const scope={tenantId:id(1),companyId:id(2),storeId:id(3),terminalId:id(4),deviceId:'synthetic'},key=fiscalWorkflowScopeKey(scope);
 export async function retirementFixture(identityCase:'lower'|'upper'='lower'){
  const identity=(n:number)=>identityCase==='upper'?id(n).toUpperCase():id(n);
- const sql=new DatabaseSync(':memory:');sql.exec('PRAGMA foreign_keys=ON;'+FISCAL_WORKFLOW_V2_SCHEMA+DURABLE_OUTBOX_SCHEMA_SQL+`CREATE TABLE documents(collection_name TEXT,doc_id TEXT,data TEXT,sort_order INTEGER,updatedAt TEXT,PRIMARY KEY(collection_name,doc_id));CREATE TABLE sync_queue(id TEXT PRIMARY KEY,type TEXT,payload TEXT,status TEXT);`+FISCAL_RETIREMENT_WRITER_SCHEMA);
+ const sql=new DatabaseSync(':memory:');sql.exec('PRAGMA foreign_keys=ON;'+LARGE_MASTER_SYNC_V3_SCHEMA_SQL+COMPANY_DISPATCH_ESCROW_SCHEMA+FISCAL_WORKFLOW_V2_SCHEMA+DURABLE_OUTBOX_SCHEMA_SQL+`CREATE TABLE documents(collection_name TEXT,doc_id TEXT,data TEXT,sort_order INTEGER,updatedAt TEXT,PRIMARY KEY(collection_name,doc_id));CREATE TABLE sync_queue(id TEXT PRIMARY KEY,type TEXT,payload TEXT,status TEXT);`+FISCAL_RETIREMENT_WRITER_SCHEMA);
  const bridge={query:async(q:string,v:any[]=[])=>({values:sql.prepare(q).all(...v)}),run:async(q:string,v:any[]=[])=>({changes:sql.prepare(q).run(...v)}),execute:async(q:string)=>{sql.exec(q);}};
  const adapter=new CapacitorSQLiteAdapter();Object.assign(adapter,{db:bridge,isReady:true});const store=adapter.fiscalWorkflowStore;
  const permit:any={schemaVersion:2,permitId:identity(10),transactionId:identity(11),nonce:'synthetic-nonce',createdAt:new Date(Date.now()-172800000).toISOString(),expiresAt:new Date(Date.now()-86400000).toISOString(),scope,issuerRnc:'101010101',environment:0,authorityHash:'a'.repeat(64),operationKind:'SALE',state:'PERMIT'};

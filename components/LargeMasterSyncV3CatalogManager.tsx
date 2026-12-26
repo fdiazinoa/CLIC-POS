@@ -5,6 +5,9 @@ import { LargeMasterSyncV3CatalogRead } from '../services/sync/LargeMasterSyncV3
 import { normalizeV3CategoryKey } from '../services/sync/LargeMasterSyncV3Categories';
 import type { V3CatalogArticle, V3CatalogPageRequest } from '../services/sync/LargeMasterSyncV3Types';
 import { createV3CatalogView, type V3CatalogViewState } from '../services/sync/LargeMasterSyncV3CatalogView';
+import type { LabelPrintModalItem } from './LabelPrintModal';
+
+const LabelPrintModal = React.lazy(() => import('./LabelPrintModal'));
 
 type ClassificationMasters = Pick<BusinessConfig, 'departments' | 'sections' | 'families' | 'brands' | 'posCategories'>;
 const classificationFields = [
@@ -48,8 +51,9 @@ const resolvedClassification = (row: V3CatalogArticle, key: typeof classificatio
   return { raw: id ? raw : undefined, id, name: syncedLabel || (id ? masters[index].get(id) : undefined) };
 };
 
-function ArticleDetail({ row, masters, pricing }: {
+function ArticleDetail({ row, masters, pricing, onPrintLabel }: {
   row: V3CatalogArticle; masters: ReadonlyArray<Map<string, string | undefined>>; pricing?: V3CatalogPricingContext;
+  onPrintLabel?: (row: V3CatalogArticle) => void;
 }) {
   const local = localStockOf(row); const erp = erpStockOf(row); const available = numeric(row.balance);
   const category = row.categoryId?.trim();
@@ -122,27 +126,34 @@ function ArticleDetail({ row, masters, pricing }: {
       <p><b className="block text-[9.5px] font-extrabold text-slate-600">Saldos informativos</b> ERP: último saldo sincronizado · Local: movimientos de la caja.</p>
     </div>
 
-    {/* Native disclosure keeps the full record readable without extra state or mutations. */}
-    <details className="mt-auto rounded-[10px] bg-[#5b21f0]">
-      <summary className="cursor-pointer list-none rounded-[10px] px-3 py-2.5 text-center text-[11px] font-black tracking-[0.03em] text-white marker:hidden [&::-webkit-details-marker]:hidden">
-        Ver ficha completa
-      </summary>
-      <dl className="mt-1 grid grid-cols-2 gap-2 rounded-[10px] bg-white px-3 py-2.5 text-[9.5px] [&>div]:min-w-0">
-        <div><dt className="font-bold text-slate-400">ID</dt><dd className="break-all font-extrabold text-slate-700">{row.id}</dd></div>
-        <div><dt className="font-bold text-slate-400">SKU</dt><dd className="break-all font-extrabold text-slate-700">{row.sku || 'Sin SKU'}</dd></div>
-        <div><dt className="font-bold text-slate-400">Código de barras</dt><dd className="break-all font-extrabold text-slate-700">{row.barcode || 'Sin código'}</dd></div>
-        <div><dt className="font-bold text-slate-400">Tipo</dt><dd className="break-all font-extrabold text-slate-700">{row.type || 'Sin tipo'}</dd></div>
-        <div><dt className="font-bold text-slate-400">Estado</dt><dd className="font-extrabold text-slate-700">{row.active ? 'Activo' : 'Inactivo'} · {row.sellable ? 'Vendible' : 'No vendible'}</dd></div>
-        <div><dt className="font-bold text-slate-400">Categoría ERP</dt><dd className="break-all font-extrabold text-slate-700">{category || 'Sin categoría'}</dd></div>
-        <div><dt className="font-bold text-slate-400">Precio de tarifa</dt><dd className="font-extrabold text-slate-700">{displayPrice(row.price, pricing?.currencySymbol)}</dd></div>
-        <div><dt className="font-bold text-slate-400">Saldos</dt><dd className="font-extrabold text-slate-700">Local {quantity(local)} · ERP {quantity(erp)} · Disponible {quantity(available)}</dd></div>
-      </dl>
-    </details>
+    <div className="mt-auto grid gap-2">
+      {onPrintLabel && <button type="button" onClick={() => onPrintLabel(row)}
+        className="rounded-[10px] border border-[#ddd0ff] bg-white px-3 py-2.5 text-center text-[11px] font-black tracking-[0.03em] text-[#5b21f0] hover:bg-[#f5f0ff]">
+        Imprimir etiqueta
+      </button>}
+      {/* Native disclosure keeps the full record readable without extra state or mutations. */}
+      <details className="rounded-[10px] bg-[#5b21f0]">
+        <summary className="cursor-pointer list-none rounded-[10px] px-3 py-2.5 text-center text-[11px] font-black tracking-[0.03em] text-white marker:hidden [&::-webkit-details-marker]:hidden">
+          Ver ficha completa
+        </summary>
+        <dl className="mt-1 grid grid-cols-2 gap-2 rounded-[10px] bg-white px-3 py-2.5 text-[9.5px] [&>div]:min-w-0">
+          <div><dt className="font-bold text-slate-400">ID</dt><dd className="break-all font-extrabold text-slate-700">{row.id}</dd></div>
+          <div><dt className="font-bold text-slate-400">SKU</dt><dd className="break-all font-extrabold text-slate-700">{row.sku || 'Sin SKU'}</dd></div>
+          <div><dt className="font-bold text-slate-400">Código de barras</dt><dd className="break-all font-extrabold text-slate-700">{row.barcode || 'Sin código'}</dd></div>
+          <div><dt className="font-bold text-slate-400">Tipo</dt><dd className="break-all font-extrabold text-slate-700">{row.type || 'Sin tipo'}</dd></div>
+          <div><dt className="font-bold text-slate-400">Estado</dt><dd className="font-extrabold text-slate-700">{row.active ? 'Activo' : 'Inactivo'} · {row.sellable ? 'Vendible' : 'No vendible'}</dd></div>
+          <div><dt className="font-bold text-slate-400">Categoría ERP</dt><dd className="break-all font-extrabold text-slate-700">{category || 'Sin categoría'}</dd></div>
+          <div><dt className="font-bold text-slate-400">Precio de tarifa</dt><dd className="font-extrabold text-slate-700">{displayPrice(row.price, pricing?.currencySymbol)}</dd></div>
+          <div><dt className="font-bold text-slate-400">Saldos</dt><dd className="font-extrabold text-slate-700">Local {quantity(local)} · ERP {quantity(erp)} · Disponible {quantity(available)}</dd></div>
+        </dl>
+      </details>
+    </div>
   </>;
 }
 
-export function V3CatalogPageView({ state, config, pricing }: {
+export function V3CatalogPageView({ state, config, pricing, onPrintLabel }: {
   state: V3CatalogViewState; config?: ClassificationMasters; pricing?: V3CatalogPricingContext;
+  onPrintLabel?: (row: V3CatalogArticle) => void;
 }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const rowButtons = useRef<Array<HTMLButtonElement | null>>([]);
@@ -216,7 +227,7 @@ export function V3CatalogPageView({ state, config, pricing }: {
           <aside id="v3-article-detail" role="region" aria-label={selected ? `Ficha de ${selected.name}` : 'Ficha del artículo'}
             className="flex min-h-0 flex-col gap-3 overflow-y-auto border-t border-[#e8edf5] bg-[#fbfcff] p-4 lg:border-l lg:border-t-0 lg:p-5">
             {selected
-              ? <ArticleDetail row={selected} masters={masters} pricing={pricing} />
+              ? <ArticleDetail row={selected} masters={masters} pricing={pricing} onPrintLabel={onPrintLabel} />
               : <p className="p-2 text-sm font-semibold text-slate-500">Selecciona un artículo de la lista para ver su ficha.</p>}
           </aside>
         </div>}
@@ -250,12 +261,38 @@ export default function LargeMasterSyncV3CatalogManager(props: {
     terminal?.config.erpBinding?.tenantId, terminal?.config.erpBinding?.companyId, terminal?.config.erpBinding?.storeId,
     defaultTariffId, allowedTariffIds, tariffs.map(row => row.id).sort(), terminal?.config.inventoryScope, props.warehouses]);
   const [catalogRevision, setCatalogRevision] = useState(0);
+  const [labelRequest, setLabelRequest] = useState<{
+    contextKey: string;
+    currencySymbol?: string;
+    items: LabelPrintModalItem[];
+  } | null>(null);
+  const labelConfig = useMemo(() => labelRequest?.currencySymbol
+    ? { ...props.config, currencySymbol: labelRequest.currencySymbol }
+    : props.config, [props.config, labelRequest?.currencySymbol]);
+  const openLabel = (row: V3CatalogArticle) => {
+    const labelCurrencySymbol = tariff?.currency ? currencySymbol : undefined;
+    setLabelRequest({
+      contextKey,
+      currencySymbol: labelCurrencySymbol,
+      items: [{
+        productId: row.id,
+        catalogItemId: row.id,
+        productName: row.name,
+        sku: row.barcode?.trim() || row.sku?.trim() || undefined,
+        price: labelCurrencySymbol ? row.price ?? undefined : undefined,
+        quantityReceived: 1,
+      }],
+    });
+  };
   useEffect(() => {
     const refresh = () => {
       view.cancel(); reader.current = undefined;
       setCursors([null]); setCatalogRevision(previous => previous + 1);
     };
-    const unsubscribe = subscribeLargeMasterSyncV3CatalogUpdates(refresh);
+    const unsubscribe = subscribeLargeMasterSyncV3CatalogUpdates(() => {
+      refresh();
+      setLabelRequest(null);
+    });
     window.addEventListener('v3ErpStockDisplayUpdated', refresh);
     return () => { unsubscribe(); window.removeEventListener('v3ErpStockDisplayUpdated', refresh); };
   }, [view]);
@@ -266,6 +303,7 @@ export default function LargeMasterSyncV3CatalogManager(props: {
     setFilters(previous => Object.keys(previous).length === 0 ? previous : {}); setCategory('ALL'); setTariffFilter('');
     setCursors(previous => previous.length === 1 && previous[0] === null ? previous : [null]);
     oldContext.current = contextKey;
+    setLabelRequest(null);
     return () => { view.cancel(); };
   }, [contextKey, view]);
   useEffect(() => {
@@ -409,7 +447,7 @@ export default function LargeMasterSyncV3CatalogManager(props: {
         view.cancel(); setFilters({}); setCategory('ALL'); setTariffFilter(''); setQuery(''); setCursors([null]);
       }} className="h-9 rounded-[10px] border border-[#e6ebf3] bg-white px-3 text-[10px] font-black text-slate-600 hover:bg-slate-50">Limpiar filtros</button>
     </div>}
-    <V3CatalogPageView state={visible} config={props.config}
+    <V3CatalogPageView state={visible} config={props.config} onPrintLabel={props.terminalId ? openLabel : undefined}
       pricing={{ tariffName: tariff?.name, currency: tariff?.currency, currencySymbol, warehouseName: warehouse?.name }} />
     <footer className="flex items-center justify-between gap-3 border-t border-[#e8edf5] bg-white px-4 py-2">
       <p className="text-[10px] font-bold text-slate-400">
@@ -429,5 +467,11 @@ export default function LargeMasterSyncV3CatalogManager(props: {
         }} className="inline-flex h-9 items-center rounded-lg border border-[#e8edf5] px-2.5 text-[10px] font-black text-slate-600 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40">Siguiente</button>
       </nav>
     </footer>
+    {labelRequest?.contextKey === contextKey && <React.Suspense fallback={null}>
+      <LabelPrintModal isOpen onClose={() => setLabelRequest(null)} config={labelConfig}
+        items={labelRequest.items} sourceTitle="Maestro de Artículos"
+        terminalId={props.terminalId} labelCatalogTerminalId={props.terminalId} defaultQuantityMode="FIXED"
+        omitMissingSalePrice />
+    </React.Suspense>}
   </section>;
 }
