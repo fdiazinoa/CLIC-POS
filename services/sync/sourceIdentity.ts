@@ -67,7 +67,7 @@ const normalizeTransactionItems = (items: CartItem[]): CartItem[] => {
             ...item,
             price,
             quantity,
-            originalPrice: effectiveOriginalPrice,
+            originalPrice: item.tariffConversion ? originalPrice : effectiveOriginalPrice,
             discountAmount: item.adjustmentSource === 'MANUAL_PRICE_OVERRIDE' ? undefined : derivedDiscountAmount ?? item.discountAmount,
             discountRate: item.adjustmentSource === 'MANUAL_PRICE_OVERRIDE' ? undefined : derivedDiscountRate ?? item.discountRate,
             netAmount,

@@ -3,12 +3,13 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { LARGE_MASTER_SYNC_V3_SCHEMA_SQL, ensureLargeMasterSyncV3ContractColumns, backfillLargeMasterSyncV3Categories } from '../services/db/LargeMasterSyncV3Schema';
 import { LargeMasterSyncV3SqliteStore } from '../services/db/LargeMasterSyncV3SqliteStore';
+import type { V3OperationalCategory } from '../services/sync/LargeMasterSyncV3Categories';
 import { buildPosCategoryIdentity, reconcileBoundV3PosCategories } from '../utils/posCategoryIdentity';
 
 const id = '58b57216-a283-42d0-8da7-de60560a5d0b';
 const synthetic = [{ id: 'Bebidas', name: 'Bebidas', code: 'BEB', color: '#123456', isActive: true }];
 const native = [{ key: id, label: 'Bebidas' }];
-const identity = (categories = synthetic, metadata = native) => buildPosCategoryIdentity(reconcileBoundV3PosCategories(categories, metadata));
+const identity = (categories = synthetic, metadata: V3OperationalCategory[] = native) => buildPosCategoryIdentity(reconcileBoundV3PosCategories(categories, metadata));
 
 test('bound native identity reconciles only synthetic setup metadata without mutating it', () => {
   const before = JSON.stringify({ synthetic, native });
@@ -39,6 +40,24 @@ test('missing, ambiguous, contradictory and out-of-scope metadata never grant th
   assert.equal(identity(synthetic, []).canonicalize('Bebidas'), 'bebidas');
 });
 
+test('same-label legacy metadata yields to a single explicit identity and never hides conflicting labels', () => {
+  const explicit = { ...native[0], hasExplicitId: true };
+  const legacy = { key: 'bebidas', label: 'Bebidas', hasExplicitId: false };
+  const article = { posCategoryId: id, category: 'Bebidas' };
+  for (const metadata of [[legacy, explicit], [explicit, legacy]]) {
+    const lookup = identity(synthetic, metadata);
+    const allowed = new Set([lookup.canonicalize('Bebidas')]);
+    assert.deepEqual([...allowed], [id]);
+    assert.equal(lookup.isProductAllowed(article, allowed), true);
+    assert.equal(lookup.isProductAllowed({ ...article, posCategoryId: 'foreign' }, allowed), false);
+  }
+  for (const metadata of [[explicit, { ...legacy, hasExplicitId: true }],
+    [explicit, { ...legacy, hasExplicitId: undefined }],
+    [explicit, { ...legacy, key: id, label: 'Postres' }]]) {
+    assert.equal(identity(synthetic, metadata).canonicalize('Bebidas'), 'bebidas');
+  }
+});
+
 test('configured real identities and contradictory aliases remain authoritative regardless of ordering', () => {
   const real = { ...synthetic[0], id: 'configured-real-id' };
   assert.deepEqual(reconcileBoundV3PosCategories([real], native), [real]);
@@ -62,10 +81,10 @@ test('reconciled selection drives native SQL by UUID and preserves financial/sto
     db.exec(`INSERT INTO master_v3_tariffs VALUES(315,'tariff','T','Tariff','DOP',1,'{"id":"tariff","active":true}');
       INSERT INTO master_v3_tariffs VALUES(315,'other','OTHER','Other','DOP',1,'{"id":"other","active":true}');`);
     const insert=db.prepare(`INSERT INTO master_v3_articles(sync_version,article_id,sku,description,taxable,tax_ids_json,category_id,active,sellable,record_json) VALUES(315,?,?,?,1,?, ?,1,1,?)`);
-    const prices:Record<string,number>={'182':275,'183':150,'184':140,'395':260,'396':210,'397':110,'BEB-003':85,foreign:85};
+    const prices:Record<string,number>={'182':275,'183':150,'184':140,'395':260,'396':210,'397':110,'BEB-003':85,legacy:65,foreign:85};
     for (const [sku,price] of Object.entries(prices)) {
-      const record={id:sku,sku,name:'Agua',category:'Bebidas',posCategoryId:sku==='foreign'?'foreign-category':id,price,taxIds:['ITBIS18','SERVICE10'],stock:-3};
-      insert.run(sku,sku,'Agua',JSON.stringify(record.taxIds),record.posCategoryId,JSON.stringify(record));
+      const record={id:sku,sku,name:'Agua',category:'Bebidas',posCategoryId:sku==='legacy'?undefined:sku==='foreign'?'foreign-category':id,price,taxIds:['ITBIS18','SERVICE10'],stock:-3};
+      insert.run(sku,sku,'Agua',JSON.stringify(record.taxIds),record.posCategoryId ?? null,JSON.stringify(record));
       db.prepare('INSERT INTO master_v3_prices VALUES(315,?,?,?)').run(sku,sku==='foreign'?'other':'tariff',price);
       db.prepare("INSERT INTO master_v3_inventory_balances VALUES(?, 'warehouse',-3,0,0,'unchanged')").run(sku);
     }
@@ -80,13 +99,23 @@ test('reconciled selection drives native SQL by UUID and preserves financial/sto
     const before=JSON.stringify(['master_v3_articles','master_v3_prices','master_v3_inventory_balances'].map(table=>db.prepare(`SELECT * FROM ${table}`).all()));
     const version={syncId:'active',syncVersion:315,contractVersion:2};
     const metadata=await store.getOperationalCategories(version,'tariff');
-    assert.deepEqual(metadata.map(category=>[category.key,category.label]),[[id,'Bebidas']]);
+    assert.deepEqual(metadata,[
+      {key:id,label:'Bebidas',hasExplicitId:true},
+      {key:'bebidas',label:'Bebidas',hasExplicitId:false},
+    ]);
     const lookup=identity(synthetic,metadata);
     const filter=lookup.selectionFilter('Bebidas');
     const rows=await store.searchOperationalArticles(version,'Agua',filter,60);
-    assert.deepEqual(rows.map(row=>row.sku).sort(),['182','183','184','395','396','397','BEB-003']);
-    assert.deepEqual(await store.searchOperationalArticles(version,'Agua',identity(synthetic,[]).selectionFilter('Bebidas'),60),[]);
+    assert.deepEqual(rows.map(row=>row.sku).sort(),['182','183','184','395','396','397','BEB-003','legacy']);
+    assert.deepEqual((await store.searchOperationalArticles(version,'Agua',identity(synthetic,[]).selectionFilter('Bebidas'),60)).map(row=>row.sku),['legacy']);
     assert.deepEqual((await store.searchOperationalArticles(version,'BEB-003',filter,60)).map(row=>row.sku),['BEB-003']);
     assert.equal(JSON.stringify(['master_v3_articles','master_v3_prices','master_v3_inventory_balances'].map(table=>db.prepare(`SELECT * FROM ${table}`).all())),before);
+
+    insert.run('literal','literal','Agua','[]','bebidas',JSON.stringify({id:'literal',category:'Bebidas',posCategoryId:'bebidas'}));
+    db.prepare('INSERT INTO master_v3_prices VALUES(315,?,?,?)').run('literal','tariff',100);
+    await backfillLargeMasterSyncV3Categories(bridge);
+    const ambiguous = await store.getOperationalCategories(version,'tariff');
+    assert.deepEqual(ambiguous,[metadata[0],{...metadata[1],hasExplicitId:true}]);
+    assert.equal(identity(synthetic,ambiguous).canonicalize('Bebidas'),'bebidas');
   } finally { db.close(); }
 });

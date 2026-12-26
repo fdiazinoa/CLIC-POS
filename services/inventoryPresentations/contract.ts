@@ -1,4 +1,6 @@
 import Decimal from 'decimal.js';
+import type { V3TariffConversion } from '../../types';
+import { assertV3TariffConversion, readV3TariffFxQuote } from '../sync/LargeMasterSyncV3TariffFx';
 
 export const INVENTORY_PRESENTATIONS_CONTRACT='INVENTORY_PRESENTATIONS_V1' as const;
 export type PresentationPrice=number|string;
@@ -73,7 +75,7 @@ export async function validateInventoryPresentationMaster(value:unknown,expected
  const {masterRevision,...body}=m;need(await inventoryPresentationRevision(body)===masterRevision,'INVENTORY_PRESENTATION_MASTER_HASH_INVALID');
  return JSON.parse(JSON.stringify(m)) as InventoryPresentationMaster;
 }
-export async function validateInventoryPresentation(line:{quantity:number;price:PresentationPrice;originalPrice?:PresentationPrice;inventoryPresentation:unknown},input:unknown):Promise<InventoryPresentation>{
+export async function validateInventoryPresentation(line:{quantity:number;price:PresentationPrice;originalPrice?:PresentationPrice;inventoryPresentation:unknown;tariffConversion?:V3TariffConversion},input:unknown):Promise<InventoryPresentation>{
  line={...line,inventoryPresentation:JSON.parse(canonicalPresentationJson(line.inventoryPresentation))};
  const master=await validateInventoryPresentationMaster(input),p=line.inventoryPresentation;
  need(exact(p,['schemaVersion','itemId','variantId','format','commercialQuantity','baseQuantity','tariffId','masterRevision']),'INVENTORY_PRESENTATION_INVALID');const descriptor=p as Record<string,any>;
@@ -82,6 +84,13 @@ export async function validateInventoryPresentation(line:{quantity:number;price:
  need(format?.active===true&&format.allowSale===true,'INVENTORY_PRESENTATION_SALE_NOT_ALLOWED');
  need(canonicalPresentationJson(descriptor.format)===canonicalPresentationJson(presentationFormatSnapshot(format!)),'INVENTORY_PRESENTATION_SNAPSHOT_INVALID');
  need(descriptor.commercialQuantity===line.quantity&&typeof descriptor.baseQuantity==='number'&&descriptor.baseQuantity===presentationBaseQuantity(line.quantity,format!.factor),'INVENTORY_PRESENTATION_BASE_MISMATCH');
- need(decimal(line.originalPrice??line.price).eq(presentationUnitPrice(format!,descriptor.tariffId,master)),'INVENTORY_PRESENTATION_PRICE_MISMATCH');
+ const commercialPrice=presentationUnitPrice(format!,descriptor.tariffId,master);
+ if(line.tariffConversion){
+  const {currency,baseCurrency,rate,source}=line.tariffConversion;
+  const quote=readV3TariffFxQuote({currency:'USD',fxQuote:{currency,baseCurrency,rate,source}})!;
+  const unitPrice=Number(master.basePrices.find(row=>row.tariffId===descriptor.tariffId)!.price);
+  assertV3TariffConversion({ ...line, price: Number(line.price), originalPrice: Number(line.originalPrice??line.price) },
+   {...quote,sourceUnitPrice:unitPrice,sourceCommercialPrice:commercialPrice});
+ }else need(decimal(line.originalPrice??line.price).eq(commercialPrice),'INVENTORY_PRESENTATION_PRICE_MISMATCH');
  return JSON.parse(JSON.stringify(descriptor)) as InventoryPresentation;
 }

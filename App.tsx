@@ -177,6 +177,7 @@ import {
 import { currencyScheduleExecutor } from './services/currency/CurrencyService';
 import { productImageCacheService } from './services/sync/ProductImageCacheService';
 import { posCloudStagingService } from './services/sync/PosCloudStagingService';
+import { withoutZSales, zSalesOutput, zSalesRole } from './utils/zSalesOutput';
 import { buildNativeZReportContent } from './services/recovery/NativeZReport';
 import { calculateZReportStats } from './utils/analytics';
 import { buildServiceTypeReport } from './utils/orderServiceType';
@@ -482,7 +483,7 @@ import {
   resolveRegisterErpTerminalId,
   resolveRegisterTerminalCode,
 } from './services/sync/erpRegisterResponse';
-import { clearStoredSyncToken, readTerminalCredentials, saveTerminalCredentialsSync } from './services/sync/TerminalCredentialStore';
+import { clearStoredSyncToken, projectBootCredentials, readTerminalCredentials, saveTerminalCredentialsSync } from './services/sync/TerminalCredentialStore';
 import {
   clearPersistedTerminalAuthorizationBlock,
   isDeviceExplicitlyAuthorizedByBootstrap,
@@ -2610,6 +2611,7 @@ const AppContent: React.FC = () => {
 
       let asyncRequestSequence = 0;
       const asyncMethods = new Set([
+        'printZpl',
         'printEscPos',
         'printEscpos',
         'printRaw',
@@ -2680,6 +2682,8 @@ const AppContent: React.FC = () => {
         ...(runtimeWindow.ClicPOSNativePrinter || {}),
         platform: 'android',
         validateDgiiRnc: (payload: unknown) => call('validateDgiiRnc', payload),
+        ...(typeof runtimeWindow.AndroidPrinter.printZpl === 'function'
+          ? { printZpl: (payload: unknown) => call('printZpl', payload) } : {}),
         printEscPos: (payload: unknown) => call('printEscPos', payload),
         printEscpos: (payload: unknown) => call('printEscpos', payload),
         printRaw: (payload: unknown) => call('printRaw', payload),
@@ -7350,26 +7354,11 @@ const AppContent: React.FC = () => {
         const storedDeviceId = await resolveOrCreatePersistentDeviceId();
         setDeviceId(storedDeviceId);
         const persistedTerminalCredentials = await readTerminalCredentials();
-        if (
-          persistedTerminalCredentials.terminalId ||
-          persistedTerminalCredentials.deviceToken ||
-          persistedTerminalCredentials.syncToken
-        ) {
-          saveTerminalCredentialsSync({
-            ...persistedTerminalCredentials,
-            deviceId: persistedTerminalCredentials.deviceId || storedDeviceId,
-            tenantId: persistedTerminalCredentials.tenantId || persistedTerminalCredentials.erpTenantId || localStorage.getItem('clic_tenant_id') || null,
-          });
-          console.info('terminal_credentials_loaded_from_persistent_storage', {
-            terminalId: persistedTerminalCredentials.terminalId || null,
-            deviceId: persistedTerminalCredentials.deviceId || storedDeviceId,
-            deviceTokenPresent: Boolean(persistedTerminalCredentials.deviceToken),
-            syncTokenPresent: Boolean(persistedTerminalCredentials.syncToken),
-          });
+        if (!projectBootCredentials(persistedTerminalCredentials, storedDeviceId)) {
+          throw new Error('SYNC_BINDING_RECOVERY_CONFLICT');
         }
         const restoredPersistentOperationalIdentity = restorePersistentOperationalIdentity(
-          persistedTerminalCredentials as Record<string, any>,
-          storedDeviceId
+          persistedTerminalCredentials, storedDeviceId
         );
 
         const persistedTenantId = (localStorage.getItem('clic_tenant_id') || '').trim();
@@ -11980,12 +11969,13 @@ const AppContent: React.FC = () => {
       getEffectiveFiscalComplianceConfig(config,terminal.config).mode,getDefaultFiscalProvider(config,terminal.config)]));
   useEffect(() => {
     if (!LARGE_MASTER_SYNC_V3_CANDIDATE_ENABLED) return;
-    return attachFiscalStatusLifecycle({runAutomatic:async()=>{
+    return attachFiscalStatusLifecycle({runAutomatic:async(idleSync=false,stillIdle?:()=>boolean)=>{
       const terminal=(config.terminals || []).find(row=>row.config?.currentDeviceId===deviceId);
       if(terminal&&getEffectiveFiscalComplianceConfig(config,terminal.config).mode==='ECF'&&getDefaultFiscalProvider(config,terminal.config)==='MSELLER')
         await fiscalWorkflowV2Client.discover().catch(()=>undefined);
       void fiscalWorkflowV2Client.prepareOfflineAuthority().catch(()=>undefined);
-      await fiscalWorkflowV2Client.prefetch().catch(()=>undefined);await fiscalWorkflowV2Client.runRound();await fiscalStatusWorker.runAutomatic();},dispose:()=>{fiscalWorkflowV2Client.invalidate();fiscalStatusWorker.dispose();}},{
+      await (idleSync ? fiscalWorkflowV2Client.prefetchOnIdleSync(stillIdle) : fiscalWorkflowV2Client.prefetch()).catch(()=>undefined);
+      await fiscalWorkflowV2Client.runRound();await fiscalStatusWorker.runAutomatic();},dispose:()=>{fiscalWorkflowV2Client.invalidate();fiscalStatusWorker.dispose();}},{
       hydrated:isDataLoaded&&fiscalHistoryHydrated&&isSecurityLoaded,
       online:()=>navigator.onLine,addOnline:listener=>window.addEventListener('online',listener),removeOnline:listener=>window.removeEventListener('online',listener),
       addTransactionsUpdated:listener=>window.addEventListener('transactionsUpdated',listener),
@@ -13193,6 +13183,10 @@ const AppContent: React.FC = () => {
         console.log(`🖨️ Cierre Z ${newZReport.sequenceNumber}: enviando impresión automática a la impresora de tickets.`);
         try {
           const printed = await ThermalPrinterService.printZReport(newZReport, hiddenModules, config, {
+            sales: zSalesOutput({
+              config, terminalId: getCurrentTerminal()?.id === terminalId ? terminalId : undefined,
+              role: zSalesRole(currentUser, roles, users), users,
+            }, 'print', terminalTransactions),
             terminalId,
             preferredPrinterId,
             jobType: 'TICKET',
@@ -13210,7 +13204,7 @@ const AppContent: React.FC = () => {
       if (shouldEmailZReport && zReportRecipients) {
         const emailResult = await sendZReportEmailViaErp({
           recipients: zReportRecipients,
-          report: newZReport,
+          report: withoutZSales(newZReport),
           config,
         });
         if (emailResult.success) {
@@ -14863,6 +14857,7 @@ const AppContent: React.FC = () => {
       case 'SETTINGS':
         return (
           <Settings
+            salesTerminalId={getCurrentTerminal()?.id}
             config={config}
             onOpenAttendance={() => setCurrentView('ATTENDANCE')}
             users={users}
@@ -14949,6 +14944,7 @@ const AppContent: React.FC = () => {
       case 'SETTINGS_SYNC':
         return (
           <Settings
+            salesTerminalId={getCurrentTerminal()?.id}
             config={config}
             onOpenAttendance={() => setCurrentView('ATTENDANCE')}
             users={users}
@@ -15174,6 +15170,8 @@ const AppContent: React.FC = () => {
 
           return (
             <ZReportDashboard
+              salesTerminalId={getCurrentTerminal()?.id}
+              users={users}
               transactions={terminalTransactions}
               cashMovements={terminalMovements}
               collections={collections}

@@ -1,3 +1,4 @@
+import { salesEmptyText, salesRowLabel, salesRowStats, type ZSalesOutput } from '../../utils/zSalesOutput';
 import { formatItemLabelPrice, type ItemLabelPrice } from '../../utils/itemLabelPrice';
 import {returnSettlementLines} from '../fiscal/ReturnSettlementPresentation';
 import type { CouponIssuanceEnvelope } from '../coupons/CouponIssuanceClient';
@@ -1015,7 +1016,8 @@ export const buildEscPosSubtotalPayload = (
 export const buildEscPosZReportPayload = (
   report: ZReport,
   hiddenModules: string[] = [],
-  config?: BusinessConfig
+  config?: BusinessConfig,
+  sales: ZSalesOutput = []
 ): string | null => {
   if (!report) return null;
 
@@ -1136,6 +1138,17 @@ export const buildEscPosZReportPayload = (
     pushPair(chunks, 'Devoluciones', `${report.stats.returnsCount || 0}`, width);
     pushPair(chunks, 'Monto Dev.', formatMoney(currencySymbol, report.stats.returnsTotal || 0), width);
     pushPair(chunks, 'Descuentos', formatMoney(currencySymbol, report.stats.discountsTotal || 0), width);
+  }
+
+  for (const { label, rows } of sales) {
+    chunks.push(divider(width));
+    pushTextLines(chunks, splitLines(label.toUpperCase(), width));
+    if (!rows?.length) pushTextLines(chunks, splitLines(salesEmptyText(rows), width));
+    for (const row of rows || []) {
+      pushTextLines(chunks, splitLines(salesRowLabel(row), width));
+      pushTextLines(chunks, splitLines(salesRowStats(row), width));
+      pushPair(chunks, 'Venta neta', formatMoney(currencySymbol, row.netSales), width);
+    }
   }
 
   if (enabledSections.has('SELLER_SUMMARY')) {

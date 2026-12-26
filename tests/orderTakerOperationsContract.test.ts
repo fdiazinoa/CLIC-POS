@@ -9,7 +9,7 @@ const settingsSource = readFileSync(new URL('../components/Settings.tsx', import
 
 test('guardar pedido no depende de jornada ni documento fiscal en ORDER_TAKER', () => {
   assert.match(posSource, /if \(isOrderTakerMode\) return true;[\s\S]*isSessionExpired/);
-  assert.match(posSource, /if \(validateFiscal && !isOrderTakerMode\) \{\s*const validation = validateTerminalDocument/);
+  assert.match(posSource, /if\s*\(validateFiscal\s*&&\s*!isOrderTakerMode\)\s*\{\s*const validation\s*=\s*validateTerminalDocument/);
   assert.match(posSource, /\[ORDER_TAKER_SAVE_FAILED\]/);
   assert.match(posSource, /La mesa permanece abierta/);
 });
@@ -41,8 +41,15 @@ test('ORDER_TAKER oculta y bloquea cierres financieros', () => {
 });
 
 test('ORDER_TAKER no consulta ni muestra estado fiscal', () => {
-  assert.match(posSource, /if \(isOrderTakerMode \|\| isFiscalModeDisabled\)/);
-  assert.match(posSource, /\{!isOrderTakerMode && !isFiscalModeDisabled && \(/);
+  const check = posSource.indexOf('const checkFiscalStatus =');
+  const query = posSource.indexOf('fiscalWorkflowV2Client.checkoutFiscalStatus(type)', check);
+  assert.ok(check >= 0 && query > check);
+  const beforeQuery = posSource.slice(check, query);
+  assert.match(beforeQuery, /if \(isOrderTakerMode \|\| isFiscalModeDisabled\) \{\s*setStatus\(null\);\s*setFiscalStatus\(\{[^}]*\}\);\s*return;\s*\}/);
+  assert.doesNotMatch(beforeQuery, /await\s+(?:db\.|fiscalWorkflowV2Client\.)/);
+  const badges = posSource.match(/<FiscalStatusBadge\b[^>]*\/>/g) ?? [];
+  assert.equal(badges.length, 3);
+  for (const badge of badges) assert.match(badge, /visible=\{!isOrderTakerMode && !isFiscalModeDisabled\}/);
 });
 
 test('la vista vertical mantiene acciones y Guardar pedido en el ticket', () => {
