@@ -51,7 +51,7 @@ test('payment authority check executes before every integrated provider intent w
   assert.ok(start > 0 && end > start);
   let intents = 0; let providerCalls = 0; let fenceReleases = 0; let checks = 0;
   const context = createContext({
-    resolvePaymentMethodForEntry: () => ({}), resolveGatewayIntegrationForPayment: () => ({ provider: 'AZUL' }),
+    voluntaryTip: 0, resolvePaymentMethodForEntry: () => ({}), resolveGatewayIntegrationForPayment: () => ({ provider: 'AZUL' }),
     roundToTwo: (n: number) => n, selectedCurrency: { rate: 1 }, baseCurrency: { code: 'DOP' },
     calculateGatewayTaxAmount: () => 0, createAzulOrderNumber: () => 'test',
     beforePaymentEffects: async () => () => { fenceReleases++; },
@@ -94,10 +94,11 @@ test('production checkout guard blocks sales and refunds before non-V3 payment e
   try {
     (dbAdapter as any).getCollection = async (name: string) => name === 'fiscalRanges' ? [lot] : [];
     (dbAdapter as any).saveCollection = async () => { writes++; };
-    const context = createContext({ db, useRef: () => ({current:null}), useState:()=>[null,()=>{}], useEffect: () => {}, showPaymentModal:false, activeTable:null, isOrderTakerMode: false, isFiscalModeDisabled: false,
+    const context = createContext({ db, dbAdapter: { readDispatchPendingCheckout: async () => null },
+      dispatchProjection: null, recordCheckoutDiagnostic: () => {}, onUpdateCart: undefined, activeTerminalId: terminalId, useRef: () => ({current:null}), useState:()=>[null,()=>{}], useEffect: () => {}, showPaymentModal:false, activeTable:null, isOrderTakerMode: false, isFiscalModeDisabled: false,
       activeTerminalConfig: { erpTerminalId: terminalId, fiscal: { mode: 'LEGACY_B', enabled: true } },
       processedCart: [{ quantity: 1 }], requiredSaleFiscalType: 'B02', terminalId,
-      fiscalCompliance: { mode: 'LEGACY_B' }, fiscalWorkflowV2Client: {},
+      fiscalCompliance: { mode: 'LEGACY_B' }, fiscalWorkflowV2Client: { pendingCheckoutInfo: async () => null },
       isTerminalFiscalReceiptRequired: (terminal: any) => terminal?.fiscal?.mode !== 'NONE',
       resolveCreditNoteFiscalCode: () => 'B04', v3Operational: null, cart: [],
       activeV3Reservation: null, hasV3ReservationCart: false, selectedCustomer: undefined,
@@ -107,7 +108,10 @@ test('production checkout guard blocks sales and refunds before non-V3 payment e
       { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText).runInContext(context);
     for (const quantities of [[1], [-1], [1, -1]]) {
       context.processedCart = quantities.map(quantity => ({ quantity }));
-      await assert.rejects(context.before(), /lote fiscal/);
+      const type = quantities.some(quantity => quantity > 0) ? 'B02' : 'B04';
+      await assert.rejects(context.before(), {
+        message: `Esta caja no tiene un rango ${type} vigente y disponible. Sincroniza la caja o consulta al supervisor.`,
+      });
     }
     assert.equal(writes, 0); assert.equal(fences, 0);
     context.isFiscalModeDisabled = true;
