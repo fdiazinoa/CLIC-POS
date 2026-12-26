@@ -255,7 +255,7 @@ test('candidate 304 and already-applied events retain original no-payload protoc
   for (const cached of [false, true]) {
     const f = await fixture();
     if (cached) f.storage.setItem('clic_pos_config_push_v2_state', JSON.stringify({
-      bindingKey: JSON.stringify(['tenant', terminalId, null, 'device', auth]),
+      bindingKey: JSON.stringify(['tenant', terminalId, null, null, 'device', auth]),
       versionHash: 'hash', domainVersions: { inventory: 1 }, inFlight: null }));
     const { result, calls, acks } = await f.run(['inventory'], {}, {}, () => new Response(null, { status: 304 }));
     assert.equal(result.applied, 1);

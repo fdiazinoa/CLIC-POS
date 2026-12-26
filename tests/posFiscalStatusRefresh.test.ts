@@ -1,3 +1,4 @@
+import { getFiscalCheckoutReserveIssue } from '../utils/fiscal/fiscalHelpers';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -9,7 +10,7 @@ import { dbAdapter } from '../services/db';
 // Execute the production effect unchanged. Model React dependency comparison;
 // mock only collection reads and state setters, never fiscal allocation logic.
 const source = readFileSync(new URL('../components/POSInterface.tsx', import.meta.url), 'utf8');
-const checkIndex = source.indexOf('const checkFiscalStatus = async () => {');
+const checkIndex = source.indexOf('const checkFiscalStatus = async (isCurrent: () => boolean) => {');
 assert.ok(checkIndex >= 0);
 const start = source.lastIndexOf('   useEffect(() => {', checkIndex);
 const end = source.indexOf('   const fiscalReserveAlert = useMemo(', checkIndex);
@@ -30,6 +31,9 @@ const harness = () => {
   let displayedStatus: any;
   let reads = 0;
   const context = createContext({
+    window: new EventTarget(), measureSettingsReturnQa: (_label: string, run: () => unknown) => run(),
+    fiscalCheckScope: terminalId, currentFiscalCheckScope: { current: terminalId }, getFiscalCheckoutReserveIssue,
+    v3Operational: false, usesDelegatedEcf: false, fiscalCompliance: { mode: 'LEGACY_B' }, showPaymentModal: false,
     requiredSaleFiscalType: 'B02', terminalId, isFiscalModeDisabled: false, isOrderTakerMode: false,
     activeTerminalConfig: { fiscal: { fiscalAllocations: [], fiscalRanges: [] } },
     db: {

@@ -9,12 +9,13 @@ const apiSyncSource = readFileSync(new URL('../services/sync/ApiSyncAdapter.ts',
 const backgroundSyncSource = readFileSync(new URL('../services/sync/BackgroundSyncManager.ts', import.meta.url), 'utf8');
 const syncSettingsSource = readFileSync(new URL('../components/SyncSettings.tsx', import.meta.url), 'utf8');
 
-test('the input paints immediately and catalog filtering is debounced independently', () => {
+test('the input paints immediately and other layouts keep debounced catalog filtering', () => {
   assert.doesNotMatch(posSource, /useDeferredValue\(searchTerm\)/);
   assert.match(posSource, /setSearchTerm\(value\)/);
   assert.match(posSource, /setCatalogSearchQuery\(searchTerm\)/);
   assert.match(posSource, /}, 175\)/);
-  assert.match(posSource, /normalizeSearchToken\(catalogSearchQuery\)/);
+  assert.match(posSource, /const liveCatalogSearchQuery = usesSupermarketLayout \? searchTerm : catalogSearchQuery/);
+  assert.match(posSource, /normalizeSearchToken\(liveCatalogSearchQuery\)/);
   assert.doesNotMatch(posSource, /onInput=\{\(e\) => setSearchTerm/);
 });
 

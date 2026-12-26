@@ -1,3 +1,4 @@
+import { normalizeZSalesReportOptions } from './zSalesReports';
 import type { ErpLoyaltyPolicyVersion } from '../types';
 import { normalizeCategoryOption } from './categoryOptions';
 import { mergeTerminalPosOptions } from './terminalPosOptions';
@@ -305,7 +306,8 @@ const readErpSessionNumber = (erpSession: Record<string, unknown>, camel: string
 const mergeWorkflowSessionFromErpConfig = (
   templateSession: TerminalConfig['workflow']['session'],
   erpSession: Record<string, unknown>,
-  posShapeSessionPatch: Record<string, unknown>
+  posShapeSessionPatch: Record<string, unknown>,
+  salesOptions: unknown,
 ): TerminalConfig['workflow']['session'] => {
   const merged: TerminalConfig['workflow']['session'] = {
     ...templateSession,
@@ -329,6 +331,10 @@ const mergeWorkflowSessionFromErpConfig = (
   if (bsh !== undefined) {
     merged.businessStartHour = Math.max(0, Math.min(23, Math.floor(bsh)));
   }
+
+  // Never inherit reporting rights from another terminal used as a template.
+  if (salesOptions === undefined) delete merged.zSalesReports;
+  else merged.zSalesReports = normalizeZSalesReportOptions(salesOptions);
 
   const autoPrint = erpSession.autoPrintZReport ?? erpSession.auto_print_z_report;
   if (typeof autoPrint === 'boolean') {
@@ -2546,6 +2552,19 @@ export const applyTerminalConfigSnapshot = (
   const proof = options.catalogBindingProof;
   const trustedProof = proof && [proof.terminalId, proof.tenantId, proof.companyId, proof.deviceId]
     .every((value, index) => value === expected[index]);
+  // An explicit ERP session replaces prior choices. Partial updates without
+  // that scope retain only the same register's policy.
+  const salesIdentity = snapshotSource === 'cached_snapshot' ? asObject(cached) : incomingRaw;
+  const salesScopes = [salesIdentity, asObject(effectiveResolved.identity), asObject(effectiveResolved.terminal)];
+  const salesIdentityMismatch = salesScopes.some(record => identityKeys.some((keys, index) => {
+    const target = index === 0 ? binding?.terminalId || canonicalFiscalTerminalId : expected[index];
+    return target && (keys.some(key => Object.hasOwn(record, key) && record[key] !== target)
+      || (index === 0 && record !== salesIdentity && Object.hasOwn(record, 'id') && record.id !== target));
+  }));
+  const salesOptions = salesIdentityMismatch ? undefined
+    : Object.hasOwn(effectiveFallbackConfig, 'session') ? fallbackSession.zSalesReports
+    : Object.hasOwn(fallbackWorkflowSessionPatch, 'zSalesReports') ? fallbackWorkflowSessionPatch.zSalesReports
+    : existingTerminal?.workflow?.session?.zSalesReports;
   const preserveCatalog = options.preserveOmittedOperationalScopes && exactExistingBinding && !freshConflict
     && (freshComplete || trustedProof) && !explicitCatalog && !freshGroupsPresent;
   const freshGroupCatalog = freshCatalogs.find(catalog => ['product_groups', 'productGroups', 'groups']
@@ -2911,7 +2930,8 @@ export const applyTerminalConfigSnapshot = (
       session: mergeWorkflowSessionFromErpConfig(
         terminalTemplate.workflow?.session || DEFAULT_TERMINAL_CONFIG.workflow.session,
         fallbackSession,
-        fallbackWorkflowSessionPatch
+        fallbackWorkflowSessionPatch,
+        salesOptions,
       ),
       offline: {
         ...terminalTemplate.workflow.offline,
