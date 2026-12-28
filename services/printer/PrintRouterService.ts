@@ -4,6 +4,7 @@ import { BusinessConfig, PrinterDevice } from '../../types';
 import { LocalPrintAgentService } from './LocalPrintAgentService';
 import { nativePrintBridge } from './NativePrintBridge';
 import { isAndroidNativePrintRuntime } from './PrintRuntime';
+import { isZebraZd411UsbLabel } from './ZebraZd411';
 
 export type PrinterRole = 'TICKET' | 'LABEL' | 'KITCHEN' | 'LOGISTICS';
 
@@ -29,7 +30,7 @@ interface RouteAndPrintEscPosParams {
     preferredPrinterId?: string;
 }
 
-const resolveTerminalPrinter = (
+export const resolveTerminalPrinter = (
     config: BusinessConfig,
     role: PrinterRole,
     terminalId?: string,
@@ -74,6 +75,20 @@ const resolveTerminalPrinter = (
 };
 
 export const PrintRouterService = {
+    routeAndPrintZpl: async (config: BusinessConfig, printerId: string, dataBase64: string): Promise<void> => {
+        const printer = eligiblePrinters(config.availablePrinters).find(item => item.id === printerId);
+        if (!printer || !printer.address || !isZebraZd411UsbLabel(printer)) {
+            throw new PrintOutputError('ZPL_USB_UNAVAILABLE');
+        }
+        await nativePrintBridge.printZpl({
+            dataBase64,
+            printerId,
+            printerAddress: printer.address,
+            connection: 'USB',
+            role: 'LABEL',
+        });
+    },
+
     routeAndPrintHtml: async ({
         config,
         html,
@@ -85,6 +100,9 @@ export const PrintRouterService = {
         preferredPrinterId,
     }: RouteAndPrintParams): Promise<boolean> => {
         const printer = resolveTerminalPrinter(config, role, terminalId, preferredPrinterId);
+        if (role === 'LABEL' && isZebraZd411UsbLabel(printer)) {
+            throw new PrintOutputError('ZPL_REGENERATE_LABEL');
+        }
         if (!printer) {
             if (nativePrintBridge.isAvailable()) {
                 return nativePrintBridge.printHtml({
@@ -142,6 +160,9 @@ export const PrintRouterService = {
         preferredPrinterId,
     }: RouteAndPrintEscPosParams): Promise<boolean> => {
         const printer = resolveTerminalPrinter(config, role, terminalId, preferredPrinterId);
+        if (role === 'LABEL' && isZebraZd411UsbLabel(printer)) {
+            throw new PrintOutputError('ZPL_REGENERATE_LABEL');
+        }
         if (!printer) {
             if (nativePrintBridge.isAvailable()) {
                 return nativePrintBridge.printEscPos({

@@ -89,6 +89,7 @@ export interface NativePrinterBridge {
   getPrinterStatus?: (payload?: Partial<NativePrinterDevice> | { printerId?: string }) => Promise<NativePrinterHealthResult> | NativePrinterHealthResult;
   checkStatus?: (payload?: Partial<NativePrinterDevice> | { printerId?: string }) => Promise<NativePrinterHealthResult> | NativePrinterHealthResult;
 
+  printZpl?: (payload: NativeEscPosBridgePayload) => Promise<NativePrintResult> | NativePrintResult;
   printEscPos?: (payload: NativeEscPosBridgePayload) => Promise<boolean | NativePrintResult> | boolean | NativePrintResult;
   printEscpos?: (payload: NativeEscPosBridgePayload) => Promise<boolean | NativePrintResult> | boolean | NativePrintResult;
   printRaw?: (payload: NativeEscPosBridgePayload) => Promise<boolean | NativePrintResult> | boolean | NativePrintResult;

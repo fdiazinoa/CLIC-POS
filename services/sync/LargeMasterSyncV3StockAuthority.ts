@@ -37,6 +37,8 @@ const retainedLineFields = (line: CartItem, discountAmount = line.discountAmount
   line.type, line.isInventoriable, line.measurementUnit, line.purchaseUnit, line.conversionFactor,
   line.variantId, line.variantSku, line.restaurantConfig, line.selected_combo_items, line.selected_modifiers,
   line.selected_fraction_parts, line.note, line.trackingData,
+  ...(line.tariffConversion ? [[line.tariffConversion.currency, line.tariffConversion.baseCurrency, line.tariffConversion.rate,
+    line.tariffConversion.source, line.tariffConversion.sourceUnitPrice, line.tariffConversion.sourceCommercialPrice]] : []),
 ];
 
 export const v3RetainedLineFingerprint = (line: CartItem): string => JSON.stringify(retainedLineFields(line));

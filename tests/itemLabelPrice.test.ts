@@ -103,6 +103,40 @@ test('same label amount renders in HTML and ESC/POS without commercial amount or
   }
 });
 
+test('the catalog print can omit missing sale prices without changing the legacy template or hiding zero', async () => {
+  const output: string[] = [];
+  const previousEscPos = PrintRouterService.routeAndPrintEscPos;
+  const previousHtml = PrintRouterService.routeAndPrintHtml;
+  PrintRouterService.routeAndPrintEscPos = async options => {
+    output.push(Buffer.from(options.escPosBase64, 'base64').toString('utf8'));
+    return false;
+  };
+  PrintRouterService.routeAndPrintHtml = async options => {
+    output.push(options.html);
+    return true;
+  };
+  const config = { currencySymbol: 'US$' } as BusinessConfig;
+  const template = makeTemplate('PRODUCT_PRICE');
+  template.elements[0].content = '$99.00';
+  try {
+    const records = [{ ...record, price: undefined }, { ...record, productId: 'B', price: 0 }];
+    await printLabelsFromTemplate({ config, template, records, omitMissingSalePrice: true });
+    assert.equal(output.length, 2);
+    for (const printed of output) {
+      assert.doesNotMatch(printed, /\$99\.00/);
+      assert.match(printed, /US\$0\.00/);
+    }
+
+    assert.equal(template.elements[0].content, '$99.00');
+    await printLabelsFromTemplate({ config, template, records });
+    assert.match(output[3], /\$99\.00/);
+    assert.match(output[3], /US\$0\.00/);
+  } finally {
+    PrintRouterService.routeAndPrintEscPos = previousEscPos;
+    PrintRouterService.routeAndPrintHtml = previousHtml;
+  }
+});
+
 const binding = (companyId: string, terminalId = 'terminal-a', localCategory = 'one') => ({
   tenantId: 'tenant', companyId, terminalId, deviceId: 'device',
   key: JSON.stringify([companyId, terminalId, localCategory]),

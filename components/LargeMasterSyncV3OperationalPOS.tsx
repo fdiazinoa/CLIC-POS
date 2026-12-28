@@ -296,6 +296,15 @@ const LargeMasterSyncV3OperationalPOS: React.FC<POSInterfaceProps & { settingsSu
         throw reason;
       }
     },
+    resolvePresentationProduct: async itemId => {
+      assertContext();
+      await session.assertCurrent();
+      const item = await pinnedSource.get(itemId);
+      const product = item ? await session.withStock(item.product, warehouseId) : null;
+      assertContext();
+      if (product) remember([product]);
+      return product;
+    },
     resolveCode: async raw => {
       assertContext();
       const context = contextSequence.current;

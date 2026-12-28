@@ -383,6 +383,25 @@ export const nativePrintBridge = {
     }
   },
 
+  async printZpl(payload: NativeEscPosPayload): Promise<void> {
+    const resolved = resolveBridge();
+    if (resolved?.runtime !== 'ANDROID' || !hasMethod(resolved.bridge, ['printZpl'])) {
+      throw new PrintOutputError('ZPL_BRIDGE_UNAVAILABLE');
+    }
+    let result: unknown;
+    try {
+      result = await runBridgeMethod(resolved.bridge, ['printZpl'], payload);
+    } catch {
+      throw new PrintOutputError('ZPL_USB_WRITE_UNCERTAIN');
+    }
+    const response = result as { status?: string; success?: boolean; errorCode?: string } | null;
+    if (response?.status === 'success' && response.success === true) return;
+    if (response?.errorCode === 'ZPL_USB_UNAVAILABLE' || response?.errorCode === 'PAYLOAD_INVALID') {
+      throw new PrintOutputError(response.errorCode);
+    }
+    throw new PrintOutputError('ZPL_USB_WRITE_UNCERTAIN');
+  },
+
   async printEscPos(payload: NativeEscPosPayload, reportErrors = false): Promise<boolean> {
     const resolved = resolveBridge();
     if (!resolved) return false;

@@ -134,7 +134,7 @@ const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({ isOpen, onClo
                             setFeedback({ type: 'success', message: result.message || 'Producto Agregado' });
                             triggerVibration(50);
                         } else {
-                            if (result.feedback === 'not-found') playScanFeedbackSound('not-found');
+                            if (result.feedback === 'not-found' || result.feedback === 'rejected') playScanFeedbackSound('not-found');
                             triggerVibration([100, 50, 100]);
                             setFeedback({ type: 'error', message: result.message || 'Producto no encontrado' });
                         }

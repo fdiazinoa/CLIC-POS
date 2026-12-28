@@ -756,6 +756,7 @@ export interface TerminalConfig {
       maxCashInDrawer: number;
       askGuestsOnTicketOpen: boolean;
       autoPrintZReport: boolean;
+      zSalesReports?: ZSalesReportOptions;
       /** Imprime un comprobante al registrar una entrada o salida de efectivo. */
       autoPrintCashMovementReceipt?: boolean;
       zReportEmails?: string;
@@ -1535,7 +1536,21 @@ export interface V3SaleAuthorityStamp {
   inventoryCursor: string;
 }
 
+export interface V3TariffFxQuote {
+  currency: 'USD';
+  baseCurrency: 'DOP';
+  rate: number;
+  source: 'tariff' | 'company';
+}
+
+export interface V3TariffConversion extends V3TariffFxQuote {
+  sourceUnitPrice: number;
+  sourceCommercialPrice: number;
+}
+
 export interface Product {
+  /** Raw tariff amounts are retained here while payable amounts use DOP. */
+  tariffConversion?: V3TariffConversion;
   v3TrackingAuthorities?:import('./services/tracking/TrackingDeliveryWitness').TrackingAllocationSnapshot[];
   inventoryPresentationMaster?: import('./services/inventoryPresentations/contract').InventoryPresentationMaster;
   article_formats?: import('./services/articleFormats/contract').ArticleFormatsDTO;
@@ -1854,6 +1869,8 @@ export interface Transaction {
   companyDispatchSource?:{schemaVersion:1;source:'COMPANY_DISPATCH_ESCROW_V1';checkoutId:string;bindingId:string;generation:string;policyRevision:number;sequence?:number;lines:Array<Record<string,unknown>>};
   /** Fiscal invoice base; tender currency remains on each payment. */
   currency?: string;
+  /** Fiscal document exchange rate, separate from the retained tariff and payment rates. */
+  exchangeRate?: number;
   trackingCheckoutId?:string;
   trackingEffectAt?:string;
   inventoryPresentationContract?: 1;
@@ -2150,6 +2167,7 @@ export interface Tariff {
   name: string;
   active: boolean;
   currency: string;
+  fxQuote?: V3TariffFxQuote;
   taxIncluded: boolean;
   strategy: {
     type: PricingStrategyType;
@@ -2839,6 +2857,12 @@ export type Permission =
   | 'POS_CLOSE_X'
   | 'POS_CLOSE_Z'
   | 'POS_REPEAT_Z_REPORT'
+  | 'POS_Z_VIEW_SELLER'
+  | 'POS_Z_VIEW_HOUR'
+  | 'POS_Z_VIEW_ITEM'
+  | 'POS_Z_VIEW_DEPARTMENT'
+  | 'POS_Z_VIEW_SECTION'
+  | 'POS_Z_VIEW_BRAND'
   | 'POS_VIEW_ACTIVE_CASH'
   | 'CASH_IN_OUT'
   | 'POS_MANAGE_PARKED'
@@ -3076,6 +3100,19 @@ export interface ServiceTypeTransactionLine {
 }
 
 export type ZReportModule = 'FINANCIAL' | 'PAYMENTS' | 'CASH_DETAILS' | 'KPIS' | 'AUDIT';
+
+export type ZSalesReportId = 'SELLER_SUMMARY' | 'HOURLY_SALES' | 'ITEM_SUMMARY'
+  | 'DEPARTMENT_SUMMARY' | 'SECTION_SUMMARY' | 'BRAND_SUMMARY';
+export type ZSalesReportOptions = Partial<Record<ZSalesReportId, { enabled: boolean; print: boolean }>>;
+export interface ZSalesReportRow {
+  label: string;
+  code?: string;
+  quantity: number;
+  netSales: number;
+  transactionCount: number;
+  percentage: number;
+}
+export type ZSalesReports = Partial<Record<ZSalesReportId, ZSalesReportRow[]>>;
 
 export type CloseReportSection =
   | 'SELLER_SUMMARY'
