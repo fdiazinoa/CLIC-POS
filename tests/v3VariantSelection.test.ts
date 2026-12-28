@@ -1,3 +1,5 @@
+import { measureInteractionStage } from '../utils/interactionPerformance';
+import { isV3UsdTariff } from '../services/sync/LargeMasterSyncV3TariffFx';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {readFileSync} from 'node:fs';
@@ -47,7 +49,7 @@ function addValidation(product:any,price:number,modifiers:string[],selectedVaria
  }ts.forEachChild(n,visit);};visit(ast);assert.ok(block);
  let validated:any;
  const boundary={validate:async(lines:any[])=>{validated=lines[0];validateV3PinnedLineSource(validated,product,product.v3SaleAuthority);}};
- const deps:any={v3Operational:boundary,trackingData:undefined,consignmentPatch:undefined,product,quantity:1,priceOverride:price,modifiers,selectedVariant,variantInfo:undefined,note:undefined,restaurantConfig:undefined,latestAddCart:{current:[]},activeTable:undefined,activeDirectV3TicketId:undefined,activeV3Reservation:undefined,assertV3UIContext:()=>{},isCurrent:()=>true,resolveVariantSalesPrice,getProductPrice:(p:any)=>p.price};
+ const deps:any={measureInteractionStage,trace:undefined,isV3UsdTariff,activeTariff:{currency:'DOP'},v3Operational:boundary,trackingData:undefined,consignmentPatch:undefined,product,quantity:1,priceOverride:price,modifiers,selectedVariant,variantInfo:undefined,note:undefined,restaurantConfig:undefined,latestAddCart:{current:[]},activeTable:undefined,activeDirectV3TicketId:undefined,activeV3Reservation:undefined,assertV3UIContext:()=>{},isCurrent:()=>true,resolveVariantSalesPrice,getProductPrice:(p:any)=>p.price};
  const js=ts.transpileModule(`async function invoke(){${block!.getText(ast)}}`,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
  return new Function(...Object.keys(deps),js+'return invoke;')(...Object.values(deps))().then(()=>validated);
 }
@@ -75,7 +77,7 @@ test('literal variant card callback sends selected identity through actual provi
 test('literal submitted barcode callback retains the selected variant through actual provisional validation',async()=>{
  const {product,variant,line}=fixture();let validated:any;
  const boundary={resolveCode:async()=>({product,quantity:1,price:120,modifiers:line.modifiers,selectedVariant:variant})};
- const invoke=callback('resolveSubmittedCode',{v3Operational:boundary,uiLifetime:{current:{capture:()=>()=>true}},presentationMasters:{},products:[],addContext:{current:boundary},scanQueue:{current:{run:(_guard:any,run:any)=>run()}},assertV3UIContext:(guard:any)=>assert.equal(guard(),true),isWeightedProduct:()=>false,productHasRestaurantConfiguration:()=>false,isReturnMode:false,addToCart:async(p:any,_q:number,price:number,labels:string[],_tracking:any,v:any)=>{validated=await addValidation(p,price,labels,v);return true;}});
+ const invoke=callback('resolveSubmittedCode',{v3Operational:boundary,uiLifetime:{current:{capture:()=>()=>true}},resolvePresentationScan:async()=>null,missingScanLock:{current:false},addContext:{current:boundary},scanQueue:{current:{run:(_guard:any,run:any)=>run()}},assertV3UIContext:(guard:any)=>assert.equal(guard(),true),isWeightedProduct:()=>false,productHasRestaurantConfiguration:()=>false,isReturnMode:false,addToCart:async(p:any,_q:number,price:number,labels:string[],_tracking:any,v:any)=>{validated=await addValidation(p,price,labels,v);return true;}});
  assert.equal((await invoke('BLUE-CODE')).added,true);assert.equal(validated.variantId,'blue');assert.equal(validated.originalPrice,120);
 });
 test('selector attribute order and barcode record order are both derived exclusively from pinned values',()=>{

@@ -5,6 +5,8 @@ import {
     Banknote, CheckCircle, RefreshCw, UploadCloud
 } from 'lucide-react';
 import { ZReport, BusinessConfig, User, RoleDefinition, Transaction } from '../types';
+import ZSalesPanel from './ZSalesPanel';
+import { canRepeatZ, withoutZSales, zSalesOutput, zSalesRole } from '../utils/zSalesOutput';
 import { db } from '../utils/db';
 import { ThermalPrinterService } from '../services/printer/ThermalPrinterService';
 import { sendZReportEmailViaErp } from '../services/email/zReportEmailService';
@@ -16,12 +18,14 @@ interface ZReportHistoryProps {
     config: BusinessConfig;
     currentUser?: User | null;
     roles?: RoleDefinition[];
+    users?: User[];
     activeTerminalId?: string;
+    salesTerminalId?: string;
     onRepeatReport?: (report: ZReport) => void;
     onClose: () => void;
 }
 
-const ZReportHistory: React.FC<ZReportHistoryProps> = ({ config, currentUser, roles = [], activeTerminalId, onRepeatReport, onClose }) => {
+const ZReportHistory: React.FC<ZReportHistoryProps> = ({ config, currentUser, roles = [], users, activeTerminalId, salesTerminalId, onRepeatReport, onClose }) => {
     const [reports, setReports] = useState<ZReport[]>([]);
     const [selectedReport, setSelectedReport] = useState<ZReport | null>(null);
     const [isLoading, setIsLoading] = useState(true);
@@ -124,15 +128,8 @@ const ZReportHistory: React.FC<ZReportHistoryProps> = ({ config, currentUser, ro
         return `${currency}${amount.toFixed(2)}`;
     };
 
-    const hasPermission = (permission: string): boolean => {
-        if (!currentUser) return false;
-        const roleId = currentUser.roleId || currentUser.role;
-        const role = roles.find(r => r.id === roleId);
-        if (!role) return false;
-        return role.permissions.includes('ALL') || role.permissions.includes(permission as any);
-    };
-
-    const canRepeatZReport = hasPermission('POS_REPEAT_Z_REPORT');
+    const salesRole = zSalesRole(currentUser, roles, users);
+    const canRepeatZReport = canRepeatZ(salesRole);
 
     const resolveActivePrintTerminal = () => {
         const terminals = config.terminals || [];
@@ -191,7 +188,7 @@ const ZReportHistory: React.FC<ZReportHistoryProps> = ({ config, currentUser, ro
     };
 
     const handleReprintZReport = async (report: ZReport) => {
-        if (reprintingReportId) return;
+        if (!canRepeatZReport || reprintingReportId) return;
         setReprintingReportId(report.id);
         try {
             const roleId = currentUser?.roleId || currentUser?.role;
@@ -227,6 +224,8 @@ const ZReportHistory: React.FC<ZReportHistoryProps> = ({ config, currentUser, ro
                 },
             };
             const printed = await ThermalPrinterService.printZReport(printReport, hiddenModules, config, {
+                sales: zSalesOutput({ config, terminalId: salesTerminalId, role: salesRole, users },
+                    'print', archived || [], report),
                 preferredPrinterId,
                 terminalId: printReport.terminalId,
                 jobType: 'TICKET'
@@ -360,7 +359,7 @@ const ZReportHistory: React.FC<ZReportHistoryProps> = ({ config, currentUser, ro
                                 if (await clicConfirm(`¿Reenviar reporte a ${recipients}?`)) {
                                     setEmailingReportId(r.id);
                                     try {
-                                        const result = await sendZReportEmailViaErp({ recipients, report: r, config });
+                                        const result = await sendZReportEmailViaErp({ recipients, report: withoutZSales(r), config });
                                         if (result.success) alert('Cierre Z enviado exitosamente.');
                                         else alert(`No se pudo enviar el cierre Z.\n\n${result.message || 'Error desconocido.'}`);
                                     } finally {
@@ -382,6 +381,8 @@ const ZReportHistory: React.FC<ZReportHistoryProps> = ({ config, currentUser, ro
                 <div className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain touch-pan-y p-6">
                     <div className="max-w-3xl mx-auto space-y-6">
 
+                        <ZSalesPanel key={r.id} config={config} terminalId={salesTerminalId} users={users}
+                            role={salesRole} report={r} currency={r.baseCurrency} />
                         {/* Summary Cards */}
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                             <div className="bg-white p-4 rounded-xl border border-gray-200 shadow-sm">

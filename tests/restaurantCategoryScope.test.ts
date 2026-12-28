@@ -11,14 +11,16 @@ async function actualConsumers() {
   const between=(a:string,b:string)=>source.slice(source.indexOf(a),source.indexOf(b,source.indexOf(a)));
   const lookup=between('const normalizeScopeKey =','const warehouseAliasMap =');
   const scope=between('const effectiveAllowedCategorySet =','const isRetailMode =');
-  const filter=between('const filteredProducts =','// Keep the complete result set searchable.');
+  const search=between('const liveCatalogSearchQuery =','const clearRetailFormatSearch =');
+  const filter=between('const filteredProducts =','const retailPreviewKey =');
   const options=between('const categoryOptions =','// --- PROMOTION ENGINE INTEGRATION ---');
-  const body=`${lookup}\n${scope}\nconst salesCatalogProductEntries=products.map(product=>({product, normalizedCategory:categoryLookup.identity.productCategory(product), displayCategory:displayCategory(product.category), isSellable:product.is_sellable!==false,hasActiveTariff:product.hasActiveTariff!==false,searchText:String(product.name||'').trim().toLowerCase()}));const sortedSalesCatalogProductEntries=salesCatalogProductEntries;${filter}\n${options}\nreturn {allowed:[...effectiveAllowedCategorySet], products:filteredProducts, options:categoryOptions};`;
+  const body=`${lookup}\n${scope}\n${search}\nconst salesCatalogProductEntries=products.map(product=>({product, normalizedCategory:categoryLookup.identity.productCategory(product), displayCategory:displayCategory(product.category), isSellable:product.is_sellable!==false,hasActiveTariff:product.hasActiveTariff!==false,searchText:String(product.name||'').trim().toLowerCase()}));const sortedSalesCatalogProductEntries=salesCatalogProductEntries;${filter}\n${options}\nreturn {allowed:[...effectiveAllowedCategorySet], products:filteredProducts, options:categoryOptions};`;
   const js=(await transform(`function renderConsumers(){${body}}`,{loader:'ts',target:'es2022'})).code;
   return (input:any)=>{
     let selected=input.categoryFilter||'ALL';
     const dependencies={ config:{families:[],posCategories:[],...input.config},activeTerminalConfig:{catalog:{allowedCategories:input.allowed}},catalogProducts:input.products,
-      products:input.products,v3Operational:input.v3,categoryFilter:selected,catalogSearchQuery:input.search||'',isRetailMode:input.isRetailMode||false,
+      products:input.products,v3Operational:input.v3,categoryFilter:selected,searchTerm:input.search||'',catalogSearchQuery:input.debouncedSearch??input.search??'',
+      isRetailMode:input.isRetailMode||false,usesSupermarketLayout:input.isRetailMode||false,isCompactHandheld:false,
       useMemo:(fn:any)=>fn(),useCallback:(fn:any)=>fn,useEffect:(fn:any)=>fn(),setCategoryFilter:(next:string)=>{selected=next;},
       buildPosCategoryIdentity,reconcileBoundV3PosCategories,resolveClassificationColor,resolveClassificationSortOrder,resolveClassificationActive,normalizeSearchToken:(v:any)=>String(v||'').trim().toLowerCase(),
       freezeCount(){},tableLatencyQaMark(){},searchFilterTraceRef:{current:null},markInteractionStage(){},
@@ -132,7 +134,7 @@ test('actual Sales consumers reconcile bound Bebidas UUID in Restaurante and Sup
  const products=Object.entries(prices).map(([sku,price])=>({id:sku,sku,name:'Agua',category:'Bebidas',posCategoryId:id,price,taxIds:['ITBIS18','SERVICE10'],stock:-3}));
  const before=JSON.stringify({config,products});
  for(const isRetailMode of [false,true]) {
-  const input={allowed:['Bebidas'],products,config,isRetailMode,search:'Agua'};
+  const input={allowed:['Bebidas'],products,config,isRetailMode,search:'Agua',debouncedSearch:isRetailMode?'Postres':'Agua'};
   assert.deepEqual(render({...input,v3:{categories:[]}}).products,[]);
   for(const categoryFilter of ['ALL',id,'Bebidas']) {
    for(const v3 of [{categories:[{key:id,label:'Bebidas'}]},JSON.parse(JSON.stringify({categories:[{key:id,label:'Bebidas'}]}))]) {

@@ -1,3 +1,4 @@
+import { Z_SALES_REPORTS } from './utils/zSalesReports';
 import { RECOVER_OTHER_SELLER_PARKED_SALES } from './utils/directSaleParkedTickets';
 
 import { RoleDefinition, User, Customer, Product, BusinessConfig, SubVertical, DocumentSeries, Tariff, TaxDefinition, DeviceRole, AuthLevel, LabelTemplate, DeviceFormFactor, DeviceOrientation } from './types';
@@ -435,6 +436,10 @@ export const AVAILABLE_PERMISSIONS = [
   { key: 'POS_OPEN_DRAWER', label: 'Abrir Cajón', description: 'Sin venta', category: 'CASH' },
   { key: 'POS_CLOSE_X', label: 'Hacer Cierre X', description: 'Generar arqueo parcial sin limpiar ventas ni movimientos', category: 'CASH' },
   { key: 'POS_CLOSE_Z', label: 'Cierre Z (Corte)', description: 'Realizar cierre de caja', category: 'CASH' },
+  ...Z_SALES_REPORTS.map(({ permission, label }) => ({
+    key: permission, label: `Cierre Z · ${label}`, category: 'CASH',
+    description: 'Permite ver este reporte cuando está habilitado en la terminal. Requiere autorización explícita.',
+  })),
   { key: 'POS_REPEAT_Z_REPORT', label: 'Repetir Cierre Z', description: 'Permite repetir/imprimir un cierre Z desde el historial', category: 'CASH' },
   { key: 'POS_VIEW_X_REPORT', label: 'Ver Reporte X', description: 'Consultar ventas en Monitor (Reporte X)', category: 'CASH' },
   { key: 'POS_VIEW_ACTIVE_CASH', label: 'Ver Efectivo Actual', description: 'Auditoría de caja en tiempo real', category: 'CASH' },

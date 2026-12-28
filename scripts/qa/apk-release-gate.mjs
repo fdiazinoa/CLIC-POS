@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { verifyStableV3 } from './stable-v3-artifact.mjs';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -96,7 +97,10 @@ export function validatePromotionEvidence(baseline, evidence) {
       fail(`Artefacto no promovible: ${field}`);
     }
   }
-  if (evidence.buildMode !== undefined && evidence.buildMode !== 'normal-v2') {
+  const stable = evidence.buildMode === 'stable-v3';
+  if (!stable && ((evidence.buildMode !== undefined && evidence.buildMode !== 'normal-v2')
+    || ['stableV3', 'signedV3StableOptIn', 'idlePrefetch'].some(key =>
+      evidence[key] !== undefined && evidence[key] !== false && evidence[key] !== 'false'))) {
     fail('Modo de artefacto no promovible');
   }
   if (!/^[0-9a-f]{40}$/i.test(evidence.sourceCommit || '')) fail('sourceCommit debe ser un SHA completo');
@@ -140,6 +144,7 @@ export function validatePromotionEvidence(baseline, evidence) {
       fail(`Versión instalada inconsistente en ${device.serial}`);
     }
   }
+  if (stable) verifyStableV3(evidence);
   return true;
 }
 
@@ -177,9 +182,16 @@ export function main(argv = process.argv.slice(2)) {
   if (options.stage === 'prebuild') detail = validatePrebuild(baseline, options);
   else {
     const evidence = loadJson(options.evidence, 'Evidencia de promoción');
+    if (evidence.buildMode === 'stable-v3' && options.baseline !== defaultBaseline) {
+      fail('La promoción stable-v3 requiere la baseline oficial');
+    }
     validatePromotionEvidence(baseline, evidence);
     run('git', ['merge-base', '--is-ancestor', baseline.requiredAncestorCommit, evidence.sourceCommit]);
     detail = { sourceCommit: evidence.sourceCommit, versionCode: evidence.versionCode, evidence: options.evidence };
+    if (evidence.buildMode === 'stable-v3') Object.assign(detail, {
+      buildMode: evidence.buildMode, apkSha256: evidence.apkSha256, certificateSha256: evidence.certificateSha256,
+      packageName: evidence.packageName, versionName: evidence.versionName, downloadOrigin: evidence.downloadOrigin,
+    });
   }
   const report = {
     schemaVersion: 1,

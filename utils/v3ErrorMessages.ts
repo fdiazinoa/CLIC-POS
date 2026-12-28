@@ -3,8 +3,20 @@
  * Unknown codes keep the original text so new failures are never hidden.
  */
 const V3_ERROR_MESSAGES: Record<string, string> = {
+  INVENTORY_PRESENTATION_BARCODE_AMBIGUOUS:
+    'Este código de barras está asignado a más de una presentación.',
   SYNC_V3_TARIFF_PRICE_REQUIRED:
     'Algún artículo del ticket no tiene precio en esa tarifa. Se conservó la tarifa anterior.',
+  SYNC_V3_TARIFF_FX_REQUIRED:
+    'La tarifa en USD requiere una tasa autorizada por el ERP. Sincroniza el catálogo o utiliza una tarifa en DOP.',
+  SYNC_V3_TARIFF_FX_BASE_REQUIRED:
+    'El cobro de esta tarifa en USD requiere que la moneda base de la caja sea DOP.',
+  SYNC_V3_TARIFF_FX_PRICE_INVALID:
+    'El importe del ticket no coincide con la tarifa y la tasa del ERP. Vuelve a agregar el artículo.',
+  SYNC_V3_TARIFF_FX_CHECKOUT_UNSUPPORTED:
+    'El cobro con esta tarifa en USD requiere una venta directa sin descuentos, promociones ni propinas.',
+  SYNC_V3_TARIFF_CURRENCY_UNSUPPORTED:
+    'Esta caja solo puede convertir tarifas en USD a DOP.',
   SYNC_V3_TARIFF_CHANGE_PROTECTED_CART:
     'El ticket tiene una operación o importes protegidos. Se conservó la tarifa anterior.',
   SYNC_V3_TARIFF_CHANGE_CART_CHANGED:

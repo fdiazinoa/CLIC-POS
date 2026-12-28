@@ -46,6 +46,9 @@ test('sales scan routes only successful additions to green and gives missing cod
    const pos = readFileSync(new URL('../components/POSInterface.tsx', import.meta.url), 'utf8');
    const modal = readFileSync(new URL('../components/BarcodeScannerModal.tsx', import.meta.url), 'utf8');
    const scan = pos.slice(pos.indexOf('const performBarcode ='), pos.indexOf('const processBarcode ='));
+   const submission = pos.slice(pos.indexOf('const resolveSubmittedCode ='), pos.indexOf('const submitSearchOnEnter ='));
+   assert.match(submission, /resolvePresentationScan\(raw\.trim\(\)\)[\s\S]+?addSelectedPresentation\(selected\.product, selected\.format\.id\)/);
+   assert.match(scan, /resolvePresentationScan\(trimmed\)[\s\S]+?addSelectedPresentation\(selected\.product, selected\.format\.id\)/);
    const enter = pos.slice(pos.indexOf('const submitProductTextSearch ='), pos.indexOf('const categoryOptions =', pos.indexOf('const submitProductTextSearch =')));
 
    assert.match(scan, /added === 'pending'\) return finish\('handled'/);
@@ -55,5 +58,8 @@ test('sales scan routes only successful additions to green and gives missing cod
    assert.match(enter, /return false;[\s\S]+?announceSaleScan\('not-found'/);
    assert.match(pos, /if \(!inCamera && feedback === 'added'\) \{\s*setErrorToast\(null\);\s*setSuccessToast\(message\);\s*playScanFeedbackSound\('added'\)/);
    assert.match(modal, /result\.feedback === 'added'\) playScanFeedbackSound\('added'\)/);
-   assert.match(modal, /result\.feedback === 'not-found'\) playScanFeedbackSound\('not-found'\)/);
+   assert.match(modal, /result\.feedback === 'not-found' \|\| result\.feedback === 'rejected'\) playScanFeedbackSound\('not-found'\)/);
+   assert.match(pos, /feedback === 'not-found' \|\| feedback === 'rejected'/);
+   const android = readFileSync(new URL('../android/app/src/main/java/com/clicpos/app/ScanFeedbackPlugin.java', import.meta.url), 'utf8');
+   assert.match(android, /ToneGenerator\.TONE_PROP_NACK/);
 });

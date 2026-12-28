@@ -551,7 +551,7 @@ for(const scenario of ['network','session-expired','session-missing','unauthoriz
   let expectedRequests=1;
   if(scenario==='network')f.respond(async()=>{throw new TypeError('Failed to fetch');});
   if(scenario==='session-expired'){f.credentials.syncTokenExpiresAt='2020-01-01T00:00:00Z';expectedRequests=0;}
-  if(scenario==='session-missing'){f.credentials.syncTokenExpiresAt='';expectedRequests=0;}
+  if(scenario==='session-missing'){f.credentials.syncToken='';expectedRequests=0;}
   if(scenario==='unauthorized-device'){f.credentials.authStatus='DEVICE_NOT_AUTHORIZED';expectedRequests=0;}
   if(scenario==='server-session-expired'||scenario==='server-device-revoked')f.respond(async()=>({ok:false,status:scenario==='server-session-expired'?401:403,json:async()=>({code:'AUTH_REQUIRED'})}) as Response);
   if(scenario==='scope-changed'){f.credentials.storeId='foreign';expectedRequests=0;}
@@ -703,10 +703,10 @@ for(const change of ['auth-source','session-token','erp-base','download-origin',
   assert.match(await f.button(f.tx),/conserva/i);assert.deepEqual(f.snapshot(),f.before);assert.equal(f.requests.length,1);f.noDuplicatesOrIssue();
  }finally{f.sql.close();}
 });
-test('App context keeps the existing operational-session default for automatic/other callers',async()=>{
+test('App context requires a retained session without bootstrapping for automatic/other callers',async()=>{
  const f=await manualFixture();try{
-  await assert.rejects(()=>f.deps.context(),/FORBIDDEN_BOOTSTRAP_POST/);assert.equal(f.state.opens,1);
-  await assert.rejects(()=>f.deps.context(false),/FORBIDDEN_BOOTSTRAP_POST/);assert.equal(f.state.opens,2);f.unchanged();
+  await assert.rejects(()=>f.deps.context(),/NO_RETAINED_LOCAL_SESSION/);assert.equal(f.state.opens,0);
+  await assert.rejects(()=>f.deps.context(false),/NO_RETAINED_LOCAL_SESSION/);assert.equal(f.state.opens,0);f.unchanged();
  }finally{f.sql.close();}
 });
 

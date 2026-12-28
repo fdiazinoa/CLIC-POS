@@ -1,3 +1,4 @@
+import { fiscalNow } from '../services/db/FiscalClock';
 import {DISPATCH_POOL_INSTALL_SCHEMA,DISPATCH_STORE_POLICY_SCHEMA_V2} from '../services/db/CompanyDispatchPool';
 import {COMPANY_DISPATCH_ESCROW_SCHEMA} from '../services/db/CompanyDispatchEscrowStore';
 import {LARGE_MASTER_SYNC_V3_SCHEMA_SQL} from '../services/db/LargeMasterSyncV3Schema';
@@ -84,10 +85,16 @@ test('clock rollback and a foreign fiscal identity quarantine the reserve instea
  }finally{f.sql.close();}
 });
 test('PREPARED expires before effects; a previously recorded same payment can reconcile after expiry without a new permit',async()=>{
- const f=await fixture();try{const c=await f.client().reserveOfflineCheckout('cart','operation'),now=Date.now;Date.now=()=>Date.parse(f.lease.validUntil)+1;
-  try{await assert.rejects(f.store.markPaymentPossible(c.checkoutId,'payment'),/LEASE_REQUIRED/);await assert.rejects(f.adapter.commitFinancialTransaction(commit(f,c) as any),/LEASE_REQUIRED/);}finally{Date.now=now;}
-  await f.store.markPaymentPossible(c.checkoutId,'payment');Date.now=()=>Date.parse(f.lease.validUntil)+1;
-  try{await f.store.markPaymentPossible(c.checkoutId,'payment');await f.adapter.commitFinancialTransaction(commit(f,c) as any);}finally{Date.now=now;}
+ const f=await fixture();try{const c=await f.client().reserveOfflineCheckout('cart','operation'),now=Date.now;
+  // The last downloaded page anchors server time to a later local wall sample.
+  const ref='lease:'+f.lease.leaseId,expired=Date.parse(f.lease.validUntil)+1;
+  const anchor=f.sql.prepare('SELECT server,wall FROM pos_fiscal_time_anchor_v1 WHERE ref=?').get(ref)!;
+  const offset=Number(anchor.server)-Number(anchor.wall);
+  const expiredWall=()=>expired-offset;
+  Date.now=expiredWall;
+  try{assert.equal(await fiscalNow(f.bridge,ref,offset),expired);await assert.rejects(f.store.markPaymentPossible(c.checkoutId,'payment'),/LEASE_REQUIRED/);await assert.rejects(f.adapter.commitFinancialTransaction(commit(f,c) as any),/LEASE_REQUIRED/);}finally{Date.now=now;}
+  await f.store.markPaymentPossible(c.checkoutId,'payment');Date.now=expiredWall;
+  try{assert.equal(await fiscalNow(f.bridge,ref,offset),expired);await f.store.markPaymentPossible(c.checkoutId,'payment');await f.adapter.commitFinancialTransaction(commit(f,c) as any);}finally{Date.now=now;}
   assert.equal(count(f,'sync_outbox_v2'),1);
  }finally{f.sql.close();}
 });
@@ -119,6 +126,7 @@ test('actual table prepayment callback reserves locally, pins retained account, 
    currentFiscalCheckoutCartIdentity:(saleContext=contextRef.current)=>JSON.stringify({fiscalSaleContext:saleContext,items:table.account.items,customerId:null,fiscalType:'E32'}),
    onUpdateCart:()=>{updates++;},createUuid:()=>uuid(7,++operation),setLargeMasterSyncV3CriticalOperation:()=>{}};
   const js=ts.transpileModule(text.slice(text.indexOf('   const resolveCommittedFiscalReceipt ='),text.indexOf('   const beforeV3PaymentEffects ='))+'const invoke='+arrow.getText(ast),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+  ctx.canReconcileOrdinaryOfflineFiscalSale=()=>false;
   const invoke=new Function(...Object.keys(ctx),js+';return invoke;')(...Object.values(ctx));
   f.sql.prepare("UPDATE documents SET data=? WHERE collection_name='parkedTickets' AND doc_id=?").run(JSON.stringify({...table.account,items:[],total:0}),table.account.id);
   let flushes=0;ctx.ticketAutoSyncFlushRef.current=async()=>{flushes++;f.sql.prepare("UPDATE documents SET data=? WHERE collection_name='parkedTickets' AND doc_id=?").run(table.literal,table.account.id);};
