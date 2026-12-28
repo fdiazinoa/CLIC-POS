@@ -177,6 +177,7 @@ import {
 import { currencyScheduleExecutor } from './services/currency/CurrencyService';
 import { productImageCacheService } from './services/sync/ProductImageCacheService';
 import { posCloudStagingService } from './services/sync/PosCloudStagingService';
+import { withoutZSales, zSalesOutput, zSalesRole } from './utils/zSalesOutput';
 import { buildNativeZReportContent } from './services/recovery/NativeZReport';
 import { calculateZReportStats } from './utils/analytics';
 import { buildServiceTypeReport } from './utils/orderServiceType';
@@ -13193,6 +13194,10 @@ const AppContent: React.FC = () => {
         console.log(`🖨️ Cierre Z ${newZReport.sequenceNumber}: enviando impresión automática a la impresora de tickets.`);
         try {
           const printed = await ThermalPrinterService.printZReport(newZReport, hiddenModules, config, {
+            sales: zSalesOutput({
+              config, terminalId: getCurrentTerminal()?.id === terminalId ? terminalId : undefined,
+              role: zSalesRole(currentUser, roles, users), users,
+            }, 'print', terminalTransactions),
             terminalId,
             preferredPrinterId,
             jobType: 'TICKET',
@@ -13210,7 +13215,7 @@ const AppContent: React.FC = () => {
       if (shouldEmailZReport && zReportRecipients) {
         const emailResult = await sendZReportEmailViaErp({
           recipients: zReportRecipients,
-          report: newZReport,
+          report: withoutZSales(newZReport),
           config,
         });
         if (emailResult.success) {
@@ -14863,6 +14868,7 @@ const AppContent: React.FC = () => {
       case 'SETTINGS':
         return (
           <Settings
+            salesTerminalId={getCurrentTerminal()?.id}
             config={config}
             onOpenAttendance={() => setCurrentView('ATTENDANCE')}
             users={users}
@@ -14949,6 +14955,7 @@ const AppContent: React.FC = () => {
       case 'SETTINGS_SYNC':
         return (
           <Settings
+            salesTerminalId={getCurrentTerminal()?.id}
             config={config}
             onOpenAttendance={() => setCurrentView('ATTENDANCE')}
             users={users}
@@ -15174,6 +15181,8 @@ const AppContent: React.FC = () => {
 
           return (
             <ZReportDashboard
+              salesTerminalId={getCurrentTerminal()?.id}
+              users={users}
               transactions={terminalTransactions}
               cashMovements={terminalMovements}
               collections={collections}

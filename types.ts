@@ -756,6 +756,7 @@ export interface TerminalConfig {
       maxCashInDrawer: number;
       askGuestsOnTicketOpen: boolean;
       autoPrintZReport: boolean;
+      zSalesReports?: ZSalesReportOptions;
       /** Imprime un comprobante al registrar una entrada o salida de efectivo. */
       autoPrintCashMovementReceipt?: boolean;
       zReportEmails?: string;
@@ -2839,6 +2840,12 @@ export type Permission =
   | 'POS_CLOSE_X'
   | 'POS_CLOSE_Z'
   | 'POS_REPEAT_Z_REPORT'
+  | 'POS_Z_VIEW_SELLER'
+  | 'POS_Z_VIEW_HOUR'
+  | 'POS_Z_VIEW_ITEM'
+  | 'POS_Z_VIEW_DEPARTMENT'
+  | 'POS_Z_VIEW_SECTION'
+  | 'POS_Z_VIEW_BRAND'
   | 'POS_VIEW_ACTIVE_CASH'
   | 'CASH_IN_OUT'
   | 'POS_MANAGE_PARKED'
@@ -3076,6 +3083,19 @@ export interface ServiceTypeTransactionLine {
 }
 
 export type ZReportModule = 'FINANCIAL' | 'PAYMENTS' | 'CASH_DETAILS' | 'KPIS' | 'AUDIT';
+
+export type ZSalesReportId = 'SELLER_SUMMARY' | 'HOURLY_SALES' | 'ITEM_SUMMARY'
+  | 'DEPARTMENT_SUMMARY' | 'SECTION_SUMMARY' | 'BRAND_SUMMARY';
+export type ZSalesReportOptions = Partial<Record<ZSalesReportId, { enabled: boolean; print: boolean }>>;
+export interface ZSalesReportRow {
+  label: string;
+  code?: string;
+  quantity: number;
+  netSales: number;
+  transactionCount: number;
+  percentage: number;
+}
+export type ZSalesReports = Partial<Record<ZSalesReportId, ZSalesReportRow[]>>;
 
 export type CloseReportSection =
   | 'SELLER_SUMMARY'

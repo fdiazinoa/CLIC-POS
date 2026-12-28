@@ -25,6 +25,7 @@ import AccessibilityToggle from './AccessibilityToggle';
 import SettingsOperational from './SettingsOperational';
 import { mergeDocumentSeriesCollection } from '../utils/documentSeriesIdentity';
 import { isPartialXReportAllowed } from '../utils/seriesValidation';
+import { Z_SALES_REPORTS } from '../utils/zSalesReports';
 import { CLOSE_REPORT_SECTION_OPTIONS, type CloseReportType } from '../utils/closeReportOptions';
 import { resolveDeviceProfile } from '../utils/deviceProfile';
 import ServiceTaxPolicyEditor from './ServiceTaxPolicyEditor';
@@ -324,6 +325,9 @@ const TerminalSettings: React.FC<TerminalSettingsProps> = ({ config, onUpdateCon
          activeTerminal.config.currentDeviceId === currentDeviceId &&
          !activeTerminal.config.isPrimaryNode;
    }, [activeTerminal, currentDeviceId]);
+
+   const erpSalesPolicy = Boolean(activeTerminal?.config.erpBinding?.terminalId || activeTerminal?.config.erpTerminalId);
+   const salesPolicyReadOnly = isReadOnly || erpSalesPolicy || !canManageTerminal;
 
    const clampInteger = (rawValue: string, min: number, max?: number) => {
       const parsed = Number.parseInt(rawValue || String(min), 10);
@@ -1005,6 +1009,38 @@ const TerminalSettings: React.FC<TerminalSettingsProps> = ({ config, onUpdateCon
                                     )}
                                  </div>
                               </section>
+                              <section className="rounded-[2rem] border border-slate-200 bg-white p-5 md:p-6 shadow-sm space-y-3">
+                                 <h4 className="text-lg font-black text-slate-800">Reportes adicionales del cierre Z</h4>
+                                 <p className="text-xs font-medium text-slate-500">
+                                    Cada reporte requiere permiso del rol POS. Imprimir lo incluye al imprimir o repetir el Z.
+                                    {erpSalesPolicy && ' Esta terminal se configura desde el ERP.'}
+                                 </p>
+                                 <div className="grid grid-cols-[1fr_4rem_4rem] items-center gap-3 text-center text-xs font-bold text-slate-600">
+                                    <span className="text-left">Reporte</span><span>Activar</span><span>Imprimir</span>
+                                    {Z_SALES_REPORTS.map(({ id, label }) => {
+                                       const reports = activeTerminal.config.workflow.session.zSalesReports;
+                                       const enabled = reports?.[id]?.enabled === true;
+                                       const print = enabled && reports?.[id]?.print === true;
+                                       const update = (active: boolean, include: boolean) => {
+                                          if (salesPolicyReadOnly) return;
+                                          handleUpdateActiveConfig('workflow.session', 'zSalesReports', {
+                                             ...reports, [id]: { enabled: active, print: active && include },
+                                          });
+                                       };
+                                       return (
+                                          <React.Fragment key={id}>
+                                             <span className="text-left text-sm text-slate-800">{label}</span>
+                                             <input type="checkbox" className="h-5 w-5 justify-self-center accent-indigo-600"
+                                                aria-label={`Activar ${label}`} checked={enabled} disabled={salesPolicyReadOnly}
+                                                onChange={event => update(event.target.checked, false)} />
+                                             <input type="checkbox" className="h-5 w-5 justify-self-center accent-indigo-600"
+                                                aria-label={`Imprimir ${label}`} checked={print} disabled={salesPolicyReadOnly || !enabled}
+                                                onChange={event => update(enabled, event.target.checked)} />
+                                          </React.Fragment>
+                                       );
+                                    })}
+                                 </div>
+                              </section>
                               <section className="rounded-[2rem] border border-slate-200 bg-white p-5 md:p-6 shadow-sm space-y-5">
                                  <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
                                     <div>
@@ -1035,6 +1071,8 @@ const TerminalSettings: React.FC<TerminalSettingsProps> = ({ config, onUpdateCon
                                  {closeOptionsUserId && (
                                     <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
                                        {(['X', 'Z'] as CloseReportType[]).map(reportType => {
+                                          const options = CLOSE_REPORT_SECTION_OPTIONS.filter(option =>
+                                             reportType === 'X' || option.id === 'TAX_SUMMARY' || option.id === 'CURRENCY_BREAKDOWN');
                                           const selectedSections = activeTerminal.config.workflow.session.closeReportOptionsByUser?.[closeOptionsUserId]?.[reportType] || [];
                                           return (
                                              <div key={reportType} className="rounded-3xl border border-slate-200 bg-slate-50/80 p-4 space-y-3">
@@ -1043,9 +1081,9 @@ const TerminalSettings: React.FC<TerminalSettingsProps> = ({ config, onUpdateCon
                                                       <p className="font-black text-slate-800">Cierre {reportType}</p>
                                                       <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">{reportType === 'X' ? 'Corte parcial' : 'Cierre definitivo'}</p>
                                                    </div>
-                                                   <span className="rounded-full bg-white px-3 py-1 text-xs font-black text-indigo-600 shadow-sm">{selectedSections.length} activos</span>
+                                                   <span className="rounded-full bg-white px-3 py-1 text-xs font-black text-indigo-600 shadow-sm">{options.filter(option => selectedSections.includes(option.id)).length} activos</span>
                                                 </div>
-                                                {CLOSE_REPORT_SECTION_OPTIONS.map(option => {
+                                                {options.map(option => {
                                                    const checked = selectedSections.includes(option.id);
                                                    return (
                                                       <label key={option.id} className={`flex cursor-pointer items-start gap-3 rounded-2xl border p-3 transition ${checked ? 'border-indigo-300 bg-indigo-50' : 'border-slate-200 bg-white'} ${isReadOnly ? 'cursor-not-allowed opacity-60' : ''}`}>
