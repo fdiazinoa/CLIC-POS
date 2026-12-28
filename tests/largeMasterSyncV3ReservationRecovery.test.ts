@@ -321,7 +321,8 @@ for(const durable of [false,true])for(const ambiguity of ['none','commit-respons
   const app=actualCallback('App.tsx','handleTransactionComplete',{assertFormatsPostingClosed,config:f.config,deviceId:id(50),db,LARGE_MASTER_SYNC_V3_CANDIDATE_ENABLED:true,
    persistV3FinancialTransaction:f.persistV3FinancialTransaction,fiscalSinglePreparation:{commit:()=>{throw Error('PREPARATION_CONTROLLER_DISCONNECTED');}},readV3CompletedReservation:f.readV3CompletedReservation,
    setTransactions:()=>{if(['publication','close-reopen','settings-remount'].includes(ambiguity)&&!ui.publicationFailed){ui.publicationFailed=true;throw Error('injected-ui-publication');}},
-   setCustomers:no,syncFiscalDocument:async()=>{},backgroundSyncManager:{triggerSync:async()=>{}},console:log});
+   setCustomers:no,recordCheckoutDiagnostic:no,syncFiscalDocument:async()=>{},
+   backgroundSyncManager:{triggerSync:async()=>{},flushDurableOutboxNow:async()=>{}},console:log});
   const context={restoreReservation:(id:string)=>f.restoreV3ReservationReference(id,warehouse),validate:(lines:any[],ref:any)=>f.session.validate(f.config,lines,tariff,warehouse,'SALE',undefined,ref),
    completedReservation:(r:any,lines:any[],customerId?:string)=>f.readV3CompletedReservation({reservationId:r.id,claimId:reservationClaimId(r.id),expectedSource:r,lines,customerId})};
   const shared:Record<string,any>={isRetailMode:false,legacyFiscalAttemptRef:{current:new LegacyFiscalCheckoutAttempt()},fiscalStatus:{hasNCF:false,type:'B02',remaining:0,total:0},trackingCheckoutRef:{current:null},isIntermediateFractionPayment:false,describeV3Error,describeFiscalCheckoutFailure,paymentFinalizationStartedAtRef:{current:0},dbAdapter:f.adapter,dispatchCheckoutRef:{current:null},dispatchProjection:null,activeV3Reservation:recovery,v3Operational:context,fiscalCompliance:{mode:'NONE'},fiscalCheckoutRef:{current:null},fiscalCheckoutOperationRef:{current:null},fiscalWorkflowV2Client:{pendingCheckoutInfo:async()=>null,enabled:()=>false,reserveCheckout:()=>{throw Error('UNEXPECTED_FISCAL_CHECKOUT_IN_NONE_FIXTURE');}},activeRecoveredReservation:source,cart:source.items.map((line:any)=>({...line,v3ReservationId:source.id})),processedCart:source.items,cartTotal:1000,cartTax:0,cartTip:0,
@@ -469,7 +470,7 @@ test('actual beforePaymentEffects rejects changed taxability before a gateway, w
    v3Operational:{validate:(lines:any[],reference:any)=>f.session.validate(config,lines,tariff,warehouse,'SALE',undefined,reference)},fiscalCompliance:{mode:'NONE'},
    fiscalWorkflowV2Client:{pendingCheckoutInfo:async()=>null,enabled:()=>false,offlineReady:async()=>false},hasV3ReservationCart:false,activeV3Reservation:null,activeRecoveredReservation:null,
    selectedCustomer:null,activeDirectV3TicketId:null,activeTable:null,fiscalCheckoutRef:{current:null},fiscalCheckoutOperationRef:{current:null},offlineTableFiscalContextRef:{current:undefined},trackingCheckoutRef:{current:null},
-   isIntermediateFractionPayment:false,setLargeMasterSyncV3CriticalOperation:()=>{}};
+   isIntermediateFractionPayment:false,recordCheckoutDiagnostic:()=>{},setLargeMasterSyncV3CriticalOperation:()=>{}};
   refs.resolveCommittedDispatchReceipt=actualCallback('components/POSInterface.tsx','resolveCommittedDispatchReceipt',refs);
   const before=actualCallback('components/POSInterface.tsx','beforeV3PaymentEffects',refs),snapshotBefore=snapshot(f),writes=f.fault.writes;
   await assert.rejects(async()=>{const fence=await before(['tax-card'],['CARD']);effects++;await fence.recordPaymentEffect?.('tax-card');providerCalls++;},/SYNC_V3_ARTICLE_SOURCE_CHANGED:taxable/);
