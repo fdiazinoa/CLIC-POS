@@ -1,3 +1,7 @@
+import { Capacitor, registerPlugin } from '@capacitor/core';
+
+const nativeScanFeedback = registerPlugin<{ playError(): Promise<void> }>('ScanFeedback');
+
 export type ScanFeedbackTone = 'added' | 'not-found';
 export type SalesScanFeedback = ScanFeedbackTone | 'handled' | 'rejected';
 
@@ -37,7 +41,7 @@ function createWavSource(tone: ScanFeedbackTone): string {
    return `data:audio/wav;base64,${btoa(String.fromCharCode(...bytes))}`;
 }
 
-export function playScanFeedbackSound(tone: ScanFeedbackTone): void {
+function playWebScanFeedback(tone: ScanFeedbackTone): void {
    if (typeof Audio === 'undefined') return;
    try {
       const audio = new Audio(sources[tone] ??= createWavSource(tone));
@@ -46,4 +50,12 @@ export function playScanFeedbackSound(tone: ScanFeedbackTone): void {
    } catch {
       // Keep visual feedback when audio is unavailable.
    }
+}
+
+export function playScanFeedbackSound(tone: ScanFeedbackTone): void {
+   if (tone === 'not-found' && Capacitor.getPlatform() === 'android') {
+      void nativeScanFeedback.playError().catch(() => playWebScanFeedback(tone));
+      return;
+   }
+   playWebScanFeedback(tone);
 }
