@@ -82,7 +82,6 @@ import { extractMasterNumberRanges } from '../services/sync/masterNumberRangeCon
 import {
     applyAuthoritativeProductTaxes,
     normalizeErpTaxDefinition,
-    readAuthoritativeProductTaxIds,
 } from './erpFiscalCatalogSync';
 import { productImageCacheService } from '../services/sync/ProductImageCacheService';
 
@@ -908,6 +907,28 @@ const preserveCatalogStock = (incoming: unknown, previous: unknown) => {
     });
 };
 
+// Both V2 routes must populate the tax IDs consumed by the cart. Only the
+// atomic path also owns image preparation. Local edits may replace metadata,
+// but cannot override an explicit ERP decision (including [] or exemption).
+const prepareCatalogProducts = async (rows: unknown[], prepareImages: boolean) => {
+    const normalized = rows.map(row => applyAuthoritativeProductTaxes(asObject(row)));
+    const products = prepareImages
+        ? await productImageCacheService.normalizeIncomingProducts(normalized) as Record<string, unknown>[]
+        : normalized;
+    if ((import.meta as any).env?.VITE_POS_CATALOG_EDITS_ENABLED !== 'true') return products;
+    const { preserveLocalCatalog } = await import('../services/sync/preserveLocalCatalog');
+    const preserved = await preserveLocalCatalog('products', products) as Record<string, unknown>[];
+    const byId = new Map(normalized.filter(row => row.id).map(row => [String(row.id), row]));
+    return preserved.map(product => {
+        const source = byId.get(String(product.id));
+        if (!source) return product;
+        if (Array.isArray(source.appliedTaxIds)) {
+            return { ...product, taxable: source.taxable, tax_ids: [...source.appliedTaxIds], appliedTaxIds: [...source.appliedTaxIds] };
+        }
+        return source.taxable === false ? { ...product, taxable: false } : product;
+    });
+};
+
 const applyConfigPushV2Domain = async (
     scope: string,
     domainPayload: unknown,
@@ -927,7 +948,9 @@ const applyConfigPushV2Domain = async (
         if (!rollbackJournal.has(write.collection)) {
             rollbackJournal.set(write.collection, await db.get(write.collection as any));
         }
-        if (['products', 'productPrices', 'config', 'categories'].includes(write.collection) && (import.meta as any).env?.VITE_POS_CATALOG_EDITS_ENABLED === 'true') {
+        if (write.collection === 'products' && Array.isArray(write.value)) {
+            write.value = await prepareCatalogProducts(write.value, false);
+        } else if (['productPrices', 'config', 'categories'].includes(write.collection) && (import.meta as any).env?.VITE_POS_CATALOG_EDITS_ENABLED === 'true') {
             const { preserveLocalCatalog } = await import('../services/sync/preserveLocalCatalog');
             write.value = await preserveLocalCatalog(write.collection, write.value);
         }
@@ -992,22 +1015,7 @@ const applyConfigPushV2DomainsAtomically = async (
             value = value.map(normalizeErpTaxDefinition).filter((tax) => Boolean(tax.id));
         }
         if (collection === 'products' && Array.isArray(value)) {
-            const authoritative = await productImageCacheService.normalizeIncomingProducts(
-                value.map((product) => applyAuthoritativeProductTaxes(asObject(product))),
-            ) as Record<string, unknown>[];
-            if ((import.meta as any).env?.VITE_POS_CATALOG_EDITS_ENABLED === 'true') {
-                const { preserveLocalCatalog } = await import('../services/sync/preserveLocalCatalog');
-                const preserved = await preserveLocalCatalog(collection, authoritative) as Record<string, unknown>[];
-                const sourceById = new Map(authoritative.map((product) => [String(product.id || ''), product]));
-                value = preserved.map((product) => {
-                    const source = sourceById.get(String(product.id || ''));
-                    return source && readAuthoritativeProductTaxIds(source) !== undefined
-                        ? applyAuthoritativeProductTaxes({ ...product, taxable: source.taxable, tax_ids: source.tax_ids })
-                        : product;
-                });
-            } else {
-                value = authoritative;
-            }
+            value = await prepareCatalogProducts(value, true);
         } else if (['productPrices', 'config', 'categories'].includes(collection) && (import.meta as any).env?.VITE_POS_CATALOG_EDITS_ENABLED === 'true') {
             const { preserveLocalCatalog } = await import('../services/sync/preserveLocalCatalog');
             value = await preserveLocalCatalog(collection, value);

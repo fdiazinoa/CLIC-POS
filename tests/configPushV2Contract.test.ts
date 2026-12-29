@@ -1311,3 +1311,40 @@ test('inventory V2 crossing an ACK leaves the immutable snapshot pending and acc
     assert.equal(next.acks[0].status, 'APPLIED');
     assert.equal((collections.get('productStocks') as any[])[0].quantity, 9);
 });
+
+test('catalog-only ERP taxes reach the POS cart before ACK without replacing inventory', async () => {
+    const { calculateLineFiscalValuesForTransaction, resolveEffectiveTaxIds } = await import('../utils/fiscalBreakdown');
+    const { normalizeErpTaxDefinition } = await import('../utils/erpFiscalCatalogSync');
+    const { config } = resetHarness();
+    config.taxes = [normalizeErpTaxDefinition({ id: taxId, name: 'ITBIS', rate: 18 })];
+    config.taxRate = 0;
+    const terminal = { operational: { defaultTaxIds: [] } } as any;
+    const stock = [{ id: 'P_W', quantity: 11, erpOpening: { quantity: 12, cost: 5 } }];
+    collections.set('productStocks', clone(stock));
+    collections.set('products', [{ id: 'P', stock: 11, stockBalances: { W: 11 } }]);
+    const items = [
+        { id: 'P', taxable: true, tax_ids: [taxId], price: 12, stock: 0 },
+        { id: 'alias', tax_id: taxId },
+        { id: 'metadata', metadata: { taxIds: [taxId, 'other', taxId] } },
+        { id: 'empty', taxable: true, tax_ids: [] },
+        { id: 'exempt', taxable: false, taxId },
+        { id: 'legacy' },
+    ];
+    const readCart = () => (collections.get('products') as any[]).map(item => ({
+        ...item, quantity: 1, appliedTaxIds: resolveEffectiveTaxIds(item.appliedTaxIds, terminal, item.taxable),
+    }));
+    let atAck: string[][] = [];
+    const { acks } = await runEvent({
+        id: 'tax-cart', scopes: ['catalog'], versions: { catalog: 15 },
+        domains: { catalog: { masters: { items } } },
+        onAck: () => { atAck = readCart().map(p => p.appliedTaxIds); },
+    });
+    assert.deepEqual(acks.map(ack => ack.status), ['APPLIED']);
+    const [product] = readCart();
+    const [line] = calculateLineFiscalValuesForTransaction([product], config, { isTaxIncluded: true, terminalConfig: terminal });
+    assert.deepEqual([line.netAmount, line.taxAmount, line.totalAmount].map(n => n.toFixed(2)), ['10.17','1.83','12.00']);
+    assert.deepEqual(atAck, [[taxId], [taxId], [taxId, 'other'], [], [], []]);
+    assert.equal(product.stock, 11);
+    assert.deepEqual(product.stockBalances, { W: 11 });
+    assert.deepEqual(collections.get('productStocks'), stock);
+});
