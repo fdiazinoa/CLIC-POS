@@ -73,6 +73,7 @@ class AndroidPrinterBridge @JvmOverloads constructor(context: Context, webView: 
                   var asyncInFlight = window.__CLIC_NATIVE_ASYNC_IN_FLIGHT__ || new Map();
                   window.__CLIC_NATIVE_ASYNC_IN_FLIGHT__ = asyncInFlight;
                   var asyncMethods = {
+                    printZpl: true,
                     printEscPos: true,
                     printEscpos: true,
                     printRaw: true,
@@ -189,6 +190,7 @@ class AndroidPrinterBridge @JvmOverloads constructor(context: Context, webView: 
                       }
                     },
                     validateDgiiRnc: function (payload) { return call('validateDgiiRnc', payload); },
+                    printZpl: function (payload) { return call('printZpl', payload); },
                     printEscPos: function (payload) { return call('printEscPos', payload); },
                     printEscpos: function (payload) { return call('printEscpos', payload); },
                     printRaw: function (payload) { return call('printRaw', payload); },
@@ -290,6 +292,54 @@ class AndroidPrinterBridge @JvmOverloads constructor(context: Context, webView: 
 
     @JavascriptInterface
     fun printRaw(payloadJson: String?): String = printEscPos(payloadJson)
+
+    @JavascriptInterface
+    fun printZpl(payloadJson: String?): String {
+        val payload = try {
+            JSONObject(payloadJson ?: "{}")
+        } catch (_: Exception) {
+            return error("El trabajo ZPL no es válido.", "PAYLOAD_INVALID")
+        }
+        val address = payload.optString("printerAddress", "").trim()
+        val printerId = payload.optString("printerId", "").trim()
+        if (payload.optString("connection") != "USB" || payload.optString("role") != "LABEL" ||
+            address.isEmpty() || printerId.isEmpty()) {
+            return error("Selecciona la Zebra ZD411 USB de etiquetas.", "PAYLOAD_INVALID")
+        }
+
+        val rawBytes = try {
+            Base64.decode(payload.optString("dataBase64"), Base64.DEFAULT)
+        } catch (_: IllegalArgumentException) {
+            return error("El trabajo ZPL no es válido.", "PAYLOAD_INVALID")
+        }
+        if (rawBytes.isEmpty()) return error("El trabajo ZPL está vacío.", "PAYLOAD_INVALID")
+
+        val transfer = try {
+            val usbManager = appContext.getSystemService(Context.USB_SERVICE) as? UsbManager
+            val device = usbManager?.deviceList?.values?.singleOrNull { candidate ->
+                candidate.vendorId == 0x0a5f && isUsbPrinterCandidate(candidate) &&
+                    usbDeviceId(candidate) == printerId && usbDeviceAddress(candidate) == address &&
+                    Regex("\\bZD411[DT]?\\b", RegexOption.IGNORE_CASE).containsMatchIn(usbDeviceName(candidate)) &&
+                    Regex("\\b203\\s*DPI\\b", RegexOption.IGNORE_CASE).containsMatchIn(usbDeviceName(candidate)) &&
+                    Regex("\\bZPL\\b", RegexOption.IGNORE_CASE).containsMatchIn(usbDeviceName(candidate))
+            } ?: return error("No se encontró la Zebra ZD411 USB vinculada.", "ZPL_USB_UNAVAILABLE")
+            openUsbTransfer(device)
+        } catch (_: Exception) {
+            return error("No se abrió la conexión USB con la Zebra.", "ZPL_USB_UNAVAILABLE")
+        }
+
+        return try {
+            writeUsbBytes(transfer.connection, transfer.endpoint, rawBytes)
+            toJson(ClicPOSBluetoothPrinterManager.PrintResult(
+                status = "success", success = true, printed = false,
+                message = "Trabajo ZPL enviado por USB."
+            ))
+        } catch (_: Exception) {
+            error("No se pudo confirmar el envío USB. Comprueba si salió una etiqueta antes de reintentar.", "ZPL_USB_WRITE_UNCERTAIN")
+        } finally {
+            closeUsbTransfer(transfer)
+        }
+    }
 
     @JavascriptInterface
     fun printHtml(payloadJson: String?): String {
@@ -813,12 +863,13 @@ class AndroidPrinterBridge @JvmOverloads constructor(context: Context, webView: 
     fun callAsync(requestID: String?, method: String?, payloadJson: String?) {
         if (requestID.isNullOrBlank() || method.isNullOrBlank()) return
         val executor = when (method) {
-            "printEscPos", "printEscpos", "printRaw", "printHtml", "print" -> printBridgeExecutor
+            "printZpl", "printEscPos", "printEscpos", "printRaw", "printHtml", "print" -> printBridgeExecutor
             else -> asyncBridgeExecutor
         }
         executor.execute {
             val raw = runCatching {
                 when (method) {
+                    "printZpl" -> printZpl(payloadJson)
                     "printEscPos" -> printEscPos(payloadJson)
                     "printEscpos" -> printEscpos(payloadJson)
                     "printRaw" -> printRaw(payloadJson)

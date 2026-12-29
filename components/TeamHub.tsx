@@ -8,6 +8,7 @@ import {
    FileBarChart, AlertOctagon, Download, Edit2, User as UserIcon, Fingerprint
 } from 'lucide-react';
 import { User, RoleDefinition, Shift, ZReportModule } from '../types';
+import { Z_SALES_REPORTS } from '../utils/zSalesReports';
 import { AVAILABLE_PERMISSIONS } from '../constants';
 import { RECOVER_OTHER_SELLER_PARKED_SALES } from '../utils/directSaleParkedTickets';
 import LocalUserProfileModal from './LocalUserProfileModal';
@@ -314,10 +315,13 @@ const TeamHub: React.FC<TeamHubProps> = ({
       setRoleSaveStatus('idle');
    };
 
+   const requiresExplicitGrant = (key: string) =>
+      key === RECOVER_OTHER_SELLER_PARKED_SALES || Z_SALES_REPORTS.some(({ permission }) => permission === key);
+
    const togglePermission = (roleId: string, permKey: string) => {
       if (erpManaged) return;
       const updatedRoles = roles.map(role => {
-         if (role.id === roleId && (permKey === RECOVER_OTHER_SELLER_PARKED_SALES || !role.permissions.includes('ALL'))) {
+         if (role.id === roleId && (requiresExplicitGrant(permKey) || !role.permissions.includes('ALL'))) {
             const permission = permKey as any; // Cast to any first to avoid strict check issues with string
             const newRole = {
                ...role,
@@ -920,7 +924,7 @@ const TeamHub: React.FC<TeamHubProps> = ({
                                        <h2 className="text-3xl font-black text-gray-800">{editingRole.name}</h2>
                                     )}
                                  <p className="text-gray-500 text-sm mt-1">
-                                       {editingRole.permissions.includes('ALL') ? 'ALL concede los permisos generales. La recuperación de ventas en espera de otros vendedores requiere activar su opción.' : erpManaged ? 'Permisos definidos por el ERP (solo lectura).' : editingRole.isSystem ? 'Rol de sistema (Solo lectura parcial).' : 'Define los accesos para este perfil.'}
+                                       {editingRole.permissions.includes('ALL') ? 'ALL concede los permisos generales. Activa por separado los reportes de ventas del Z y la recuperación de ventas en espera de otros vendedores.' : erpManaged ? 'Permisos definidos por el ERP (solo lectura).' : editingRole.isSystem ? 'Rol de sistema (Solo lectura parcial).' : 'Define los accesos para este perfil.'}
                                     </p>
                                  </div>
                               </div>
@@ -966,7 +970,7 @@ const TeamHub: React.FC<TeamHubProps> = ({
                                        </h4>
                                        <div className="space-y-4">
                                           {perms.map(perm => {
-                                             const grantedByAll = perm.key !== RECOVER_OTHER_SELLER_PARKED_SALES && editingRole.permissions.includes('ALL');
+                                             const grantedByAll = !requiresExplicitGrant(perm.key) && editingRole.permissions.includes('ALL');
                                              const isEnabled = grantedByAll || editingRole.permissions.includes(perm.key as any);
                                              return (
                                                 <div

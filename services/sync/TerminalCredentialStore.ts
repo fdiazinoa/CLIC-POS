@@ -266,6 +266,8 @@ export const readTerminalCredentialsSync = (): TerminalCredentials => {
     const storedIdentity = withoutConfigSnapshot(stored);
     const merged = mergeCredentials(storedIdentity, buildFromLegacyKeys(storage));
     const normalized = normalizeTerminalCredentialsIdentity(merged);
+    // A read of an empty WebView must not manufacture an explicit unbind.
+    if (!merged.terminalId && !merged.erpTerminalId) return normalized;
     if (
         stored.configSnapshot
         || normalized.identityMigrationRequired
@@ -296,25 +298,98 @@ export const buildTerminalSyncAuthHeaders = (): Record<string, string> => {
     return syncToken ? { 'X-Sync-Token': syncToken } : {};
 };
 
+const blockedIdentity = (storage: Storage, ...sources: TerminalCredentials[]) => {
+    const blocked = /REVOKED|SUPERSEDED|TAKEOVER|NOT_AUTHORIZED|NEEDS_REAUTH|MISMATCH|AUTH_ERROR|PAIRING_REQUIRED|TOKEN_INVALID|UNBOUND|BLOCKED|HOLD|BINDING_ERROR/i;
+    return isTerminalAuthorizationSuperseded(storage)
+        || !!storage.getItem(TERMINAL_AUTHORIZATION_BLOCK_STORAGE_KEY)
+        || blocked.test(storage.getItem('clic_terminal_binding_status') || '')
+        || blocked.test(storage.getItem('clic_sync_auth_status') || '')
+        || sources.some(c => blocked.test(c.authStatus || '') || blocked.test(c.lastAuthError || ''));
+};
+
+// Only hydrate a missing mirror from this installation. A null in an explicit
+// patch remains a deletion everywhere else (including revocation and rotation).
+const recoverMissingMirror = (
+    storage: Storage, native: TerminalCredentials, local: TerminalCredentials,
+): TerminalCredentials => {
+    const raw = storage.getItem(CREDENTIALS_KEY);
+    const stored = readJson(raw);
+    const legacy = buildFromLegacyKeys(storage);
+    const id = separateTerminalIdentity(native).erpTerminalId;
+    const scope = ['deviceId', 'tenantId', 'erpTenantId', 'companyId', 'storeId', 'deviceToken', 'syncToken'] as const;
+    const mismatch = [stored, legacy].some(source => scope.some(key =>
+        source[key] !== undefined && source[key] !== native[key]));
+    const binding = storage.getItem('clic_terminal_binding_status');
+    // 1845 could materialize nulls while normalizing an empty mirror. Only
+    // recognize that shape with the original BOUND device, scope and token.
+    const normalizedGap = stored.identityMigrationRequired === true
+        && stored.authStatus === 'BOUND' && native.authStatus === 'BOUND'
+        && stored.terminalId === null && stored.erpTerminalId === null
+        && !!stored.deviceToken && !!stored.deviceId && !!stored.companyId && !!stored.storeId
+        && !!(stored.erpTenantId || stored.tenantId)
+        && stored.syncToken === native.syncToken;
+    if (!id || !native.deviceId || native.deviceId !== legacy.deviceId
+        || !(native.tenantId || native.erpTenantId) || !(native.deviceToken || native.syncToken)
+        || [native.terminalId, native.erpTerminalId].some(value => value && value !== id)
+        || mismatch || (binding && binding !== 'BOUND') || (raw !== null && !normalizedGap)
+        || storage.getItem(AUTH_PROJECTION_MARKER) || storage.getItem('clic_pos_terminal_setup_pending') === '1'
+        || blockedIdentity(storage, native, local, stored, legacy)) {
+        throw Error('SYNC_BINDING_RECOVERY_CONFLICT');
+    }
+    return normalizeTerminalCredentialsIdentity(native);
+};
+
 export const readTerminalCredentials = async (): Promise<TerminalCredentials> => {
     await (await import('./BindingAuthEvidencePersistence')).recoverBindingAuthEvidence();
     const storage = getStorage();
-    const local = readTerminalCredentialsSync();
-    const localConfigSnapshot = storage ? readConfigSnapshot(storage) : null;
-    try {
-        const result = await Preferences.get({ key: CREDENTIALS_KEY });
-        const fromPreferences = readJson(result?.value || null);
-        return normalizeTerminalCredentialsIdentity(mergeCredentials(
-            localConfigSnapshot ? { configSnapshot: localConfigSnapshot } : {},
-            fromPreferences,
-            local,
-        ));
-    } catch {
-        return normalizeTerminalCredentialsIdentity(mergeCredentials(
-            localConfigSnapshot ? { configSnapshot: localConfigSnapshot } : {},
-            local,
-        ));
+    const generation = credentialWriteGeneration;
+    const raw = storage?.getItem(CREDENTIALS_KEY);
+    const result = await readNativeCredentialsForProjection();
+    if (generation !== credentialWriteGeneration || storage?.getItem(CREDENTIALS_KEY) !== raw) {
+        throw Error('SYNC_AUTH_SESSION_CHANGED');
     }
+    const native = readJson(result);
+    const nativeId = separateTerminalIdentity(native).erpTerminalId;
+    const stored = readJson(raw || null);
+    const legacy = storage ? buildFromLegacyKeys(storage) : {};
+    const scope = ['deviceId', 'tenantId', 'erpTenantId', 'companyId', 'storeId'] as const;
+    // A revoked native document may no longer retain its terminal UUID.
+    if (!storage || blockedIdentity(storage, native, stored, legacy)
+        || [stored, legacy].some(c =>
+            (nativeId && c.terminalId && c.terminalId !== nativeId)
+            || (nativeId && c.erpTerminalId && c.erpTerminalId !== nativeId)
+            || scope.some(k => native[k] && c[k] && native[k] !== c[k]))) {
+        throw Error('SYNC_BINDING_RECOVERY_CONFLICT');
+    }
+    const local = readTerminalCredentialsSync();
+    if (nativeId && !local.erpTerminalId) {
+        if (!storage) throw Error('SYNC_BINDING_RECOVERY_CONFLICT');
+        return recoverMissingMirror(storage, native, local);
+    }
+    const snapshot = storage && readConfigSnapshot(storage);
+    return normalizeTerminalCredentialsIdentity(mergeCredentials(
+        snapshot ? { configSnapshot: snapshot } : {}, native, local,
+    ));
+};
+
+// Boot is a projection, not a credential update. Never write a partial WebView
+// document back to Preferences, even when the next read retries after failure.
+export const projectBootCredentials = (credentials: TerminalCredentials, deviceId: string): boolean => {
+    const storage = getStorage();
+    if (!storage || blockedIdentity(storage, credentials)
+        || (credentials.deviceId && credentials.deviceId !== deviceId)) return false;
+    if (credentials.terminalId || credentials.deviceToken || credentials.syncToken) {
+        writeLegacyMirrors(credentials);
+        if (!storage.getItem(AUTH_PROJECTION_MARKER)) {
+            try {
+                storage.setItem(CREDENTIALS_KEY, JSON.stringify(withoutConfigSnapshot(credentials)));
+            } catch {
+                // Keep the native source intact if WebView quota is exhausted.
+                return false;
+            }
+        }
+    }
+    return true;
 };
 
 const persistTerminalCredentialsNative = (next: TerminalCredentials, generation: number): Promise<void> => {
