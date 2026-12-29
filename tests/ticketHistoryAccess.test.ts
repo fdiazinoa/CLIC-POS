@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {Z_SALES_REPORTS} from '../utils/zSalesReports';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import ts from 'typescript';
@@ -40,8 +41,15 @@ test('actual history wrapper denies mounting without permission and survives Str
 test('editable ALL roles retain wildcard semantics and cannot silently revoke other capabilities',()=>{
  const team=source('components/TeamHub.tsx');let updated:any;
  const roles=[{id:'CUSTOM',permissions:['ALL','POS_EXTRA']}];
- const toggle=evaluate(declaration(team,'togglePermission'),{erpManaged:false,roles,RECOVER_OTHER_SELLER_PARKED_SALES,editingRole:null,setEditingRole:()=>{},onUpdateRoles:(value:any)=>updated=value,setRoleSaveStatus:()=>{}});
+ const requiresExplicitGrant=evaluate(declaration(team,'requiresExplicitGrant'),{RECOVER_OTHER_SELLER_PARKED_SALES,Z_SALES_REPORTS});
+ const toggle=evaluate(declaration(team,'togglePermission'),{erpManaged:false,roles,requiresExplicitGrant,editingRole:null,setEditingRole:()=>{},onUpdateRoles:(value:any)=>updated=value,setRoleSaveStatus:()=>{}});
  toggle('CUSTOM','POS_VIEW_TICKET_HISTORY');assert.deepEqual(updated,roles);
+ for(const permission of [RECOVER_OTHER_SELLER_PARKED_SALES,...Z_SALES_REPORTS.map(report=>report.permission)]){
+  roles[0].permissions=['ALL','POS_EXTRA'];
+  toggle('CUSTOM',permission);assert.deepEqual(updated[0].permissions,['ALL','POS_EXTRA',permission]);
+  roles[0].permissions=updated[0].permissions;
+  toggle('CUSTOM',permission);assert.deepEqual(updated[0].permissions,['ALL','POS_EXTRA']);
+ }
  roles[0].permissions=['POS_CHECKOUT','POS_VIEW_TICKET_HISTORY'];toggle('CUSTOM','POS_VIEW_TICKET_HISTORY');
  assert.deepEqual(updated[0].permissions,['POS_CHECKOUT']);
 });
