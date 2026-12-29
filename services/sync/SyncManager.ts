@@ -1,3 +1,4 @@
+import { readInventoryNet } from '../../utils/inventoryOpening';
 import { openDayEnabled } from '../recovery/OpenDayFlag';
 import { posSecurityV2SetupHeaders } from './PosSecurityV2Transport';
 import { receivePosSecurityV2 } from './PosSecurityV2Sync';
@@ -3155,6 +3156,7 @@ class SyncManager {
         );
         const nextStockKeys = new Set<string>();
 
+        const reconcile = await readInventoryNet(dbAdapter, isNativeAndroidRuntime());
         freezePhase('INVENTORY_DIRECT_MATCH_START', localProducts.length);
         const matchBalances = createInventoryBalanceMatcher(localProducts, remoteBalances);
         freezePhase('INVENTORY_DIRECT_INDEX_READY', remoteBalances.length);
@@ -3187,7 +3189,7 @@ class SyncManager {
             const nextProduct: Product = {
                 ...product,
                 stockBalances: normalizedStockBalances,
-                stock: Object.values(normalizedStockBalances).reduce((sum, quantity) => sum + Number(quantity || 0), 0),
+                stock: 0,
                 updatedAt: typeof (matchedBalances[0] as any)?.updatedAt === 'string'
                     ? (matchedBalances[0] as any).updatedAt
                     : product.updatedAt || now,
@@ -3197,8 +3199,12 @@ class SyncManager {
             updatedProducts.add(nextProduct.id);
 
             for (const warehouseId of warehouseIds) {
-                const quantity = Number(normalizedStockBalances?.[warehouseId] ?? 0);
+                const { quantity, erpOpening } = reconcile(nextProduct.id, warehouseId,
+                    Number(normalizedStockBalances?.[warehouseId] ?? 0), product.cost,
+                    nextStocksById.get(`${nextProduct.id}_${warehouseId}`));
+                normalizedStockBalances[warehouseId] = quantity;
                 const nextStock: ProductStock = {
+                    erpOpening,
                     id: `${nextProduct.id}_${warehouseId}`,
                     productId: nextProduct.id,
                     warehouseId,
@@ -3211,6 +3217,7 @@ class SyncManager {
                 nextStockKeys.add(`${nextProduct.id}::${warehouseId}`);
                 nextStocksById.set(nextStock.id, nextStock);
             }
+            nextProduct.stock = Object.values(normalizedStockBalances).reduce((sum, quantity) => sum + quantity, 0);
         }
         freezePhase('INVENTORY_DIRECT_MATCH_END', localProducts.length);
 
@@ -3278,6 +3285,7 @@ class SyncManager {
         const nextStockKeys = new Set<string>();
         const now = new Date().toISOString();
 
+        const reconcile = await readInventoryNet(dbAdapter, isNativeAndroidRuntime());
         freezePhase('INVENTORY_BLOCK_MATCH_START', localProducts.length);
         const matchBalances = createInventoryBalanceMatcher(localProducts, normalizedBalances);
         freezePhase('INVENTORY_BLOCK_INDEX_READY', normalizedBalances.length);
@@ -3316,7 +3324,7 @@ class SyncManager {
             const nextProduct: Product = {
                 ...product,
                 stockBalances: warehouseBalanceMap,
-                stock: Object.values(warehouseBalanceMap).reduce((sum, quantity) => sum + Number(quantity || 0), 0),
+                stock: 0,
                 updatedAt: matchedBalances.reduce((latest, entry) => {
                     const candidate = typeof (entry?.updated_at || (entry as any)?.updatedAt) === 'string'
                         ? (entry.updated_at || (entry as any)?.updatedAt)
@@ -3343,7 +3351,9 @@ class SyncManager {
                     || ''
                 ).trim() === warehouseId);
                 const matchedBalance = matchedWarehouseBalances[matchedWarehouseBalances.length - 1];
-                const qtyPhysical = Number(warehouseBalanceMap?.[warehouseId] ?? 0);
+                const { quantity: qtyPhysical, erpOpening } = reconcile(nextProduct.id, warehouseId,
+                    Number(warehouseBalanceMap?.[warehouseId] ?? 0), product.cost, existingStock);
+                warehouseBalanceMap[warehouseId] = qtyPhysical;
                 const qtyCommitted = matchedWarehouseBalances.reduce((sum, entry) => {
                     const nextValue = Number(entry?.qty_committed);
                     return Number.isFinite(nextValue) ? sum + nextValue : sum;
@@ -3353,6 +3363,7 @@ class SyncManager {
                     return Number.isFinite(nextValue) ? sum + nextValue : sum;
                 }, 0);
                 const nextStock: ProductStock = {
+                    erpOpening,
                     id: `${nextProduct.id}_${warehouseId}`,
                     productId: nextProduct.id,
                     warehouseId,
@@ -3369,6 +3380,7 @@ class SyncManager {
                 nextStocksById.set(nextStock.id, nextStock);
                 existingStocksByProductWarehouse.set(lookupKey, nextStock);
             }
+            nextProduct.stock = Object.values(warehouseBalanceMap).reduce((sum, quantity) => sum + quantity, 0);
 
             await this.reconcileSnapshotProductStockAliases(nextProduct.id, aliasProductIds, existingStocksByProductWarehouse);
         }

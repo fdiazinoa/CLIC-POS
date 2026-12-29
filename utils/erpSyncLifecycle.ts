@@ -1,3 +1,6 @@
+import { readInventoryNet } from './inventoryOpening';
+import { isNativeAndroidRuntime } from './erpBaseUrl';
+import type { InventoryLedgerEntry, ProductStock } from '../types';
 import { preserveErpLoyaltyFromLegacyConfig, readErpLoyaltyPolicyVersion, setErpLoyaltyBindingStoreId, withErpLoyaltyConfigWrite } from './loyaltyConfigAuthority';
 import { receivePosSecurityV2 } from '../services/sync/PosSecurityV2Sync';
 import { resolveStoredErpTenantIdentity } from './tenantIdentityStorage';
@@ -761,8 +764,25 @@ export const buildConfigPushV2DomainWrites = async (
         addArray('warehouses', domain.warehouses);
         const stocks = firstArray(domain.productStocks, domain.product_stocks);
         const balances = firstArray(domain.balances);
-        if (stocks !== null) writes.set('productStocks', stocks);
-        else if (balances !== null) writes.set('productStocks', normalizeConfigPushV2ProductStocks(balances));
+        const rows = stocks ?? (balances !== null ? normalizeConfigPushV2ProductStocks(balances) : null);
+        if (rows !== null && !rows.some((row: any) => row?.productId && row?.warehouseId)) {
+            writes.set('productStocks', rows);
+        } else if (rows !== null) {
+            const reconcile = await readInventoryNet(dbAdapter, isNativeAndroidRuntime(),
+                async () => await db.get('inventoryLedger') as InventoryLedgerEntry[]);
+            const previous = await db.get('productStocks') as ProductStock[];
+            const byId = new Map((previous || []).map(stock => [stock.id, stock]));
+            writes.set('productStocks', rows.map(raw => {
+                const row = raw as ProductStock;
+                const remote = Number(row?.qtyPhysical ?? row?.quantity);
+                if (!row?.productId || !row.warehouseId || !Number.isFinite(remote)) return raw;
+                const existing = byId.get(row.id);
+                const { quantity, erpOpening } = reconcile(row.productId, row.warehouseId, remote,
+                    existing?.erpOpening?.cost ?? 0, existing);
+                return { ...row, erpOpening, quantity, qtyPhysical: quantity,
+                    qtyAvailable: (row.qtyAvailable ?? remote - (row.qtyCommitted ?? 0)) + quantity - remote };
+            }));
+        }
     } else if (scope === 'catalog') {
         addArray('products', domain.products, domain.items, masters.items);
         addArray('customers', domain.customers, masters.customers);
