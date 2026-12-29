@@ -67,6 +67,7 @@ import {
     ErpLoyaltyPolicyVersion,
     DeviceRole,
     DeviceRoleConfig,
+    type Product,
     TerminalConfig,
     TerminalConfigSnapshot,
 } from '../types';
@@ -867,11 +868,31 @@ const assertConfigPushV2ConfigPersisted = async (expectedValue: unknown): Promis
     return persisted;
 };
 
+// A catalog snapshot replaces product metadata. Only inventory updates own
+// the operational quantities already projected onto an existing product.
+const preserveCatalogStock = (incoming: unknown, previous: unknown) => {
+    if (!Array.isArray(incoming) || !Array.isArray(previous)) return incoming;
+    const byId = new Map<string, Product>();
+    for (const product of previous) {
+        if (product?.id) byId.set(product.id, product);
+    }
+    return incoming.map(product => {
+        const local = byId.get(product?.id);
+        if (!local) return product;
+        return {
+            ...product,
+            ...(local.stockBalances != null ? { stockBalances: local.stockBalances } : {}),
+            ...(Number.isFinite(local.stock) ? { stock: local.stock } : {}),
+        };
+    });
+};
+
 const applyConfigPushV2Domain = async (
     scope: string,
     domainPayload: unknown,
     rollbackJournal: ConfigPushV2RollbackJournal,
     assertBinding: () => void,
+    catalogOnly: boolean,
     loyaltyPolicyVersion?: ErpLoyaltyPolicyVersion,
 ): Promise<string[]> => {
     const writes = await buildConfigPushV2DomainWrites(scope, domainPayload, loyaltyPolicyVersion);
@@ -888,6 +909,9 @@ const applyConfigPushV2Domain = async (
         if (['products', 'productPrices', 'config', 'categories'].includes(write.collection) && (import.meta as any).env?.VITE_POS_CATALOG_EDITS_ENABLED === 'true') {
             const { preserveLocalCatalog } = await import('../services/sync/preserveLocalCatalog');
             write.value = await preserveLocalCatalog(write.collection, write.value);
+        }
+        if (catalogOnly && write.collection === 'products') {
+            write.value = preserveCatalogStock(write.value, rollbackJournal.get('products'));
         }
         assertBinding();
         await db.save(write.collection as any, write.value);
@@ -1579,7 +1603,10 @@ const processConfigPushV2Event = async (
                     } else {
                         for (const scope of scopesToApply) {
                             assertBinding();
-                            touchedCollections.push(...await applyConfigPushV2Domain(scope, domains[scope], rollbackJournal, assertBinding, loyaltyPolicy?.version));
+                            touchedCollections.push(...await applyConfigPushV2Domain(
+                                scope, domains[scope], rollbackJournal, assertBinding,
+                                scopesToApply.length === 1 && scope === 'catalog', loyaltyPolicy?.version,
+                            ));
                         }
                     }
                     if (loyaltyPolicy) {

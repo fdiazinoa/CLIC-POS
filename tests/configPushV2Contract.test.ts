@@ -1263,3 +1263,33 @@ test('CONFIG_PUSH_V2 rejected fiscal/catalog commit cannot acknowledge or activa
         assert.equal(lifecycle.getConfigPushV2Diagnostics().versionHash, 'old');
     } finally { (dbAdapter as any).saveDocumentsAtomically = original; }
 });
+
+test('catalog-only snapshot retains operational balances by product ID before ACK', async () => {
+    resetHarness();
+    const balances = { central: 12, store: -2 };
+    const stocks = [{ id: 'p_central', productId: 'p', warehouseId: 'central', qtyPhysical: 12 }];
+    collections.set('productStocks', clone(stocks));
+    collections.set('products', [
+        { id: 'p', sku: 'shared', name: 'Old', stockBalances: balances, stock: 10, obsolete: true },
+        { id: 'empty', stockBalances: { central: 0 }, stock: 0 },
+        { id: 'removed', stock: 90 },
+    ]);
+    const items = [
+        { id: 'empty', stockBalances: { central: 9 }, stock: 9 },
+        { id: 'p', sku: 'shared', name: 'New', stockBalances: {}, activeInWarehouses: ['central'] },
+        { id: 'new', sku: 'shared', stock: 3 },
+    ];
+    const expected = [
+        { id: 'empty', stockBalances: { central: 0 }, stock: 0 },
+        { ...items[1], stockBalances: balances, stock: 10 },
+        items[2],
+    ];
+    const { acks } = await runEvent({
+        id: 'catalog-rename', scopes: ['catalog'], versions: { catalog: 3 },
+        domains: { catalog: { masters: { items } } },
+        onAck: () => assert.deepEqual(collections.get('products'), expected),
+    });
+    assert.deepEqual(collections.get('products'), expected);
+    assert.deepEqual(collections.get('productStocks'), stocks);
+    assert.deepEqual(acks.map(ack => ack.status), ['APPLIED']);
+});
