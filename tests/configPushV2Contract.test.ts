@@ -1293,3 +1293,21 @@ test('catalog-only snapshot retains operational balances by product ID before AC
     assert.deepEqual(collections.get('productStocks'), stocks);
     assert.deepEqual(acks.map(ack => ack.status), ['APPLIED']);
 });
+
+test('inventory V2 crossing an ACK leaves the immutable snapshot pending and accepts its successor', async () => {
+    const { commitInventoryAck } = await import('../utils/inventoryAckFence');
+    resetHarness();
+    const stock = (quantity: number) => [{ id: 'P_W', productId: 'P', warehouseId: 'W', quantity }];
+    collections.set('productStocks', stock(11));
+    const stale = { id: 'old', scopes: ['inventory'], versions: { inventory: 7 },
+        domains: { inventory: { productStocks: stock(12) } } };
+    const blocked = await runEvent({ ...stale, onSnapshot: () => { void commitInventoryAck(async () => {}); } });
+    assert.equal(blocked.acks.length, 0);
+    assert.deepEqual(collections.get('productStocks'), stock(11));
+    assert.equal((await runEvent(stale)).snapshotUrls.length, 0);
+    assert.equal(JSON.parse(localStorage.getItem('clic_pos_config_push_v2_state')!).domainVersions.inventory, undefined);
+    const next = await runEvent({ ...stale, id: 'new', versions: { inventory: 8 },
+        domains: { inventory: { productStocks: stock(9) } } });
+    assert.equal(next.acks[0].status, 'APPLIED');
+    assert.equal((collections.get('productStocks') as any[])[0].quantity, 9);
+});

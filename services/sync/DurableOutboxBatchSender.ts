@@ -243,7 +243,7 @@ export class DurableOutboxBatchSender {
                 if(dispatchCapture(record)){
                     try{const proof=dispatchProofs.get(record.eventId);if(!proof)throw Error(dispatchProofError);await this.repository.markDispatchAppliedErp(record.eventId,proof,now);}
                     catch(error){await this.repository.markRetry(record.eventId,error instanceof Error?error.message:'DISPATCH_ERP_ADOPTION_INVALID',new Date(now.getTime()+retryDelay(record.attemptCount)));summary.retrying++;continue;}
-                }else await this.repository.markAppliedErp(record.eventId, now);
+                }else await this.repository.markAppliedErp(record.eventId, now, record.eventType);
                 summary.applied++;
                 syncMetrics.increment('ack_total');
                 continue;

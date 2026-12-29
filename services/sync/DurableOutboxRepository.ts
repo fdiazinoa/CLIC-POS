@@ -1,3 +1,5 @@
+import { commitInventoryAck } from '../../utils/inventoryAckFence';
+import { appliedEventSql } from '../db/AppliedTicket';
 import { recordCheckoutDiagnostic } from '../CheckoutDiagnostics';
 import type {
     DatabaseAdapter,
@@ -331,19 +333,37 @@ export class DurableOutboxRepository {
         await this.refreshMetrics();
     }
 
-    async markAppliedErp(eventId: string, at = new Date()): Promise<void> {
+    async markAppliedErp(eventId: string, at = new Date(), eventType = 'SALE_POSTED'): Promise<void> {
         const timestamp = at.toISOString();
-        await this.requireSql()(
-            `UPDATE sync_outbox_v2
-             SET status = 'APPLIED_ERP', erp_applied_at = ?, lease_owner = NULL,
-                 lease_expires_at = NULL, next_retry_at = NULL, updated_at = ?, last_error = NULL
-             WHERE event_id = ? AND status IN ('SENDING','SYNCED_MASTER','APPLIED_ERP')`,
-            [timestamp, timestamp, eventId]
-        );
+        const apply = async () => {
+            if (this.database.acknowledgeAppliedEvent) {
+                await this.database.acknowledgeAppliedEvent(eventId, timestamp);
+            } else {
+                await this.requireSql()(appliedEventSql, [timestamp, timestamp, eventId]);
+            }
+        };
+        if (eventType === 'SALE_POSTED') await commitInventoryAck(apply);
+        else await apply();
         await this.database.fiscalReturnStore?.acknowledgeApplied(eventId);
         void import('../fiscal/FiscalReturnCreditApplication').then(m=>m.refreshPendingReturnCustomerProjections()).catch(()=>undefined);
         syncMetrics.markErpApplied(timestamp);
         await this.refreshMetrics();
+    }
+
+    // Turning the transport flag off does not transfer ownership back to the
+    // legacy sender. Include partially acknowledged and already applied sales.
+    async durableSaleDocuments(collection: 'transactions' | 'inventoryLedger', ids: string[]) {
+        if (!ids.length || !this.isSupported()) return new Set<string>();
+        const sql = collection === 'transactions'
+            ? `SELECT DISTINCT aggregate_id AS id FROM sync_outbox_v2
+               WHERE aggregate_type='TRANSACTION' AND event_type='SALE_POSTED'
+                 AND aggregate_id IN (SELECT value FROM json_each(?))`
+            : `SELECT DISTINCT m.value AS id FROM sync_outbox_v2 o,
+               json_each(o.payload_json, '$.inventoryMovementIds') m
+               WHERE o.aggregate_type='TRANSACTION' AND o.event_type='SALE_POSTED'
+                 AND m.value IN (SELECT value FROM json_each(?))`;
+        const result = await this.requireSql()(sql, [JSON.stringify(ids)]);
+        return new Set(rowsFromResult(result).map(row => String(row.id)));
     }
 
     async hasPendingReturnEvents():Promise<boolean>{

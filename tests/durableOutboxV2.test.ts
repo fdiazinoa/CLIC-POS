@@ -559,3 +559,18 @@ test('production enables POS-2A/POS-2B while the safe default remains dark', asy
     assert.match(posInterface, /deferDurableSalePersistence: durableSplitSaleCommit/);
     assert.match(posInterface, /durableSplitSaleCommit[\s\S]*?onTransactionComplete\(result\.sale\)/);
 });
+
+test('a flag rollback cannot resend a durable sale or its movements via the legacy sender', async () => {
+    const adapter = new SQLiteTestAdapter();
+    const repository = new DurableOutboxRepository(adapter);
+    const input = financialInput();
+    input.outboxEvent.eventType = 'SALE_POSTED';
+    input.outboxEvent.payload = buildSalePostedPayload(saleTransaction(), { inventoryMovementIds: ['movement-1'] });
+    await repository.commitFinancialTransaction(input);
+    for (const state of ['PENDING', 'SYNCED_MASTER', 'APPLIED_ERP']) {
+        adapter.sqlite.prepare('UPDATE sync_outbox_v2 SET status=?').run(state);
+        assert.deepEqual([...await repository.durableSaleDocuments('transactions', ['sale-1','other'])], ['sale-1']);
+        assert.deepEqual([...await repository.durableSaleDocuments('inventoryLedger', ['movement-1','other'])], ['movement-1']);
+    }
+    await adapter.disconnect();
+});

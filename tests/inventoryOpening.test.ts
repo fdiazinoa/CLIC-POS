@@ -152,3 +152,27 @@ test('SQLite pending sale including lost reply never counted twice, then confirm
   assert.equal(ack('P','W',0,5,prior).quantity, 0);
   sql.close();
 });
+
+test('direct ERP pull crossing a sale ACK cannot overwrite stock and a fresh read still works', async () => {
+  const { apiSyncAdapter } = await import('../services/sync/ApiSyncAdapter');
+  const { commitInventoryAck } = await import('../utils/inventoryAckFence');
+  const data = fixture();
+  await snapshot(11);
+  const original = apiSyncAdapter.pullOperationalStockBalances;
+  const target = apiSyncAdapter.isErpActiveOperationalTarget;
+  try {
+    apiSyncAdapter.isErpActiveOperationalTarget = () => true;
+    apiSyncAdapter.pullOperationalStockBalances = async () => {
+      await commitInventoryAck(async () => {});
+      return [{ product_id: 'P', warehouse_id: 'W', qty_on_hand: 12 }] as any;
+    };
+    await assert.rejects((syncManager as any).refreshOperationalInventorySnapshot(), /CROSSED_ACK/);
+    assert.equal(data.products[0].stockBalances.W, 11);
+    apiSyncAdapter.pullOperationalStockBalances = async () => [{ product_id: 'P', warehouse_id: 'W', qty_on_hand: 10 }] as any;
+    await (syncManager as any).refreshOperationalInventorySnapshot();
+    assert.equal(data.products[0].stockBalances.W, 10);
+  } finally {
+    apiSyncAdapter.pullOperationalStockBalances = original;
+    apiSyncAdapter.isErpActiveOperationalTarget = target;
+  }
+});

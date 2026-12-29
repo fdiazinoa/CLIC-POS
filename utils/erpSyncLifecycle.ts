@@ -1,3 +1,4 @@
+import { assertInventoryRead, commitInventoryRead, crossedAck, inventoryReadGeneration } from './inventoryAckFence';
 import { readInventoryNet } from './inventoryOpening';
 import { isNativeAndroidRuntime } from './erpBaseUrl';
 import type { InventoryLedgerEntry, ProductStock } from '../types';
@@ -1301,6 +1302,13 @@ const processConfigPushV2Event = async (
             supersede = unresolvedAck;
         }
     }
+    // Each snapshot reference is immutable. A later request for the same
+    // version cannot make it fresh. Leave it pending for a newer delivery.
+    const rejectedInventoryKey = 'clic_pos_inventory_crossed_ack:' + JSON.stringify([
+        boundTenantId, binding.storeId, terminalId, params.deviceId,
+    ]);
+    if (scopes.includes('inventory') && versions.inventory <= Number(localStorage.getItem(rejectedInventoryKey) || 0)
+        && getConfigPushV2LocalVersion(state, 'inventory') < versions.inventory) return 'RETRY';
     const attempts = state.inFlight?.eventId === eventId ? Number(state.inFlight.attempts || 0) : 0;
     setConfigPushV2InFlight(eventId, snapshotId, versionHash, scopes, attempts, null);
 
@@ -1476,6 +1484,7 @@ const processConfigPushV2Event = async (
                 scopes: staleScopes,
                 attempt,
             });
+            const inventoryToken = staleScopes.includes('inventory') ? inventoryReadGeneration() : undefined;
             const result = await fetchConfigSnapshotV2({
                 terminalId,
                 snapshotId,
@@ -1486,6 +1495,7 @@ const processConfigPushV2Event = async (
             });
 
             assertBinding();
+            if (inventoryToken !== undefined) assertInventoryRead(inventoryToken);
             if (result.status === 304 && supersede) return 'RETRY';
             if (result.status === 304 && (loyaltyNeedsDownload ||
                 (v3Authority && staleScopesBase.some(scope => ['catalog', 'prices'].includes(scope))))) {
@@ -1594,7 +1604,7 @@ const processConfigPushV2Event = async (
             const nextDomainVersions = { ...(state.domainVersions || {}) };
             let touchedCollections: string[] = [];
             const rollbackJournal: ConfigPushV2RollbackJournal = new Map();
-            const applied = await withErpLoyaltyConfigWrite(async () => {
+            const applied = await commitInventoryRead(inventoryToken, () => withErpLoyaltyConfigWrite(async () => {
                 try {
                     assertBinding();
                     const inventoryVersion = Number(snapshotVersions.inventory ?? versions.inventory);
@@ -1682,7 +1692,7 @@ const processConfigPushV2Event = async (
                     });
                     throw error;
                 }
-            });
+            }));
             if (!applied) return 'RETRY';
 
             assertBinding();
@@ -1739,7 +1749,12 @@ const processConfigPushV2Event = async (
             setConfigPushV2InFlight(eventId, snapshotId, versionHash, staleScopes, attempt, code);
             // The commit response can be lost. Keep the ERP event pending until a
             // later cycle can read and reconcile the SQLite receipt.
-            if (inventoryReceipt) return 'RETRY';
+            if (code === crossedAck) {
+                localStorage.setItem(rejectedInventoryKey, String(Math.max(versions.inventory,
+                    Number(localStorage.getItem(rejectedInventoryKey) || 0))));
+                return 'RETRY';
+            }
+            if (inventoryReceipt || code === 'ERP_STOCK_OPENING_AWAITING_SALE_ACK') return 'RETRY';
             // An ambiguous ACK must not reapply an already persisted catalog in this cycle.
             if (requestError.retryable && readConfigPushV2State().versionHash === versionHash) return 'RETRY';
 

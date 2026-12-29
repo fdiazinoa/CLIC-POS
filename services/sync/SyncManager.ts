@@ -1,3 +1,4 @@
+import { assertInventoryRead, commitInventoryRead, inventoryReadGeneration } from '../../utils/inventoryAckFence';
 import { readInventoryNet } from '../../utils/inventoryOpening';
 import { openDayEnabled } from '../recovery/OpenDayFlag';
 import { posSecurityV2SetupHeaders } from './PosSecurityV2Transport';
@@ -2948,6 +2949,7 @@ class SyncManager {
 
             const shouldRunInventoryTask = (inventoryChanged || bootstrapInventoryOnStartup || inventoryVersionMiss) && !inventorySyncSkippedByVersion;
             const shouldRunProductPricesTask = !v3Authority && (productPricesChanged || bootstrapProductPricesOnStartup || priceVersionMiss) && !priceSyncSkippedByVersion;
+            const inventoryToken = inventoryReadGeneration();
             const inventoryTask = shouldRunInventoryTask
                 ? this.fetchTerminalInventoryBlock(context, storedCursorMap.inventory || null)
                 : Promise.resolve<TerminalInventoryPayload | null>(null);
@@ -3017,12 +3019,7 @@ class SyncManager {
 
                     const inventoryPayload = inventoryResult.value;
                     this.recordSnapshotDiagnostics('inventory', inventoryPayload?.snapshot_meta);
-                    if (inventoryPayload?.cursor) {
-                        this.persistTerminalCursorMap(localTerminalId, {
-                            ...manifest.cursor_map,
-                            inventory: inventoryPayload.cursor,
-                        });
-                    }
+                    assertInventoryRead(inventoryToken);
                     const inventoryBalances = Array.isArray(inventoryPayload?.balances) ? inventoryPayload.balances : [];
                     const shouldApplyInventoryPayload =
                         inventoryBalances.length > 0 &&
@@ -3031,11 +3028,8 @@ class SyncManager {
 
                     if (shouldApplyInventoryPayload) {
                         freezePhase('INVENTORY_BLOCK_APPLY_START', inventoryBalances.length);
-                        inventoryAppliedCount = await this.applyTerminalInventoryBlock(inventoryBalances);
+                        inventoryAppliedCount = await commitInventoryRead(inventoryToken, () => this.applyTerminalInventoryBlock(inventoryBalances));
                         freezePhase('INVENTORY_BLOCK_APPLY_END', inventoryAppliedCount);
-                        this.persistInventoryVersion(localTerminalId, inventoryPayload?.inventory_version || remoteInventoryVersion);
-                    } else if (inventoryPayload?.has_changes === false) {
-                        this.persistInventoryVersion(localTerminalId, inventoryPayload?.inventory_version || remoteInventoryVersion);
                     }
 
                     if (apiSyncAdapter.isErpActiveOperationalTarget()) {
@@ -3053,6 +3047,13 @@ class SyncManager {
                         }
                     }
 
+                    if (inventoryAppliedCount > 0 || inventoryPayload?.has_changes === false) {
+                        this.persistInventoryVersion(localTerminalId, inventoryPayload?.inventory_version || remoteInventoryVersion);
+                        this.persistTerminalCursorMap(localTerminalId, {
+                            ...this.readStoredTerminalCursorMap(localTerminalId),
+                            inventory: inventoryPayload?.cursor || manifest.cursor_map.inventory,
+                        });
+                    }
                     posCatalogDebugLog('inventory block: background apply completed', {
                         inventoryChanged,
                         bootstrapInventoryOnStartup,
@@ -3067,6 +3068,10 @@ class SyncManager {
                         payloadInventoryVersion: inventoryPayload?.inventory_version || null,
                         inventoryAppliedCount,
                     });
+                }).catch(error => {
+                    this.readyToSellState.failedOperations += 1;
+                    this.publishSyncHealthUpdate();
+                    console.warn('Background inventory update deferred', error);
                 });
             }
 
@@ -3076,7 +3081,9 @@ class SyncManager {
             }
 
             persistV3Checkpoint();
-            this.persistTerminalCursorMap(localTerminalId, manifest.cursor_map);
+            this.persistTerminalCursorMap(localTerminalId, shouldRunInventoryTask
+                ? { ...manifest.cursor_map, inventory: storedCursorMap.inventory }
+                : manifest.cursor_map);
             if (options?.markStartupCompleted) {
                 this.markStartupManifestSyncCompleted(localTerminalId);
             }
@@ -3123,6 +3130,17 @@ class SyncManager {
         }
         if (usesLargeMasterSyncV3Authority(syncPolicy.resolve().kind)) return 0;
 
+        const inventoryToken = inventoryReadGeneration();
+        const remoteBalances = await apiSyncAdapter.pullOperationalStockBalances();
+        freezePhase('INVENTORY_DIRECT_REMOTE_READY', Array.isArray(remoteBalances) ? remoteBalances.length : 0);
+        if (!Array.isArray(remoteBalances) || remoteBalances.length === 0) {
+            return 0;
+        }
+
+        return commitInventoryRead(inventoryToken, () => this.applyOperationalBalances(remoteBalances));
+    }
+
+    private async applyOperationalBalances(remoteBalances: Awaited<ReturnType<typeof apiSyncAdapter.pullOperationalStockBalances>>): Promise<number> {
         const [rawProducts, rawWarehouses, rawStocks] = await Promise.all([
             db.get('products'),
             db.get('warehouses'),
@@ -3133,12 +3151,6 @@ class SyncManager {
         const existingStocks = (Array.isArray(rawStocks) ? rawStocks : []) as ProductStock[];
 
         if (localProducts.length === 0) {
-            return 0;
-        }
-
-        const remoteBalances = await apiSyncAdapter.pullOperationalStockBalances();
-        freezePhase('INVENTORY_DIRECT_REMOTE_READY', Array.isArray(remoteBalances) ? remoteBalances.length : 0);
-        if (!Array.isArray(remoteBalances) || remoteBalances.length === 0) {
             return 0;
         }
 
@@ -4357,10 +4369,12 @@ class SyncManager {
         let nextTerminalCursorMap = { ...currentTerminalCursorMap };
 
         if (!protectLocalCatalog && !v3Authority && requestedBlockScopes?.includes('inventory')) {
+            const inventoryToken = inventoryReadGeneration();
             const inventoryPayload = await this.fetchTerminalInventoryBlock(
                 context,
                 currentTerminalCursorMap.inventory || null,
             );
+            assertInventoryRead(inventoryToken);
             if (inventoryPayload?.cursor) {
                 nextTerminalCursorMap = {
                     ...nextTerminalCursorMap,
@@ -4371,17 +4385,16 @@ class SyncManager {
             const inventoryBalances = Array.isArray(inventoryPayload?.balances) ? inventoryPayload.balances : [];
             let inventoryAppliedCount = 0;
             if (inventoryBalances.length > 0) {
-                inventoryAppliedCount = await this.applyTerminalInventoryBlock(inventoryBalances);
-                this.persistInventoryVersion(snapshotTerminalId, inventoryPayload?.inventory_version);
-            } else if (inventoryPayload?.has_changes === false) {
-                this.persistInventoryVersion(snapshotTerminalId, inventoryPayload?.inventory_version);
+                inventoryAppliedCount = await commitInventoryRead(inventoryToken, () => this.applyTerminalInventoryBlock(inventoryBalances));
             }
             if (apiSyncAdapter.isErpActiveOperationalTarget()) {
                 const directRefreshCount = await this.refreshOperationalInventorySnapshot();
-                if (directRefreshCount > 0) {
-                    inventoryAppliedCount = directRefreshCount;
-                    this.persistInventoryVersion(snapshotTerminalId, inventoryPayload?.inventory_version);
-                }
+                if (directRefreshCount > 0) inventoryAppliedCount = directRefreshCount;
+            }
+            if (inventoryAppliedCount > 0 || inventoryPayload?.has_changes === false) {
+                this.persistInventoryVersion(snapshotTerminalId, inventoryPayload?.inventory_version);
+            } else {
+                nextTerminalCursorMap.inventory = currentTerminalCursorMap.inventory;
             }
             posCatalogDebugLog('refreshTerminalResolvedConfig: inventory block applied', {
                 payloadBalanceCount: inventoryBalances.length,
