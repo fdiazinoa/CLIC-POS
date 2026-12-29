@@ -1263,3 +1263,88 @@ test('CONFIG_PUSH_V2 rejected fiscal/catalog commit cannot acknowledge or activa
         assert.equal(lifecycle.getConfigPushV2Diagnostics().versionHash, 'old');
     } finally { (dbAdapter as any).saveDocumentsAtomically = original; }
 });
+
+test('catalog-only snapshot retains operational balances by product ID before ACK', async () => {
+    resetHarness();
+    const balances = { central: 12, store: -2 };
+    const stocks = [{ id: 'p_central', productId: 'p', warehouseId: 'central', qtyPhysical: 12 }];
+    collections.set('productStocks', clone(stocks));
+    collections.set('products', [
+        { id: 'p', sku: 'shared', name: 'Old', stockBalances: balances, stock: 10, obsolete: true },
+        { id: 'empty', stockBalances: { central: 0 }, stock: 0 },
+        { id: 'removed', stock: 90 },
+    ]);
+    const items = [
+        { id: 'empty', stockBalances: { central: 9 }, stock: 9 },
+        { id: 'p', sku: 'shared', name: 'New', stockBalances: {}, activeInWarehouses: ['central'] },
+        { id: 'new', sku: 'shared', stock: 3 },
+    ];
+    const expected = [
+        { id: 'empty', stockBalances: { central: 0 }, stock: 0 },
+        { ...items[1], stockBalances: balances, stock: 10 },
+        items[2],
+    ];
+    const { acks } = await runEvent({
+        id: 'catalog-rename', scopes: ['catalog'], versions: { catalog: 3 },
+        domains: { catalog: { masters: { items } } },
+        onAck: () => assert.deepEqual(collections.get('products'), expected),
+    });
+    assert.deepEqual(collections.get('products'), expected);
+    assert.deepEqual(collections.get('productStocks'), stocks);
+    assert.deepEqual(acks.map(ack => ack.status), ['APPLIED']);
+});
+
+test('inventory V2 crossing an ACK leaves the immutable snapshot pending and accepts its successor', async () => {
+    const { commitInventoryAck } = await import('../utils/inventoryAckFence');
+    resetHarness();
+    const stock = (quantity: number) => [{ id: 'P_W', productId: 'P', warehouseId: 'W', quantity }];
+    collections.set('productStocks', stock(11));
+    const stale = { id: 'old', scopes: ['inventory'], versions: { inventory: 7 },
+        domains: { inventory: { productStocks: stock(12) } } };
+    const blocked = await runEvent({ ...stale, onSnapshot: () => { void commitInventoryAck(async () => {}); } });
+    assert.equal(blocked.acks.length, 0);
+    assert.deepEqual(collections.get('productStocks'), stock(11));
+    assert.equal((await runEvent(stale)).snapshotUrls.length, 0);
+    assert.equal(JSON.parse(localStorage.getItem('clic_pos_config_push_v2_state')!).domainVersions.inventory, undefined);
+    const next = await runEvent({ ...stale, id: 'new', versions: { inventory: 8 },
+        domains: { inventory: { productStocks: stock(9) } } });
+    assert.equal(next.acks[0].status, 'APPLIED');
+    assert.equal((collections.get('productStocks') as any[])[0].quantity, 9);
+});
+
+test('catalog-only ERP taxes reach the POS cart before ACK without replacing inventory', async () => {
+    const { calculateLineFiscalValuesForTransaction, resolveEffectiveTaxIds } = await import('../utils/fiscalBreakdown');
+    const { normalizeErpTaxDefinition } = await import('../utils/erpFiscalCatalogSync');
+    const { config } = resetHarness();
+    config.taxes = [normalizeErpTaxDefinition({ id: taxId, name: 'ITBIS', rate: 18 })];
+    config.taxRate = 0;
+    const terminal = { operational: { defaultTaxIds: [] } } as any;
+    const stock = [{ id: 'P_W', quantity: 11, erpOpening: { quantity: 12, cost: 5 } }];
+    collections.set('productStocks', clone(stock));
+    collections.set('products', [{ id: 'P', stock: 11, stockBalances: { W: 11 } }]);
+    const items = [
+        { id: 'P', taxable: true, tax_ids: [taxId], price: 12, stock: 0 },
+        { id: 'alias', tax_id: taxId },
+        { id: 'metadata', metadata: { taxIds: [taxId, 'other', taxId] } },
+        { id: 'empty', taxable: true, tax_ids: [] },
+        { id: 'exempt', taxable: false, taxId },
+        { id: 'legacy' },
+    ];
+    const readCart = () => (collections.get('products') as any[]).map(item => ({
+        ...item, quantity: 1, appliedTaxIds: resolveEffectiveTaxIds(item.appliedTaxIds, terminal, item.taxable),
+    }));
+    let atAck: string[][] = [];
+    const { acks } = await runEvent({
+        id: 'tax-cart', scopes: ['catalog'], versions: { catalog: 15 },
+        domains: { catalog: { masters: { items } } },
+        onAck: () => { atAck = readCart().map(p => p.appliedTaxIds); },
+    });
+    assert.deepEqual(acks.map(ack => ack.status), ['APPLIED']);
+    const [product] = readCart();
+    const [line] = calculateLineFiscalValuesForTransaction([product], config, { isTaxIncluded: true, terminalConfig: terminal });
+    assert.deepEqual([line.netAmount, line.taxAmount, line.totalAmount].map(n => n.toFixed(2)), ['10.17','1.83','12.00']);
+    assert.deepEqual(atAck, [[taxId], [taxId], [taxId, 'other'], [], [], []]);
+    assert.equal(product.stock, 11);
+    assert.deepEqual(product.stockBalances, { W: 11 });
+    assert.deepEqual(collections.get('productStocks'), stock);
+});

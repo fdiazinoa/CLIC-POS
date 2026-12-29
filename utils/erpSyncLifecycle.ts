@@ -1,3 +1,7 @@
+import { assertInventoryRead, commitInventoryRead, crossedAck, inventoryReadGeneration } from './inventoryAckFence';
+import { readInventoryNet } from './inventoryOpening';
+import { isNativeAndroidRuntime } from './erpBaseUrl';
+import type { InventoryLedgerEntry, ProductStock } from '../types';
 import { preserveErpLoyaltyFromLegacyConfig, readErpLoyaltyPolicyVersion, setErpLoyaltyBindingStoreId, withErpLoyaltyConfigWrite } from './loyaltyConfigAuthority';
 import { receivePosSecurityV2 } from '../services/sync/PosSecurityV2Sync';
 import { resolveStoredErpTenantIdentity } from './tenantIdentityStorage';
@@ -67,6 +71,7 @@ import {
     ErpLoyaltyPolicyVersion,
     DeviceRole,
     DeviceRoleConfig,
+    type Product,
     TerminalConfig,
     TerminalConfigSnapshot,
 } from '../types';
@@ -77,7 +82,6 @@ import { extractMasterNumberRanges } from '../services/sync/masterNumberRangeCon
 import {
     applyAuthoritativeProductTaxes,
     normalizeErpTaxDefinition,
-    readAuthoritativeProductTaxIds,
 } from './erpFiscalCatalogSync';
 import { productImageCacheService } from '../services/sync/ProductImageCacheService';
 
@@ -173,6 +177,7 @@ type ConfigPushV2State = {
     domainVersions: Record<string, number>;
     appliedAt?: string | null;
     inFlight?: {
+        owner?: string | null;
         eventId: string;
         snapshotId: string;
         versionHash: string;
@@ -310,9 +315,35 @@ const configPushV2Log = (eventName: string, details: Record<string, unknown>) =>
     console.info(eventName, safeDetails);
 };
 
+// Keep only event IDs, never credentials. A pending download is not evidence
+// of a local commit, so legacy inFlight entries alone must never send APPLIED.
+const configAckKey = () => {
+    const { tenantId, companyId, storeId, terminalId, terminalUuid } = getStoredErpSyncBinding();
+    const deviceId = resolveLocalDeviceId();
+    const base = getSyncApiBase();
+    if (!tenantId || !terminalId || !deviceId || !base) return null;
+    return 'clic_pos_config_acks:' + JSON.stringify([base, tenantId, companyId, storeId, terminalId, terminalUuid, deviceId]);
+};
+
+const pendingConfigAcks = (key: string | null): string[] => {
+    if (!key) return [];
+    let ids: unknown;
+    try {
+        ids = JSON.parse(localStorage.getItem(key) || '[]');
+    } catch {
+        return [];
+    }
+    if (!Array.isArray(ids) || !ids.every(id => typeof id === 'string' && id.length > 0)) {
+        return [];
+    }
+    return ids;
+};
+
 const getConfigPushV2PendingEventCount = (): number => {
-    const state = readConfigPushV2State();
-    return state.inFlight?.eventId ? 1 : 0;
+    const ids = new Set(pendingConfigAcks(configAckKey()));
+    const current = readConfigPushV2State().inFlight?.eventId;
+    if (current) ids.add(current);
+    return ids.size;
 };
 
 export const isConfigPushV2Enabled = (): boolean => {
@@ -358,7 +389,8 @@ const readConfigPushV2State = (): ConfigPushV2State => {
             versionHash: normalizeOptional(parsed?.versionHash || null) || null,
             domainVersions,
             appliedAt: normalizeOptional(parsed?.appliedAt || null) || null,
-            inFlight: parsed?.inFlight && typeof parsed.inFlight === 'object' ? parsed.inFlight : null,
+            inFlight: parsed?.inFlight && typeof parsed.inFlight === 'object'
+                && (!parsed.inFlight.owner || parsed.inFlight.owner === configAckKey()) ? parsed.inFlight : null,
         };
     } catch {
         return { versionHash: null, domainVersions: {} };
@@ -488,6 +520,7 @@ const setConfigPushV2InFlight = (
     writeConfigPushV2State({
         ...state,
         inFlight: {
+            owner: configAckKey(),
             eventId,
             snapshotId,
             versionHash,
@@ -731,8 +764,25 @@ export const buildConfigPushV2DomainWrites = async (
         addArray('warehouses', domain.warehouses);
         const stocks = firstArray(domain.productStocks, domain.product_stocks);
         const balances = firstArray(domain.balances);
-        if (stocks !== null) writes.set('productStocks', stocks);
-        else if (balances !== null) writes.set('productStocks', normalizeConfigPushV2ProductStocks(balances));
+        const rows = stocks ?? (balances !== null ? normalizeConfigPushV2ProductStocks(balances) : null);
+        if (rows !== null && !rows.some((row: any) => row?.productId && row?.warehouseId)) {
+            writes.set('productStocks', rows);
+        } else if (rows !== null) {
+            const reconcile = await readInventoryNet(dbAdapter, isNativeAndroidRuntime(),
+                async () => await db.get('inventoryLedger') as InventoryLedgerEntry[]);
+            const previous = await db.get('productStocks') as ProductStock[];
+            const byId = new Map((previous || []).map(stock => [stock.id, stock]));
+            writes.set('productStocks', rows.map(raw => {
+                const row = raw as ProductStock;
+                const remote = Number(row?.qtyPhysical ?? row?.quantity);
+                if (!row?.productId || !row.warehouseId || !Number.isFinite(remote)) return raw;
+                const existing = byId.get(row.id);
+                const { quantity, erpOpening } = reconcile(row.productId, row.warehouseId, remote,
+                    existing?.erpOpening?.cost ?? 0, existing);
+                return { ...row, erpOpening, quantity, qtyPhysical: quantity,
+                    qtyAvailable: (row.qtyAvailable ?? remote - (row.qtyCommitted ?? 0)) + quantity - remote };
+            }));
+        }
     } else if (scope === 'catalog') {
         addArray('products', domain.products, domain.items, masters.items);
         addArray('customers', domain.customers, masters.customers);
@@ -838,11 +888,53 @@ const assertConfigPushV2ConfigPersisted = async (expectedValue: unknown): Promis
     return persisted;
 };
 
+// A catalog snapshot replaces product metadata. Only inventory updates own
+// the operational quantities already projected onto an existing product.
+const preserveCatalogStock = (incoming: unknown, previous: unknown) => {
+    if (!Array.isArray(incoming) || !Array.isArray(previous)) return incoming;
+    const byId = new Map<string, Product>();
+    for (const product of previous) {
+        if (product?.id) byId.set(product.id, product);
+    }
+    return incoming.map(product => {
+        const local = byId.get(product?.id);
+        if (!local) return product;
+        return {
+            ...product,
+            ...(local.stockBalances != null ? { stockBalances: local.stockBalances } : {}),
+            ...(Number.isFinite(local.stock) ? { stock: local.stock } : {}),
+        };
+    });
+};
+
+// Both V2 routes must populate the tax IDs consumed by the cart. Only the
+// atomic path also owns image preparation. Local edits may replace metadata,
+// but cannot override an explicit ERP decision (including [] or exemption).
+const prepareCatalogProducts = async (rows: unknown[], prepareImages: boolean) => {
+    const normalized = rows.map(row => applyAuthoritativeProductTaxes(asObject(row)));
+    const products = prepareImages
+        ? await productImageCacheService.normalizeIncomingProducts(normalized) as Record<string, unknown>[]
+        : normalized;
+    if ((import.meta as any).env?.VITE_POS_CATALOG_EDITS_ENABLED !== 'true') return products;
+    const { preserveLocalCatalog } = await import('../services/sync/preserveLocalCatalog');
+    const preserved = await preserveLocalCatalog('products', products) as Record<string, unknown>[];
+    const byId = new Map(normalized.filter(row => row.id).map(row => [String(row.id), row]));
+    return preserved.map(product => {
+        const source = byId.get(String(product.id));
+        if (!source) return product;
+        if (Array.isArray(source.appliedTaxIds)) {
+            return { ...product, taxable: source.taxable, tax_ids: [...source.appliedTaxIds], appliedTaxIds: [...source.appliedTaxIds] };
+        }
+        return source.taxable === false ? { ...product, taxable: false } : product;
+    });
+};
+
 const applyConfigPushV2Domain = async (
     scope: string,
     domainPayload: unknown,
     rollbackJournal: ConfigPushV2RollbackJournal,
     assertBinding: () => void,
+    catalogOnly: boolean,
     loyaltyPolicyVersion?: ErpLoyaltyPolicyVersion,
 ): Promise<string[]> => {
     const writes = await buildConfigPushV2DomainWrites(scope, domainPayload, loyaltyPolicyVersion);
@@ -856,9 +948,14 @@ const applyConfigPushV2Domain = async (
         if (!rollbackJournal.has(write.collection)) {
             rollbackJournal.set(write.collection, await db.get(write.collection as any));
         }
-        if (['products', 'productPrices', 'config', 'categories'].includes(write.collection) && (import.meta as any).env?.VITE_POS_CATALOG_EDITS_ENABLED === 'true') {
+        if (write.collection === 'products' && Array.isArray(write.value)) {
+            write.value = await prepareCatalogProducts(write.value, false);
+        } else if (['productPrices', 'config', 'categories'].includes(write.collection) && (import.meta as any).env?.VITE_POS_CATALOG_EDITS_ENABLED === 'true') {
             const { preserveLocalCatalog } = await import('../services/sync/preserveLocalCatalog');
             write.value = await preserveLocalCatalog(write.collection, write.value);
+        }
+        if (catalogOnly && write.collection === 'products') {
+            write.value = preserveCatalogStock(write.value, rollbackJournal.get('products'));
         }
         assertBinding();
         await db.save(write.collection as any, write.value);
@@ -918,22 +1015,7 @@ const applyConfigPushV2DomainsAtomically = async (
             value = value.map(normalizeErpTaxDefinition).filter((tax) => Boolean(tax.id));
         }
         if (collection === 'products' && Array.isArray(value)) {
-            const authoritative = await productImageCacheService.normalizeIncomingProducts(
-                value.map((product) => applyAuthoritativeProductTaxes(asObject(product))),
-            ) as Record<string, unknown>[];
-            if ((import.meta as any).env?.VITE_POS_CATALOG_EDITS_ENABLED === 'true') {
-                const { preserveLocalCatalog } = await import('../services/sync/preserveLocalCatalog');
-                const preserved = await preserveLocalCatalog(collection, authoritative) as Record<string, unknown>[];
-                const sourceById = new Map(authoritative.map((product) => [String(product.id || ''), product]));
-                value = preserved.map((product) => {
-                    const source = sourceById.get(String(product.id || ''));
-                    return source && readAuthoritativeProductTaxIds(source) !== undefined
-                        ? applyAuthoritativeProductTaxes({ ...product, taxable: source.taxable, tax_ids: source.tax_ids })
-                        : product;
-                });
-            } else {
-                value = authoritative;
-            }
+            value = await prepareCatalogProducts(value, true);
         } else if (['productPrices', 'config', 'categories'].includes(collection) && (import.meta as any).env?.VITE_POS_CATALOG_EDITS_ENABLED === 'true') {
             const { preserveLocalCatalog } = await import('../services/sync/preserveLocalCatalog');
             value = await preserveLocalCatalog(collection, value);
@@ -1087,6 +1169,22 @@ const acknowledgeConfigPushInventoryReceipt = async (ack: ConfigPushInventoryAck
     await ack.store.confirm(receipt, ack.assertBinding);
 };
 
+// The ERP accepts the same ACK idempotently even after the event leaves pull.
+// Rotate before sending so one unreachable receipt cannot starve the rest.
+const confirmConfigAck = async (key: string, id: string) => {
+    if (key !== configAckKey()) throw new Error('CONFIG_PUSH_V2_BINDING_CHANGED');
+    const other = pendingConfigAcks(key).filter(candidate => candidate !== id);
+    localStorage.setItem(key, JSON.stringify([...other, id]));
+    const response = await ackErpOutboxEvent(id, 'APPLIED', undefined, 200);
+    if (key !== configAckKey()) throw new Error('CONFIG_PUSH_V2_BINDING_CHANGED');
+    if (response?.status !== 'success' || response.outbox_id !== id || response.applied_status !== 'APPLIED') {
+        throw new Error('CONFIG_PUSH_V2_ACK_RECEIPT_MISMATCH');
+    }
+    if (readConfigPushV2State().inFlight?.eventId === id) clearConfigPushV2InFlight();
+    if (other.length) localStorage.setItem(key, JSON.stringify(other));
+    else localStorage.removeItem(key);
+};
+
 const processConfigPushV2Event = async (
     event: SyncOutboxEvent,
     params: Pick<EnsureLifecycleParams, 'deviceId' | 'terminalId' | 'localTerminalId' | 'terminalName'>,
@@ -1102,6 +1200,7 @@ const processConfigPushV2Event = async (
     const startedAt = Date.now();
     const v3Authority = usesLargeMasterSyncV3Authority(syncPolicy.resolve().kind);
     const eventBindingKey = configPushV2BindingKey();
+    const ackKey = configAckKey();
     const loyaltyBindingFence = ({ tenantId, terminalId, terminalUuid, storeId }: typeof binding) =>
         JSON.stringify([tenantId, terminalId, terminalUuid, storeId]);
     const eventLoyaltyBinding = loyaltyBindingFence(binding);
@@ -1118,6 +1217,8 @@ const processConfigPushV2Event = async (
             if (receipt && inventoryAck) {
                 const unresolved = await acknowledgeConfigPushInventoryReceipt(inventoryAck, receipt);
                 if (unresolved) throw new Error('CONFIG_PUSH_V2_INVENTORY_ACK_PENDING');
+            } else if (ackKey && scopes.length === 1 && scopes[0] === 'catalog') {
+                await confirmConfigAck(ackKey, id);
             } else await ackErpOutboxEvent(id, 'APPLIED');
         }
         catch (error) {
@@ -1209,6 +1310,13 @@ const processConfigPushV2Event = async (
             supersede = unresolvedAck;
         }
     }
+    // Each snapshot reference is immutable. A later request for the same
+    // version cannot make it fresh. Leave it pending for a newer delivery.
+    const rejectedInventoryKey = 'clic_pos_inventory_crossed_ack:' + JSON.stringify([
+        boundTenantId, binding.storeId, terminalId, params.deviceId,
+    ]);
+    if (scopes.includes('inventory') && versions.inventory <= Number(localStorage.getItem(rejectedInventoryKey) || 0)
+        && getConfigPushV2LocalVersion(state, 'inventory') < versions.inventory) return 'RETRY';
     const attempts = state.inFlight?.eventId === eventId ? Number(state.inFlight.attempts || 0) : 0;
     setConfigPushV2InFlight(eventId, snapshotId, versionHash, scopes, attempts, null);
 
@@ -1384,6 +1492,7 @@ const processConfigPushV2Event = async (
                 scopes: staleScopes,
                 attempt,
             });
+            const inventoryToken = staleScopes.includes('inventory') ? inventoryReadGeneration() : undefined;
             const result = await fetchConfigSnapshotV2({
                 terminalId,
                 snapshotId,
@@ -1394,6 +1503,7 @@ const processConfigPushV2Event = async (
             });
 
             assertBinding();
+            if (inventoryToken !== undefined) assertInventoryRead(inventoryToken);
             if (result.status === 304 && supersede) return 'RETRY';
             if (result.status === 304 && (loyaltyNeedsDownload ||
                 (v3Authority && staleScopesBase.some(scope => ['catalog', 'prices'].includes(scope))))) {
@@ -1502,7 +1612,7 @@ const processConfigPushV2Event = async (
             const nextDomainVersions = { ...(state.domainVersions || {}) };
             let touchedCollections: string[] = [];
             const rollbackJournal: ConfigPushV2RollbackJournal = new Map();
-            const applied = await withErpLoyaltyConfigWrite(async () => {
+            const applied = await commitInventoryRead(inventoryToken, () => withErpLoyaltyConfigWrite(async () => {
                 try {
                     assertBinding();
                     const inventoryVersion = Number(snapshotVersions.inventory ?? versions.inventory);
@@ -1531,7 +1641,10 @@ const processConfigPushV2Event = async (
                     } else {
                         for (const scope of scopesToApply) {
                             assertBinding();
-                            touchedCollections.push(...await applyConfigPushV2Domain(scope, domains[scope], rollbackJournal, assertBinding, loyaltyPolicy?.version));
+                            touchedCollections.push(...await applyConfigPushV2Domain(
+                                scope, domains[scope], rollbackJournal, assertBinding,
+                                scopesToApply.length === 1 && scope === 'catalog', loyaltyPolicy?.version,
+                            ));
                         }
                     }
                     if (loyaltyPolicy) {
@@ -1587,7 +1700,7 @@ const processConfigPushV2Event = async (
                     });
                     throw error;
                 }
-            });
+            }));
             if (!applied) return 'RETRY';
 
             assertBinding();
@@ -1644,7 +1757,12 @@ const processConfigPushV2Event = async (
             setConfigPushV2InFlight(eventId, snapshotId, versionHash, staleScopes, attempt, code);
             // The commit response can be lost. Keep the ERP event pending until a
             // later cycle can read and reconcile the SQLite receipt.
-            if (inventoryReceipt) return 'RETRY';
+            if (code === crossedAck) {
+                localStorage.setItem(rejectedInventoryKey, String(Math.max(versions.inventory,
+                    Number(localStorage.getItem(rejectedInventoryKey) || 0))));
+                return 'RETRY';
+            }
+            if (inventoryReceipt || code === 'ERP_STOCK_OPENING_AWAITING_SALE_ACK') return 'RETRY';
             // An ambiguous ACK must not reapply an already persisted catalog in this cycle.
             if (requestError.retryable && readConfigPushV2State().versionHash === versionHash) return 'RETRY';
 
@@ -3160,6 +3278,19 @@ export const processErpSyncOutbox = async (
                 });
             }
         }
+        const ackKey = configAckKey();
+        const queued = new Set(pendingConfigAcks(ackKey));
+        const [retryId] = queued;
+        let recoveredConfigAck = 0;
+        if (ackKey && retryId && params.deviceId === resolveLocalDeviceId()) {
+            try {
+                await confirmConfigAck(ackKey, retryId);
+                recoveredConfigAck = 1;
+            } catch {
+                if (ackKey !== configAckKey()) throw new Error('CONFIG_PUSH_V2_BINDING_CHANGED');
+                configPushV2Log('config_push_v2_retry_scheduled', { event_id: retryId, code: 'CONFIG_ACK_PENDING' });
+            }
+        }
         configPushV2Log('OUTBOX_PULL_STARTED', {
             tenant_id: binding.tenantId || null,
             terminal_id: binding.terminalId || params.terminalId || null,
@@ -3190,8 +3321,10 @@ export const processErpSyncOutbox = async (
             duration_ms: Date.now() - startedAt,
         });
 
+        if (ackKey !== configAckKey()) throw new Error('CONFIG_PUSH_V2_BINDING_CHANGED');
+        const recovered = recoveredInventoryAck + recoveredConfigAck;
         if (events.length === 0) {
-            return { processed: recoveredInventoryAck, applied: recoveredInventoryAck, failed: 0 };
+            return { processed: recovered, applied: recovered, failed: 0 };
         }
 
         let applied = 0;
@@ -3211,7 +3344,7 @@ export const processErpSyncOutbox = async (
 	            try {
 	                if (eventType === 'CONFIG_PUSH_V2') {
                     // The receipt has already attempted this ACK in the same cycle.
-                    if (event.id === pendingInventoryReceipt?.eventId) continue;
+                    if (event.id === pendingInventoryReceipt?.eventId || queued.has(event.id)) continue;
                     if (inventoryAck) {
                         try {
                             inventoryAck.assertBinding();
@@ -3276,8 +3409,9 @@ export const processErpSyncOutbox = async (
         }
 
         return {
-            processed: events.length + Number(recoveredInventoryAck && !events.some(event => event.id === pendingInventoryReceipt?.eventId)),
-            applied: applied + recoveredInventoryAck,
+            processed: events.length + Number(recoveredConfigAck && !events.some(event => event.id === retryId))
+                + Number(recoveredInventoryAck && !events.some(event => event.id === pendingInventoryReceipt?.eventId)),
+            applied: applied + recovered,
             failed,
         };
     })();

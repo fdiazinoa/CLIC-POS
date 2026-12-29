@@ -1641,6 +1641,8 @@ export interface Product {
 }
 
 export interface ProductStock {
+  /** ERP on-hand excluding movements already represented by this local ledger. */
+  erpOpening?: { quantity: number; cost: number };
   id: string; // generateId(productId, warehouseId)
   productId: string;
   warehouseId: string;

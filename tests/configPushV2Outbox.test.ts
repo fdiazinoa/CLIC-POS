@@ -168,6 +168,70 @@ test('ACK network failure keeps the event pending and a later trigger recovers i
     assert.equal(JSON.parse(localStorage.getItem('clic_pos_config_push_v2_state') || '{}').inFlight, null);
 });
 
+const catalogEvent = (id: string) => {
+    const base = event(id);
+    return { ...base, payload: { ...base.payload, versions: { catalog: 1 }, scopes: ['catalog'] } };
+};
+
+test('lost ACK is reconciled by ID after an empty pull without a new event or a second application', async () => {
+    resetRuntime();
+    const id = 'lost-after-commit';
+    const pending: number[] = [];
+    const sent: string[] = [];
+    let pulls = 0;
+    globalThis.fetch = async (input, init) => {
+        const url = String(input);
+        if (url.includes('/outbox/pull')) {
+            return Response.json({ status: 'success', events: pulls++ ? [] : [catalogEvent(id)] });
+        }
+        const body = JSON.parse(String(init?.body));
+        if (url.includes('/heartbeat')) {
+            pending.push(body.pending_events);
+            return Response.json({ status: 'success' });
+        }
+        assert.match(url, /outbox\/ack/);
+        sent.push(body.outbox_id);
+        assert.equal(body.status, 'APPLIED');
+        if (sent.length === 1) return Response.json({}, { status: 503 });
+        return Response.json({ status: 'success', outbox_id: sent.length === 2 ? 'other' : id,
+            applied_status: sent.length === 3 ? 'FAILED' : 'APPLIED' });
+    };
+    for (let i = 0; i < 5; i++) {
+        await lifecycle.triggerErpSyncOutbox('manual_sync');
+        await lifecycle.heartbeatErpSyncTerminal({ deviceId, terminalId, pendingEvents: 0 });
+    }
+    assert.deepEqual(pending, [1, 1, 1, 0, 0]);
+    assert.deepEqual(sent, [id, id, id, id]);
+});
+
+test('an ambiguous ACK cannot be retried by another terminal', async () => {
+    resetRuntime();
+    let calls = 0, pulls = 0;
+    const pending: number[] = [];
+    globalThis.fetch = async (input, init) => {
+        if (String(input).includes('/heartbeat')) {
+            pending.push(JSON.parse(String(init?.body)).pending_events);
+            return Response.json({ status: 'success' });
+        }
+        if (String(input).includes('/outbox/pull')) {
+            return Response.json({ status: 'success', events: pulls++ ? [] : [catalogEvent('bound')] });
+        }
+        assert.match(String(input), /outbox\/ack/);
+        calls++;
+        return Response.json({}, { status: 503 });
+    };
+    await lifecycle.triggerErpSyncOutbox('manual_sync');
+    const other = '5e389090-bd91-42d1-b085-9006d770340e';
+    localStorage.setItem('clic_erp_sync_terminal_id', other);
+    await lifecycle.heartbeatErpSyncTerminal({ deviceId, terminalId: other, pendingEvents: 0 });
+    assert.deepEqual(pending, [0]);
+    await lifecycle.triggerErpSyncOutbox('manual_sync');
+    assert.equal(calls, 1);
+    localStorage.setItem('clic_erp_sync_terminal_id', terminalId);
+    await lifecycle.triggerErpSyncOutbox('manual_sync');
+    assert.equal(calls, 2);
+});
+
 test('heartbeat reports an unacknowledged CONFIG_PUSH_V2 event', async () => {
     resetRuntime();
     localStorage.setItem('clic_pos_config_push_v2_state', JSON.stringify({

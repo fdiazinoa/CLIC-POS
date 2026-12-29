@@ -684,11 +684,15 @@ class BackgroundSyncManager {
         if (!Array.isArray(data)) return;
 
         // Filter pending items and sort by date (FIFO)
-        const pending = data.filter(item =>
+        let pending = data.filter(item =>
             !isFormatOwnedDocument(item) && !isRecoveredOperation(item) && (this.shouldSyncItem(collectionName, item) || (collectionName === 'transactions' && item._forceSyncReplay === true)) &&
             this.isOperationalSyncPending(item, collectionName)
         );
 
+        if (collectionName === 'transactions' || collectionName === 'inventoryLedger') {
+            const owned = await durableOutboxRepository.durableSaleDocuments(collectionName, pending.map(item => item.id));
+            pending = pending.filter(item => !owned.has(item.id));
+        }
         if (pending.length === 0) {
             return;
         }
@@ -1109,7 +1113,7 @@ class BackgroundSyncManager {
                 const toPruneIds: string[] = [];
 
                 data.forEach(item => {
-                    if (item.v3InventoryBaseline) return;
+                    if (item.v3InventoryBaseline || (colName === 'transactions' && item.durableAckEventId)) return;
                     const itemDate = this.resolveItemDate(item);
                     const isOld = !!itemDate && itemDate < cutoff;
                     const isSynced = [

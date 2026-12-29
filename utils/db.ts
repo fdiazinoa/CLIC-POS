@@ -1871,10 +1871,10 @@ export const db = {
     const productEntries = ledger.filter(e => e.productId === productId && e.warehouseId === warehouseId);
     console.log(`🔍 Recalculate: ${productEntries.length} entries match Product: ${productId}, Warehouse: ${warehouseId}`);
 
-    // If no entries found AND the product currently has stock, this is highly suspicious
-    if (productEntries.length === 0) {
-      console.warn(`⚠️ Recalculate: No ledger entries found for ${productId} @ ${warehouseId}. Resulting stock will be 0.`);
-    }
+    const stockId = `${productId}_${warehouseId}`;
+    const stock = await dbAdapter.getDocument<ProductStock>('productStocks', stockId);
+    const opening = stock?.productId === productId && stock.warehouseId === warehouseId
+      ? stock.erpOpening : undefined;
 
     // 3. Stable Sort: Chronological + ID as tie-breaker
     productEntries.sort((a, b) => {
@@ -1885,8 +1885,9 @@ export const db = {
     });
 
     // Recalculate balances
-    let currentBalance = 0;
-    let currentAvgCost = 0;
+    // Never use mutable on-hand as an opening: it already includes prior replays.
+    let currentBalance = opening?.quantity ?? 0;
+    let currentAvgCost = opening?.cost ?? 0;
 
     // OPTIMIZATION: We only update the ledger entries in memory for this product/warehouse.
     // We DON'T save the whole ledger collection here because it's massive.
@@ -1938,11 +1939,11 @@ export const db = {
       console.log(`✅ Product ${productId} updated in database.`);
 
       // 8. Update Detailed Stocks Collection (productStocks)
-      const stockId = `${productId}_${warehouseId}`;
       const commitments = await dbAdapter.getCollection<InventoryCommitment>('inventoryCommitments') || [];
       const commitment = (commitments || []).find(c => c.productId === productId && c.warehouseId === warehouseId);
       const qtyCommitted = Math.max(0, Number(commitment?.qtyCommitted || 0));
       const productStock: ProductStock = {
+        ...(opening && { erpOpening: opening }),
         id: stockId,
         productId,
         warehouseId,

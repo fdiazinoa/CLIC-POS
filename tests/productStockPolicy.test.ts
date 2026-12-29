@@ -12,7 +12,9 @@ const end=uiSource.indexOf('}, [',begin)+1;
 assert.ok(begin>40&&end>begin);
 const compiled=ts.transpileModule(`const guard=(${uiSource.slice(begin,end)});`,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
 function uiGuard(overrides:Record<string,any>={}){
- let reads=0;const env={requiresProductStockAvailability,setErrorToast:()=>{},setTimeout:()=>{},productHasActiveTariff:()=>true,resolveProductActiveWarehouseIds:()=>['W'],warehouses:[{id:'W'}],productMatchesTerminalWarehouse:()=>true,getTerminalWarehouseName:()=> 'W',resolveInventoryConsumptionMode:()=> 'DIRECT',calculateInventoryDeductions:()=>[],productById:new Map(),products:[],committedByProduct:{},cartInventoryDemandByProduct:{},cartQuantityByProduct:{},getScopedProductStock:(p:any)=>{reads++;return p.stock;},config:{features:{stockTracking:true}},activeTerminalConfig:{workflow:{inventory:{allowNegativeStock:false}}},...overrides};
+ let reads=0;const env={
+  dispatchLocalAuthority:null,dispatchProjection:undefined,
+  requiresProductStockAvailability,setErrorToast:()=>{},setTimeout:()=>{},productHasActiveTariff:()=>true,resolveProductActiveWarehouseIds:()=>['W'],warehouses:[{id:'W'}],productMatchesTerminalWarehouse:()=>true,getTerminalWarehouseName:()=> 'W',resolveInventoryConsumptionMode:()=> 'DIRECT',calculateInventoryDeductions:()=>[],productById:new Map(),products:[],committedByProduct:{},cartInventoryDemandByProduct:{},cartQuantityByProduct:{},getScopedProductStock:(p:any)=>{reads++;return p.stock;},config:{features:{stockTracking:true}},activeTerminalConfig:{workflow:{inventory:{allowNegativeStock:false}}},...overrides};
  return {run:new Function('env',`with(env){${compiled};return guard;}`)(env) as (p:any,q?:number)=>boolean,reads:()=>reads};
 }
 for(const track of [false,true])for(const negative of [false,true])for(const terminal of [false,true])for(const global of [false,true])test(`actual POS guard product track${track}/negative${negative}, terminal${terminal}, global${global}`,()=>{

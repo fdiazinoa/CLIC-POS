@@ -1,3 +1,4 @@
+import { appliedEventSql, appliedTicketSource } from '../AppliedTicket';
 import { isOpenDayImport, openDayApprovalGuard } from '../../recovery/CommercialOpenDay';
 import { attributeCheckoutDocumentRead, captureCheckoutDocumentReader, withCheckoutDocumentReadTrace } from '../../CheckoutDocumentReadTrace';
 import { recordCheckoutDiagnostic } from '../../CheckoutDiagnostics';
@@ -896,6 +897,25 @@ export class CapacitorSQLiteAdapter implements DatabaseAdapter {
             }
             await db.run('DELETE FROM documents WHERE collection_name = ? AND doc_id = ?', [collectionName, id]);
         });
+    }
+
+    async acknowledgeAppliedEvent(eventId: string, timestamp: string): Promise<void> {
+        await this.withWriteLock(() => this.withNativeTransaction(async () => {
+            const db = this.ensureDb();
+            const result = await db.run(appliedEventSql, [timestamp, timestamp, eventId], false);
+            if (result.changes?.changes !== 1) return;
+            const rows = (await db.query(`
+                SELECT event_type, aggregate_id, schema_version, payload_json, status, erp_applied_at
+                FROM sync_outbox_v2 WHERE aggregate_type='TRANSACTION' AND aggregate_id=(
+                    SELECT aggregate_id FROM sync_outbox_v2 WHERE event_id=? AND aggregate_type='TRANSACTION'
+                    AND event_type IN ('SALE_POSTED','PAYMENT_POSTED')
+                ) LIMIT 3`, [eventId])).values || [];
+            const source = appliedTicketSource(rows);
+            if (!source) return;
+            await db.run(`UPDATE documents SET data=json_set(data,'$.syncStatus','APPLIED_ERP',
+                '$.durableAckEventId',?) WHERE collection_name='transactions' AND doc_id=? AND data=?`,
+                [eventId, rows[0].aggregate_id, source], false);
+        }));
     }
 
     async executeSQL(query: string, params: any[] = []): Promise<any> {

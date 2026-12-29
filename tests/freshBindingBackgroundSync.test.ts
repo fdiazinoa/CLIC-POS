@@ -45,6 +45,7 @@ function harness(adapterType = 'sqlite') {
   const ports = {
     db: { get: async () => [], save: async () => undefined }, dbAdapter: { adapterType },
     apiSyncAdapter: { resetCircuit: noop }, permissionService: { isMasterTerminal: () => true },
+    openDayEnabled: () => false, // Default build without the separate open-day receipts queue.
     isRecoveredOperation: () => false, isFormatOwnedDocument: () => false,
     isPosSaleActive: () => saleActive, POS_SALE_ACTIVITY_EVENT: 'sale-activity',
     waitForBackgroundSyncWindow: async () => false,
@@ -71,6 +72,7 @@ function harness(adapterType = 'sqlite') {
     isSlave: adapterType === 'network', isErpDirectBinding: true, resolvedErpReadyForSales: true,
     TERMINAL_SETUP_PENDING_KEY: 'setup-pending', TERMINAL_BINDING_STATUS_KEY: 'binding-status',
     persistStoredErpSyncBinding: () => { bound = true; order.push('binding'); },
+    setVerifiedOpenDay: (day: string | null) => { assert.equal(day, null); order.push('day-cleared'); },
     clearClientBindingRecovery: noop, setTerminalBindingDiagnosticStatus: noop, setCatalogDiagnosticStatus: noop,
     setSalesPushDiagnosticStatus: noop, clearSyncErrorDiagnostic: noop, setSyncDiagnostic: noop,
     clearPersistedTerminalAuthorizationBlock: () => order.push('auth-clear'),
@@ -91,6 +93,8 @@ test('fresh binding starts real durable sender without reload, then retains one 
   assert.equal(h.sends, 1);
   assert.equal(h.intervals.size, 1);
   assert.ok(h.order.indexOf('binding') < h.order.indexOf('authorized'));
+  assert.ok(h.order.indexOf('binding') < h.order.indexOf('day-cleared'));
+  assert.ok(h.order.indexOf('day-cleared') < h.order.indexOf('authorized'));
   assert.ok(h.order.indexOf('authorized') < h.order.indexOf('send'));
   await h.manager.initialize(); await h.manager.initialize();
   assert.equal(h.intervals.size, 1); assert.equal(h.events.get('online')?.size, 1);

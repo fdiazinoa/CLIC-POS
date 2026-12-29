@@ -1,3 +1,5 @@
+import { assertInventoryRead, commitInventoryRead, inventoryReadGeneration } from '../../utils/inventoryAckFence';
+import { readInventoryNet } from '../../utils/inventoryOpening';
 import { openDayEnabled } from '../recovery/OpenDayFlag';
 import { posSecurityV2SetupHeaders } from './PosSecurityV2Transport';
 import { receivePosSecurityV2 } from './PosSecurityV2Sync';
@@ -2947,6 +2949,7 @@ class SyncManager {
 
             const shouldRunInventoryTask = (inventoryChanged || bootstrapInventoryOnStartup || inventoryVersionMiss) && !inventorySyncSkippedByVersion;
             const shouldRunProductPricesTask = !v3Authority && (productPricesChanged || bootstrapProductPricesOnStartup || priceVersionMiss) && !priceSyncSkippedByVersion;
+            const inventoryToken = inventoryReadGeneration();
             const inventoryTask = shouldRunInventoryTask
                 ? this.fetchTerminalInventoryBlock(context, storedCursorMap.inventory || null)
                 : Promise.resolve<TerminalInventoryPayload | null>(null);
@@ -3016,12 +3019,7 @@ class SyncManager {
 
                     const inventoryPayload = inventoryResult.value;
                     this.recordSnapshotDiagnostics('inventory', inventoryPayload?.snapshot_meta);
-                    if (inventoryPayload?.cursor) {
-                        this.persistTerminalCursorMap(localTerminalId, {
-                            ...manifest.cursor_map,
-                            inventory: inventoryPayload.cursor,
-                        });
-                    }
+                    assertInventoryRead(inventoryToken);
                     const inventoryBalances = Array.isArray(inventoryPayload?.balances) ? inventoryPayload.balances : [];
                     const shouldApplyInventoryPayload =
                         inventoryBalances.length > 0 &&
@@ -3030,11 +3028,8 @@ class SyncManager {
 
                     if (shouldApplyInventoryPayload) {
                         freezePhase('INVENTORY_BLOCK_APPLY_START', inventoryBalances.length);
-                        inventoryAppliedCount = await this.applyTerminalInventoryBlock(inventoryBalances);
+                        inventoryAppliedCount = await commitInventoryRead(inventoryToken, () => this.applyTerminalInventoryBlock(inventoryBalances));
                         freezePhase('INVENTORY_BLOCK_APPLY_END', inventoryAppliedCount);
-                        this.persistInventoryVersion(localTerminalId, inventoryPayload?.inventory_version || remoteInventoryVersion);
-                    } else if (inventoryPayload?.has_changes === false) {
-                        this.persistInventoryVersion(localTerminalId, inventoryPayload?.inventory_version || remoteInventoryVersion);
                     }
 
                     if (apiSyncAdapter.isErpActiveOperationalTarget()) {
@@ -3052,6 +3047,13 @@ class SyncManager {
                         }
                     }
 
+                    if (inventoryAppliedCount > 0 || inventoryPayload?.has_changes === false) {
+                        this.persistInventoryVersion(localTerminalId, inventoryPayload?.inventory_version || remoteInventoryVersion);
+                        this.persistTerminalCursorMap(localTerminalId, {
+                            ...this.readStoredTerminalCursorMap(localTerminalId),
+                            inventory: inventoryPayload?.cursor || manifest.cursor_map.inventory,
+                        });
+                    }
                     posCatalogDebugLog('inventory block: background apply completed', {
                         inventoryChanged,
                         bootstrapInventoryOnStartup,
@@ -3066,6 +3068,10 @@ class SyncManager {
                         payloadInventoryVersion: inventoryPayload?.inventory_version || null,
                         inventoryAppliedCount,
                     });
+                }).catch(error => {
+                    this.readyToSellState.failedOperations += 1;
+                    this.publishSyncHealthUpdate();
+                    console.warn('Background inventory update deferred', error);
                 });
             }
 
@@ -3075,7 +3081,9 @@ class SyncManager {
             }
 
             persistV3Checkpoint();
-            this.persistTerminalCursorMap(localTerminalId, manifest.cursor_map);
+            this.persistTerminalCursorMap(localTerminalId, shouldRunInventoryTask
+                ? { ...manifest.cursor_map, inventory: storedCursorMap.inventory }
+                : manifest.cursor_map);
             if (options?.markStartupCompleted) {
                 this.markStartupManifestSyncCompleted(localTerminalId);
             }
@@ -3122,6 +3130,17 @@ class SyncManager {
         }
         if (usesLargeMasterSyncV3Authority(syncPolicy.resolve().kind)) return 0;
 
+        const inventoryToken = inventoryReadGeneration();
+        const remoteBalances = await apiSyncAdapter.pullOperationalStockBalances();
+        freezePhase('INVENTORY_DIRECT_REMOTE_READY', Array.isArray(remoteBalances) ? remoteBalances.length : 0);
+        if (!Array.isArray(remoteBalances) || remoteBalances.length === 0) {
+            return 0;
+        }
+
+        return commitInventoryRead(inventoryToken, () => this.applyOperationalBalances(remoteBalances));
+    }
+
+    private async applyOperationalBalances(remoteBalances: Awaited<ReturnType<typeof apiSyncAdapter.pullOperationalStockBalances>>): Promise<number> {
         const [rawProducts, rawWarehouses, rawStocks] = await Promise.all([
             db.get('products'),
             db.get('warehouses'),
@@ -3132,12 +3151,6 @@ class SyncManager {
         const existingStocks = (Array.isArray(rawStocks) ? rawStocks : []) as ProductStock[];
 
         if (localProducts.length === 0) {
-            return 0;
-        }
-
-        const remoteBalances = await apiSyncAdapter.pullOperationalStockBalances();
-        freezePhase('INVENTORY_DIRECT_REMOTE_READY', Array.isArray(remoteBalances) ? remoteBalances.length : 0);
-        if (!Array.isArray(remoteBalances) || remoteBalances.length === 0) {
             return 0;
         }
 
@@ -3155,6 +3168,7 @@ class SyncManager {
         );
         const nextStockKeys = new Set<string>();
 
+        const reconcile = await readInventoryNet(dbAdapter, isNativeAndroidRuntime());
         freezePhase('INVENTORY_DIRECT_MATCH_START', localProducts.length);
         const matchBalances = createInventoryBalanceMatcher(localProducts, remoteBalances);
         freezePhase('INVENTORY_DIRECT_INDEX_READY', remoteBalances.length);
@@ -3187,7 +3201,7 @@ class SyncManager {
             const nextProduct: Product = {
                 ...product,
                 stockBalances: normalizedStockBalances,
-                stock: Object.values(normalizedStockBalances).reduce((sum, quantity) => sum + Number(quantity || 0), 0),
+                stock: 0,
                 updatedAt: typeof (matchedBalances[0] as any)?.updatedAt === 'string'
                     ? (matchedBalances[0] as any).updatedAt
                     : product.updatedAt || now,
@@ -3197,8 +3211,12 @@ class SyncManager {
             updatedProducts.add(nextProduct.id);
 
             for (const warehouseId of warehouseIds) {
-                const quantity = Number(normalizedStockBalances?.[warehouseId] ?? 0);
+                const { quantity, erpOpening } = reconcile(nextProduct.id, warehouseId,
+                    Number(normalizedStockBalances?.[warehouseId] ?? 0), product.cost,
+                    nextStocksById.get(`${nextProduct.id}_${warehouseId}`));
+                normalizedStockBalances[warehouseId] = quantity;
                 const nextStock: ProductStock = {
+                    erpOpening,
                     id: `${nextProduct.id}_${warehouseId}`,
                     productId: nextProduct.id,
                     warehouseId,
@@ -3211,6 +3229,7 @@ class SyncManager {
                 nextStockKeys.add(`${nextProduct.id}::${warehouseId}`);
                 nextStocksById.set(nextStock.id, nextStock);
             }
+            nextProduct.stock = Object.values(normalizedStockBalances).reduce((sum, quantity) => sum + quantity, 0);
         }
         freezePhase('INVENTORY_DIRECT_MATCH_END', localProducts.length);
 
@@ -3278,6 +3297,7 @@ class SyncManager {
         const nextStockKeys = new Set<string>();
         const now = new Date().toISOString();
 
+        const reconcile = await readInventoryNet(dbAdapter, isNativeAndroidRuntime());
         freezePhase('INVENTORY_BLOCK_MATCH_START', localProducts.length);
         const matchBalances = createInventoryBalanceMatcher(localProducts, normalizedBalances);
         freezePhase('INVENTORY_BLOCK_INDEX_READY', normalizedBalances.length);
@@ -3316,7 +3336,7 @@ class SyncManager {
             const nextProduct: Product = {
                 ...product,
                 stockBalances: warehouseBalanceMap,
-                stock: Object.values(warehouseBalanceMap).reduce((sum, quantity) => sum + Number(quantity || 0), 0),
+                stock: 0,
                 updatedAt: matchedBalances.reduce((latest, entry) => {
                     const candidate = typeof (entry?.updated_at || (entry as any)?.updatedAt) === 'string'
                         ? (entry.updated_at || (entry as any)?.updatedAt)
@@ -3343,7 +3363,9 @@ class SyncManager {
                     || ''
                 ).trim() === warehouseId);
                 const matchedBalance = matchedWarehouseBalances[matchedWarehouseBalances.length - 1];
-                const qtyPhysical = Number(warehouseBalanceMap?.[warehouseId] ?? 0);
+                const { quantity: qtyPhysical, erpOpening } = reconcile(nextProduct.id, warehouseId,
+                    Number(warehouseBalanceMap?.[warehouseId] ?? 0), product.cost, existingStock);
+                warehouseBalanceMap[warehouseId] = qtyPhysical;
                 const qtyCommitted = matchedWarehouseBalances.reduce((sum, entry) => {
                     const nextValue = Number(entry?.qty_committed);
                     return Number.isFinite(nextValue) ? sum + nextValue : sum;
@@ -3353,6 +3375,7 @@ class SyncManager {
                     return Number.isFinite(nextValue) ? sum + nextValue : sum;
                 }, 0);
                 const nextStock: ProductStock = {
+                    erpOpening,
                     id: `${nextProduct.id}_${warehouseId}`,
                     productId: nextProduct.id,
                     warehouseId,
@@ -3369,6 +3392,7 @@ class SyncManager {
                 nextStocksById.set(nextStock.id, nextStock);
                 existingStocksByProductWarehouse.set(lookupKey, nextStock);
             }
+            nextProduct.stock = Object.values(warehouseBalanceMap).reduce((sum, quantity) => sum + quantity, 0);
 
             await this.reconcileSnapshotProductStockAliases(nextProduct.id, aliasProductIds, existingStocksByProductWarehouse);
         }
@@ -4345,10 +4369,12 @@ class SyncManager {
         let nextTerminalCursorMap = { ...currentTerminalCursorMap };
 
         if (!protectLocalCatalog && !v3Authority && requestedBlockScopes?.includes('inventory')) {
+            const inventoryToken = inventoryReadGeneration();
             const inventoryPayload = await this.fetchTerminalInventoryBlock(
                 context,
                 currentTerminalCursorMap.inventory || null,
             );
+            assertInventoryRead(inventoryToken);
             if (inventoryPayload?.cursor) {
                 nextTerminalCursorMap = {
                     ...nextTerminalCursorMap,
@@ -4359,17 +4385,16 @@ class SyncManager {
             const inventoryBalances = Array.isArray(inventoryPayload?.balances) ? inventoryPayload.balances : [];
             let inventoryAppliedCount = 0;
             if (inventoryBalances.length > 0) {
-                inventoryAppliedCount = await this.applyTerminalInventoryBlock(inventoryBalances);
-                this.persistInventoryVersion(snapshotTerminalId, inventoryPayload?.inventory_version);
-            } else if (inventoryPayload?.has_changes === false) {
-                this.persistInventoryVersion(snapshotTerminalId, inventoryPayload?.inventory_version);
+                inventoryAppliedCount = await commitInventoryRead(inventoryToken, () => this.applyTerminalInventoryBlock(inventoryBalances));
             }
             if (apiSyncAdapter.isErpActiveOperationalTarget()) {
                 const directRefreshCount = await this.refreshOperationalInventorySnapshot();
-                if (directRefreshCount > 0) {
-                    inventoryAppliedCount = directRefreshCount;
-                    this.persistInventoryVersion(snapshotTerminalId, inventoryPayload?.inventory_version);
-                }
+                if (directRefreshCount > 0) inventoryAppliedCount = directRefreshCount;
+            }
+            if (inventoryAppliedCount > 0 || inventoryPayload?.has_changes === false) {
+                this.persistInventoryVersion(snapshotTerminalId, inventoryPayload?.inventory_version);
+            } else {
+                nextTerminalCursorMap.inventory = currentTerminalCursorMap.inventory;
             }
             posCatalogDebugLog('refreshTerminalResolvedConfig: inventory block applied', {
                 payloadBalanceCount: inventoryBalances.length,
