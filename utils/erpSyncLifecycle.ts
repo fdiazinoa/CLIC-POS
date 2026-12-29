@@ -173,6 +173,7 @@ type ConfigPushV2State = {
     domainVersions: Record<string, number>;
     appliedAt?: string | null;
     inFlight?: {
+        owner?: string | null;
         eventId: string;
         snapshotId: string;
         versionHash: string;
@@ -384,7 +385,8 @@ const readConfigPushV2State = (): ConfigPushV2State => {
             versionHash: normalizeOptional(parsed?.versionHash || null) || null,
             domainVersions,
             appliedAt: normalizeOptional(parsed?.appliedAt || null) || null,
-            inFlight: parsed?.inFlight && typeof parsed.inFlight === 'object' ? parsed.inFlight : null,
+            inFlight: parsed?.inFlight && typeof parsed.inFlight === 'object'
+                && (!parsed.inFlight.owner || parsed.inFlight.owner === configAckKey()) ? parsed.inFlight : null,
         };
     } catch {
         return { versionHash: null, domainVersions: {} };
@@ -514,6 +516,7 @@ const setConfigPushV2InFlight = (
     writeConfigPushV2State({
         ...state,
         inFlight: {
+            owner: configAckKey(),
             eventId,
             snapshotId,
             versionHash,

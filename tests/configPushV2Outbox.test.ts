@@ -207,7 +207,12 @@ test('lost ACK is reconciled by ID after an empty pull without a new event or a 
 test('an ambiguous ACK cannot be retried by another terminal', async () => {
     resetRuntime();
     let calls = 0, pulls = 0;
-    globalThis.fetch = async (input) => {
+    const pending: number[] = [];
+    globalThis.fetch = async (input, init) => {
+        if (String(input).includes('/heartbeat')) {
+            pending.push(JSON.parse(String(init?.body)).pending_events);
+            return Response.json({ status: 'success' });
+        }
         if (String(input).includes('/outbox/pull')) {
             return Response.json({ status: 'success', events: pulls++ ? [] : [catalogEvent('bound')] });
         }
@@ -216,7 +221,10 @@ test('an ambiguous ACK cannot be retried by another terminal', async () => {
         return Response.json({}, { status: 503 });
     };
     await lifecycle.triggerErpSyncOutbox('manual_sync');
-    localStorage.setItem('clic_erp_sync_terminal_id', 'another-terminal');
+    const other = '5e389090-bd91-42d1-b085-9006d770340e';
+    localStorage.setItem('clic_erp_sync_terminal_id', other);
+    await lifecycle.heartbeatErpSyncTerminal({ deviceId, terminalId: other, pendingEvents: 0 });
+    assert.deepEqual(pending, [0]);
     await lifecycle.triggerErpSyncOutbox('manual_sync');
     assert.equal(calls, 1);
     localStorage.setItem('clic_erp_sync_terminal_id', terminalId);
