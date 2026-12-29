@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import { createInventoryPresentationPicker } from '../components/InventoryPresentationDialogHost';
 import type { Product } from '../types';
 
@@ -60,4 +61,18 @@ test('native rows use the sale order and describe the same price and base units 
   assert.match(rows[0].label, /Pack \(PACK\)/);
   assert.match(rows[0].detail, /RD\$250\.00 · 12 unidades base · Disponibles: 2/);
   assert.match(rows[1].detail, /RD\$100\.00 · 1 unidades base · Disponibles: 26/);
+});
+
+
+test('Tickets opens its web picker only from an explicit search result click', () => {
+  const pos = readFileSync(new URL('../components/POSInterface.tsx', import.meta.url), 'utf8');
+  const searchStart = pos.indexOf('/* RETAIL MODE SEARCH BAR */');
+  const resultClick = pos.indexOf('handleProductClick(product, preview, isCurrent)', searchStart);
+  const search = pos.slice(searchStart, pos.indexOf('</button>', resultClick));
+  assert.match(search, /onChange=\{\(e\) => handleCatalogSearchInput\(e.target.value\)\}/);
+  assert.match(search, /onClick=\{\(\) => \{[\s\S]+?handleProductClick\(product, preview, isCurrent\)/);
+  assert.doesNotMatch(search, /onPointer(?:Down|Up)/);
+  assert.doesNotMatch(pos, /usePreparedNativePresentation/);
+  assert.match(pos, /<InventoryPresentationDialogHost[\s\S]+?confirming=\{confirmingPresentation\}/);
+  assert.doesNotMatch(pos, /deferFocus=\{/);
 });
