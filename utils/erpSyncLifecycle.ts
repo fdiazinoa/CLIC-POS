@@ -310,9 +310,35 @@ const configPushV2Log = (eventName: string, details: Record<string, unknown>) =>
     console.info(eventName, safeDetails);
 };
 
+// Keep only event IDs, never credentials. A pending download is not evidence
+// of a local commit, so legacy inFlight entries alone must never send APPLIED.
+const configAckKey = () => {
+    const { tenantId, companyId, storeId, terminalId, terminalUuid } = getStoredErpSyncBinding();
+    const deviceId = resolveLocalDeviceId();
+    const base = getSyncApiBase();
+    if (!tenantId || !terminalId || !deviceId || !base) return null;
+    return 'clic_pos_config_acks:' + JSON.stringify([base, tenantId, companyId, storeId, terminalId, terminalUuid, deviceId]);
+};
+
+const pendingConfigAcks = (key: string | null): string[] => {
+    if (!key) return [];
+    let ids: unknown;
+    try {
+        ids = JSON.parse(localStorage.getItem(key) || '[]');
+    } catch {
+        return [];
+    }
+    if (!Array.isArray(ids) || !ids.every(id => typeof id === 'string' && id.length > 0)) {
+        return [];
+    }
+    return ids;
+};
+
 const getConfigPushV2PendingEventCount = (): number => {
-    const state = readConfigPushV2State();
-    return state.inFlight?.eventId ? 1 : 0;
+    const ids = new Set(pendingConfigAcks(configAckKey()));
+    const current = readConfigPushV2State().inFlight?.eventId;
+    if (current) ids.add(current);
+    return ids.size;
 };
 
 export const isConfigPushV2Enabled = (): boolean => {
@@ -1087,6 +1113,22 @@ const acknowledgeConfigPushInventoryReceipt = async (ack: ConfigPushInventoryAck
     await ack.store.confirm(receipt, ack.assertBinding);
 };
 
+// The ERP accepts the same ACK idempotently even after the event leaves pull.
+// Rotate before sending so one unreachable receipt cannot starve the rest.
+const confirmConfigAck = async (key: string, id: string) => {
+    if (key !== configAckKey()) throw new Error('CONFIG_PUSH_V2_BINDING_CHANGED');
+    const other = pendingConfigAcks(key).filter(candidate => candidate !== id);
+    localStorage.setItem(key, JSON.stringify([...other, id]));
+    const response = await ackErpOutboxEvent(id, 'APPLIED', undefined, 200);
+    if (key !== configAckKey()) throw new Error('CONFIG_PUSH_V2_BINDING_CHANGED');
+    if (response?.status !== 'success' || response.outbox_id !== id || response.applied_status !== 'APPLIED') {
+        throw new Error('CONFIG_PUSH_V2_ACK_RECEIPT_MISMATCH');
+    }
+    if (readConfigPushV2State().inFlight?.eventId === id) clearConfigPushV2InFlight();
+    if (other.length) localStorage.setItem(key, JSON.stringify(other));
+    else localStorage.removeItem(key);
+};
+
 const processConfigPushV2Event = async (
     event: SyncOutboxEvent,
     params: Pick<EnsureLifecycleParams, 'deviceId' | 'terminalId' | 'localTerminalId' | 'terminalName'>,
@@ -1102,6 +1144,7 @@ const processConfigPushV2Event = async (
     const startedAt = Date.now();
     const v3Authority = usesLargeMasterSyncV3Authority(syncPolicy.resolve().kind);
     const eventBindingKey = configPushV2BindingKey();
+    const ackKey = configAckKey();
     const loyaltyBindingFence = ({ tenantId, terminalId, terminalUuid, storeId }: typeof binding) =>
         JSON.stringify([tenantId, terminalId, terminalUuid, storeId]);
     const eventLoyaltyBinding = loyaltyBindingFence(binding);
@@ -1118,6 +1161,8 @@ const processConfigPushV2Event = async (
             if (receipt && inventoryAck) {
                 const unresolved = await acknowledgeConfigPushInventoryReceipt(inventoryAck, receipt);
                 if (unresolved) throw new Error('CONFIG_PUSH_V2_INVENTORY_ACK_PENDING');
+            } else if (ackKey && scopes.length === 1 && scopes[0] === 'catalog') {
+                await confirmConfigAck(ackKey, id);
             } else await ackErpOutboxEvent(id, 'APPLIED');
         }
         catch (error) {
@@ -3160,6 +3205,19 @@ export const processErpSyncOutbox = async (
                 });
             }
         }
+        const ackKey = configAckKey();
+        const queued = new Set(pendingConfigAcks(ackKey));
+        const [retryId] = queued;
+        let recoveredConfigAck = 0;
+        if (ackKey && retryId && params.deviceId === resolveLocalDeviceId()) {
+            try {
+                await confirmConfigAck(ackKey, retryId);
+                recoveredConfigAck = 1;
+            } catch {
+                if (ackKey !== configAckKey()) throw new Error('CONFIG_PUSH_V2_BINDING_CHANGED');
+                configPushV2Log('config_push_v2_retry_scheduled', { event_id: retryId, code: 'CONFIG_ACK_PENDING' });
+            }
+        }
         configPushV2Log('OUTBOX_PULL_STARTED', {
             tenant_id: binding.tenantId || null,
             terminal_id: binding.terminalId || params.terminalId || null,
@@ -3190,8 +3248,10 @@ export const processErpSyncOutbox = async (
             duration_ms: Date.now() - startedAt,
         });
 
+        if (ackKey !== configAckKey()) throw new Error('CONFIG_PUSH_V2_BINDING_CHANGED');
+        const recovered = recoveredInventoryAck + recoveredConfigAck;
         if (events.length === 0) {
-            return { processed: recoveredInventoryAck, applied: recoveredInventoryAck, failed: 0 };
+            return { processed: recovered, applied: recovered, failed: 0 };
         }
 
         let applied = 0;
@@ -3211,7 +3271,7 @@ export const processErpSyncOutbox = async (
 	            try {
 	                if (eventType === 'CONFIG_PUSH_V2') {
                     // The receipt has already attempted this ACK in the same cycle.
-                    if (event.id === pendingInventoryReceipt?.eventId) continue;
+                    if (event.id === pendingInventoryReceipt?.eventId || queued.has(event.id)) continue;
                     if (inventoryAck) {
                         try {
                             inventoryAck.assertBinding();
@@ -3276,8 +3336,9 @@ export const processErpSyncOutbox = async (
         }
 
         return {
-            processed: events.length + Number(recoveredInventoryAck && !events.some(event => event.id === pendingInventoryReceipt?.eventId)),
-            applied: applied + recoveredInventoryAck,
+            processed: events.length + Number(recoveredConfigAck && !events.some(event => event.id === retryId))
+                + Number(recoveredInventoryAck && !events.some(event => event.id === pendingInventoryReceipt?.eventId)),
+            applied: applied + recovered,
             failed,
         };
     })();
