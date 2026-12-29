@@ -9,9 +9,25 @@ export async function actualModules(){
  b.onLoad({filter:/\/sync\/SyncManager\.ts$/},()=>({contents:`export const syncManager={broadcastChange:async()=>{}};`,loader:'js'}));
  b.onLoad({filter:/\/services\/db\/index\.ts$/},()=>({contents:`export const dbAdapter=new Proxy({}, {get:(_,key)=>{const a=globalThis.__qaPresentation.adapter;const v=a[key];return typeof v==='function'?v.bind(a):v;}});`,loader:'js'}));
  b.onLoad({filter:/\/utils\/db\.ts$/},()=>({contents:`export const db={reserveTransactionNumbers:(seriesId,documentType)=>globalThis.__qaPresentation.adapter.reserveFinancialNumbers({seriesId,documentType,global:true}),getDocument:(c,id)=>globalThis.__qaPresentation.adapter.getDocument(c,id),get:c=>globalThis.__qaPresentation.adapter.getCollection(c),assertFiscalTransactionAuthority:async()=>{globalThis.__qaPresentation.fiscalChecks++;}};`,loader:'js'}));
- b.onLoad({filter:/\/sync\/LargeMasterSyncV3OperationalSession\.ts$/},()=>({contents:`export const getLargeMasterSyncV3OperationalSession=async()=>globalThis.__qaPresentation.session;export const getLargeMasterSyncV3RetainedSession=async()=>globalThis.__qaPresentation.session;export const v3InventoryBaselineKey=(binding,stamp)=>JSON.stringify([binding,stamp.inventorySyncId||stamp.syncId,stamp.inventorySyncVersion??stamp.syncVersion,stamp.inventoryVersion,stamp.inventoryCursor]);`,loader:'js'}));
- b.onLoad({filter:/\/sync\/LargeMasterSyncV3BoundTransport\.ts$/},()=>({contents:`export const readLargeMasterSyncV3BoundIdentity=()=>({...globalThis.__qaPresentation.auth});export const validatedLargeMasterSyncV3ErpSyncBase=value=>value;`,loader:'js'}));
- b.onLoad({filter:/\/sync\/TerminalCredentialStore\.ts$/},()=>({contents:`export const readTerminalCredentialsSync=()=>({...globalThis.__qaPresentation.auth});`,loader:'js'}));
+ b.onLoad({filter:/\/sync\/LargeMasterSyncV3OperationalSession\.ts$/},()=>({contents:`
+  const unexpected=()=>{throw Error("Unexpected credential or sync access")};
+  export { unexpected as acquireLargeMasterSyncV3ConfigContext };
+  export const getLargeMasterSyncV3OperationalSession=async()=>globalThis.__qaPresentation.session;export const getLargeMasterSyncV3RetainedSession=async()=>globalThis.__qaPresentation.session;export const v3InventoryBaselineKey=(binding,stamp)=>JSON.stringify([binding,stamp.inventorySyncId||stamp.syncId,stamp.inventorySyncVersion??stamp.syncVersion,stamp.inventoryVersion,stamp.inventoryCursor]);`,loader:'js'}));
+ b.onLoad({filter:/\/sync\/LargeMasterSyncV3BoundTransport\.ts$/},()=>({contents:`
+  const unexpected=()=>{throw Error("Unexpected credential or sync access")};
+  export { unexpected as createLargeMasterSyncV3BoundTransport };
+  export const readLargeMasterSyncV3BoundIdentity=()=>({...globalThis.__qaPresentation.auth});export const validatedLargeMasterSyncV3ErpSyncBase=value=>value;`,loader:'js'}));
+ b.onLoad({filter:/\/sync\/TerminalCredentialStore\.ts$/},()=>({contents:`
+  const unexpected=()=>{throw Error("Unexpected credential or sync access")};
+  export { unexpected as captureTerminalSessionSnapshot,
+    unexpected as verifyTerminalAuthProjection,
+    unexpected as buildTerminalSyncAuthHeaders,
+    unexpected as saveTerminalSessionCAS,
+    unexpected as projectTerminalAuthEnvelope,
+    unexpected as saveTerminalCredentials,
+    unexpected as saveTerminalCredentialsSync,
+    unexpected as clearStoredSyncToken };
+  export const readTerminalCredentialsSync=()=>({...globalThis.__qaPresentation.auth});`,loader:'js'}));
  b.onLoad({filter:/\/sync\/SyncFeatureFlags\.ts$/},()=>({contents:`export const isSyncFeatureEnabled=()=>true;`,loader:'js'}));
  b.onLoad({filter:/\/sync\/DurableOutboxRepository\.ts$/},()=>({contents:`export const durableOutboxRepository={commitFinancialTransaction:input=>globalThis.__qaPresentation.adapter.commitFinancialTransaction(input)};`,loader:'js'}));
  b.onLoad({filter:/\/services\/CheckoutDiagnostics\.ts$/},()=>({contents:`export const recordCheckoutDiagnostic=()=>{};`,loader:'js'}));
@@ -41,7 +57,7 @@ export async function create(s:Awaited<ReturnType<typeof scenario>>,overrides:Re
  assert.equal(Object.prototype.hasOwnProperty.call(input,'inventoryPresentationContract'),false);
  const before=JSON.stringify(input),created=await s.m.transactionService.createTransaction(input,{deferDurablePersistence:true});assert.equal(JSON.stringify(input),before);return {input,created};
 }
-export function appFor(s:Awaited<ReturnType<typeof scenario>>){return actualApp({assertFormatsPostingClosed,config:s.config,deviceId:s.scope.deviceId,db:{assertFiscalTransactionAuthority:async()=>{},getDocument:(c:string,key:string)=>s.adapter.getDocument(c,key)},LARGE_MASTER_SYNC_V3_CANDIDATE_ENABLED:true,persistV3FinancialTransaction:s.m.persistV3FinancialTransaction,setTransactions:()=>{},syncFiscalDocument:async()=>{},backgroundSyncManager:{triggerSync:async()=>{}}});}
+export function appFor(s:Awaited<ReturnType<typeof scenario>>){return actualApp({prepareCommittedFiscalPrint:async()=>{},recordCheckoutDiagnostic:()=>{},assertFormatsPostingClosed,config:s.config,deviceId:s.scope.deviceId,db:{assertFiscalTransactionAuthority:async()=>{},getDocument:(c:string,key:string)=>s.adapter.getDocument(c,key)},LARGE_MASTER_SYNC_V3_CANDIDATE_ENABLED:true,persistV3FinancialTransaction:s.m.persistV3FinancialTransaction,setTransactions:()=>{},syncFiscalDocument:async()=>{},backgroundSyncManager:{flushDurableOutboxNow:async(reason:string)=>assert.equal(reason,'sale-commit'),triggerSync:async()=>{}}});}
 const financialRows=(s:Awaited<ReturnType<typeof scenario>>)=>JSON.stringify({transactions:s.f.documents('transactions'),history:s.f.documents('transactionHistory'),ledger:s.f.documents('inventoryLedger'),outbox:s.f.db.prepare('SELECT * FROM sync_outbox_v2 ORDER BY local_sequence').all(),numbers:s.f.documents('internalSequences'),global:s.f.documents('globalSequenceCounter'),ncf:s.f.documents('nativeFiscalReservations')});
 if(!process.env.CLIC_FISCAL_PRODUCER_EXPORT){
 for(const ordinary of [false,true])test(`actual factory→normalizer→App→native writer preserves ${ordinary?'ordinary omission':'inferred presentation contract and BASE13'}`,async()=>{
